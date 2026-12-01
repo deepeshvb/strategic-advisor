@@ -33,15 +33,38 @@ if (!backendHadVars) {
 }
 
 import { transcribeVoiceNote, getFfmpegPath } from './voice-transcription.js';
-const CONFIG_PATH = path.join(__dirname, 'config.json');
-const COMPANIES_CONFIG_PATH = path.join(__dirname, 'companies-config.json');
-const HENRY_ITEMS_PATH = path.join(__dirname, 'henry-items.json');
-const HENRY_PRICE_MONITOR_PATH = path.join(__dirname, 'henry-price-monitor.json');
-const HENRY_RESTAURANT_ALERTS_PATH = path.join(__dirname, 'henry-restaurant-alerts.json');
-const BEER_MULE_STATE_PATH = path.join(__dirname, 'beer-mule-state.json');
+// Cloud: mount a persistent disk at DATA_DIR (default /data). Local: backend/.
+const DATA_DIR = process.env.DATA_DIR
+  ? path.resolve(process.env.DATA_DIR)
+  : __dirname;
+try {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+} catch (_) {
+  /* ignore */
+}
+const CONFIG_PATH = path.join(DATA_DIR, 'config.json');
+const COMPANIES_CONFIG_PATH = path.join(DATA_DIR, 'companies-config.json');
+const HENRY_ITEMS_PATH = path.join(DATA_DIR, 'henry-items.json');
+const HENRY_PRICE_MONITOR_PATH = path.join(DATA_DIR, 'henry-price-monitor.json');
+const HENRY_RESTAURANT_ALERTS_PATH = path.join(DATA_DIR, 'henry-restaurant-alerts.json');
+const BEER_MULE_STATE_PATH = path.join(DATA_DIR, 'beer-mule-state.json');
+if (DATA_DIR !== __dirname) {
+  console.log(`💾 Persistent data dir: ${DATA_DIR}`);
+}
 
 const app = express();
-const PORT = process.env.BACKEND_PORT || 3000;
+// Cloud hosts (Render/Fly/Railway) inject PORT; keep BACKEND_PORT for local Windows installs.
+const PORT = parseInt(process.env.PORT || process.env.BACKEND_PORT || '3000', 10);
+const HOST = process.env.HOST || '0.0.0.0';
+const IS_CLOUD = Boolean(
+  process.env.RENDER ||
+  process.env.FLY_APP_NAME ||
+  process.env.RAILWAY_ENVIRONMENT ||
+  /^1|true|yes$/i.test(process.env.CLOUD_DEPLOY || '')
+);
+if (IS_CLOUD) {
+  app.set('trust proxy', 1);
+}
 
 // Initialize services
 let twilioClient;
@@ -2022,6 +2045,9 @@ app.get('/health', (req, res) => {
   res.json({
     status: 'running',
     service: 'Strategic AI Advisor - Backend',
+    version: BACKEND_VERSION,
+    cloud: IS_CLOUD,
+    dataDir: DATA_DIR,
     uptime: process.uptime(),
     timestamp: new Date().toISOString(),
     services: {
@@ -7019,28 +7045,32 @@ function startMonitoring(boundPort) {
   }
 }
 
-// Start the server (tries PORT, then 3001 if PORT is in use)
+// Start the server (local: tries PORT then 3001+; cloud: bind HOST:PORT only)
 function startServer() {
   console.log('============================================');
   console.log('  STRATEGIC AI ADVISOR - BACKEND SERVICE');
   console.log('============================================\n');
+  if (IS_CLOUD) {
+    console.log('☁️  Cloud deploy mode (PORT from host, bind 0.0.0.0)\n');
+  }
 
   function onListening(port) {
     return async () => {
-      console.log(`✅ Backend server running on port ${port}`);
-      if (port !== PORT) {
+      console.log(`✅ Backend server running on ${HOST}:${port}`);
+      if (!IS_CLOUD && port !== PORT) {
         console.log(`   (Port ${PORT} was in use; using ${port} instead. Update webhooks/URLs if needed.)`);
         console.log(`\n   ⚠️  WhatsApp/webhooks will NOT work on port ${port}.`);
         console.log(`   → Close this window. Right-click START-BACKEND.bat → Run as administrator.\n`);
       }
-      console.log(`📡 Webhook URL: http://localhost:${port}/webhook/whatsapp`);
-      console.log(`🔍 Health check: http://localhost:${port}/health\n`);
+      const publicBase = (process.env.BACKEND_URL || '').replace(/\/$/, '');
+      console.log(`📡 Webhook URL: ${publicBase || `http://localhost:${port}`}/webhook/whatsapp`);
+      console.log(`🔍 Health check: ${publicBase || `http://localhost:${port}`}/health\n`);
 
       startMonitoring(port);
       scheduleBeerMulePoll();
 
       // Only send startup WhatsApp when on primary port and not started by fix/restart scripts (they set SKIP_STARTUP_WHATSAPP=1)
-      const primaryPort = parseInt(process.env.BACKEND_PORT, 10) || 3000;
+      const primaryPort = parseInt(process.env.PORT || process.env.BACKEND_PORT || '3000', 10);
       const skipStartupWhatsApp = /^1|true|yes$/i.test(process.env.SKIP_STARTUP_WHATSAPP || '');
       if (twilioClient && port === primaryPort && !skipStartupWhatsApp) {
         try {
@@ -7064,8 +7094,8 @@ function startServer() {
   }
 
   function tryListen(port, fallbackIndex = 0) {
-    const fallbacks = [3001, 3002, 3003, 3004, 3005];
-    const server = app.listen(port, onListening(port));
+    const fallbacks = IS_CLOUD ? [] : [3001, 3002, 3003, 3004, 3005];
+    const server = app.listen(port, HOST, onListening(port));
     server.once('error', (err) => {
       if (err.code === 'EADDRINUSE') {
         const next = fallbacks[fallbackIndex];
@@ -7073,7 +7103,11 @@ function startServer() {
           console.warn(`⚠️ Port ${port} in use, trying ${next}...\n`);
           tryListen(next, fallbackIndex + 1);
         } else {
-          console.error(`❌ All ports in use. Run START-BACKEND.bat as administrator (see HOW-TO-START-BACKEND.txt).`);
+          console.error(
+            IS_CLOUD
+              ? `❌ Port ${port} in use in cloud deploy. Check the host PORT binding.`
+              : `❌ All ports in use. Run START-BACKEND.bat as administrator (see HOW-TO-START-BACKEND.txt).`
+          );
           process.exit(1);
         }
       } else {

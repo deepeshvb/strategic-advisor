@@ -1,0 +1,65 @@
+# Render Blueprint — always-on agent backend for Lobster Console
+# Deploy: https://dashboard.render.com/blueprints (connect this repo)
+# After first deploy: set env secrets in the Render dashboard, attach a disk, point
+# webhook.lobstermoltys.com at the service, then update Twilio if needed.
+
+services:
+  - type: web
+    name: lobster-console-backend
+    runtime: docker
+    plan: starter
+    healthCheckPath: /health
+    dockerContext: .
+    dockerfilePath: ./Dockerfile
+    autoDeploy: true
+    disk:
+      name: agent-data
+      mountPath: /data
+      sizeGB: 1
+    envVars:
+      - key: CLOUD_DEPLOY
+        value: "1"
+      - key: HOST
+        value: "0.0.0.0"
+      - key: DATA_DIR
+        value: "/data"
+      - key: SKIP_STARTUP_WHATSAPP
+        value: "0"
+      # Public URL used in OAuth redirects and webhook logs (update after custom domain)
+      - key: BACKEND_URL
+        sync: false
+      - key: FRONTEND_URL
+        value: https://strategic-advisor.vercel.app
+      # Secrets — set once in Render dashboard (sync: false = do not commit values)
+      - key: TWILIO_ACCOUNT_SID
+        sync: false
+      - key: TWILIO_AUTH_TOKEN
+        sync: false
+      - key: TWILIO_PHONE_NUMBER
+        sync: false
+      - key: TWILIO_WHATSAPP_NUMBER
+        sync: false
+      - key: ANTHROPIC_API_KEY
+        sync: false
+      - key: CEO_PHONE_NUMBER
+        sync: false
+      - key: CEO_WHATSAPP_NUMBER
+        sync: false
+      - key: CEO_EMAIL
+        sync: false
+      - key: SENDGRID_API_KEY
+        sync: false
+      - key: SENDGRID_FROM
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: GOOGLE_CLIENT_ID
+        sync: false
+      - key: GOOGLE_CLIENT_SECRET
+        sync: false
+      - key: ALPHA_VANTAGE_API_KEY
+        sync: false
+      - key: MONITORING_INTERVAL_MINUTES
+        value: "15"

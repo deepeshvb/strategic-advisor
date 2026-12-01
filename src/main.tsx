@@ -1,6 +1,9 @@
 import React from 'react'
 import ReactDOM from 'react-dom/client'
+import { installCloudApiBridge } from './services/cloudApiBridge'
 import './index.css'
+
+installCloudApiBridge()
 
 function showFallback(message: string, error?: unknown) {
   const root = document.getElementById('root')
