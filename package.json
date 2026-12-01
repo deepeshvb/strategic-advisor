@@ -9,7 +9,9 @@
     "lint": "eslint . --ext ts,tsx --report-unused-disable-directives --max-warnings 0",
     "preview": "vite preview",
     "api": "tsx watch src/api/server.ts",
-    "start": "concurrently \"npm run dev\" \"npm run api\""
+    "start": "concurrently \"npm run dev\" \"npm run api\"",
+    "start:backend": "node backend/server.js",
+    "dev:backend": "node --watch backend/server.js"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.20.6",
@@ -20,6 +22,7 @@
     "date-fns": "^4.1.0",
     "dotenv": "^17.2.4",
     "esbuild": "^0.27.3",
+    "express": "^4.22.1",
     "ffmpeg-static": "^5.2.0",
     "form-data": "^4.0.5",
     "groq-sdk": "^0.37.0",
@@ -58,7 +61,6 @@
     "eslint": "^8.57.0",
     "eslint-plugin-react-hooks": "^4.6.0",
     "eslint-plugin-react-refresh": "^0.4.6",
-    "express": "^4.22.1",
     "postcss": "^8.4.38",
     "tailwindcss": "^3.4.1",
     "tsx": "^4.21.0",

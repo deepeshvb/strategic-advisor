@@ -1,0 +1,16 @@
+{
+  "rewrites": [
+    {
+      "source": "/api/:path*",
+      "destination": "https://webhook.lobstermoltys.com/api/:path*"
+    },
+    {
+      "source": "/webhook/:path*",
+      "destination": "https://webhook.lobstermoltys.com/webhook/:path*"
+    },
+    {
+      "source": "/health",
+      "destination": "https://webhook.lobstermoltys.com/health"
+    }
+  ]
+}
