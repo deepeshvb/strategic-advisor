@@ -2200,6 +2200,29 @@ Only if NO context/JSON is provided (or it says companies: []) may you say you d
 Respond fully - do not end with "(truncated)" or "..." - provide complete actionable summaries.
 When the context contains email "byUser" data: The data includes ALL configured mailboxes (Outlook/company users and any Gmail/IMAP additional mailboxes). Never say you searched only one mailbox (e.g. only Gmail) unless the context truly contains just one. Say "company mailboxes" or "all monitored mailboxes (Outlook and any Gmail/IMAP configured)". If the CEO asked about a SPECIFIC PERSON, focus on that person and note scope: "Searched across all company mailboxes, calendar, and Teams." Only for general questions use: "Based on enterprise-wide email from [N] mailboxes across your companies:" so the CEO knows the scope.`;
 
+// Claude Sonnet 4 (claude-sonnet-4-20250514) retired 2026-06-15 — use Sonnet 5.5.
+const CLAUDE_CLOUD_MODEL = 'claude-sonnet-5-5';
+const RETIRED_CLAUDE_CLOUD_MODELS = new Set([
+  'claude-sonnet-4-20250514',
+  'claude-3-5-sonnet-20241022',
+  'claude-3-5-sonnet-latest',
+]);
+
+function resolveClaudeCloudModel(model) {
+  if (!model || RETIRED_CLAUDE_CLOUD_MODELS.has(model)) return CLAUDE_CLOUD_MODEL;
+  return model;
+}
+
+function extractClaudeText(response) {
+  const blocks = Array.isArray(response?.content) ? response.content : [];
+  const text = blocks
+    .filter((block) => block?.type === 'text' && typeof block.text === 'string' && block.text.trim())
+    .map((block) => block.text)
+    .join('\n')
+    .trim();
+  return text || 'No response';
+}
+
 // Ask Claude AI (retries on 529 overload / 429 rate limit). systemPromptOverride: optional for briefing-style prompts.
 async function askClaude(query, context = '', retryCount = 0, systemPromptOverride = null) {
   const maxRetries = 2;
@@ -2210,11 +2233,14 @@ async function askClaude(query, context = '', retryCount = 0, systemPromptOverri
   console.log('🤖 Asking Claude:', query.substring(0, 100));
 
   const systemPrompt = systemPromptOverride != null ? systemPromptOverride : CEO_SYSTEM_PROMPT;
+  const cfg = loadConfig();
+  const model = resolveClaudeCloudModel(cfg?.llm?.cloudModel);
   try {
+    // Sonnet 5.5: no temperature/top_p/top_k; thinking is on by default and counts toward max_tokens.
     const response = await anthropicClient.messages.create({
-      model: 'claude-sonnet-4-20250514',
-      max_tokens: 8192,
-      temperature: 0.7,
+      model,
+      max_tokens: 16000,
+      output_config: { effort: 'medium' },
       system: systemPrompt,
       messages: [
         {
@@ -2226,8 +2252,7 @@ async function askClaude(query, context = '', retryCount = 0, systemPromptOverri
       ],
     }, { timeout: 600000 }); // 10 min per request
 
-    const content = response.content[0];
-    const text = content.type === 'text' ? content.text : 'No response';
+    const text = extractClaudeText(response);
 
     console.log('✅ Claude response received:', text.substring(0, 100) + '...');
 
@@ -3063,7 +3088,7 @@ app.get('/api/config', (req, res) => {
     },
     llm: {
       strategy: cfg?.llm?.strategy ?? process.env.LLM_STRATEGY ?? 'cloud',
-      cloudModel: cfg?.llm?.cloudModel ?? 'claude-sonnet-4-20250514',
+      cloudModel: resolveClaudeCloudModel(cfg?.llm?.cloudModel),
       localModel: cfg?.llm?.localModel ?? process.env.LOCAL_LLM_MODEL ?? 'llama3.1:8b',
     },
     travelAgent: {
@@ -3119,6 +3144,9 @@ app.post('/api/config', express.json(), (req, res) => {
       if (incoming.travelAgent.resyPassword === '••••••••' || incoming.travelAgent.resyPassword === '') {
         incoming.travelAgent.resyPassword = cfg.travelAgent.resyPassword || '';
       }
+    }
+    if (incoming.llm) {
+      incoming.llm.cloudModel = resolveClaudeCloudModel(incoming.llm.cloudModel);
     }
     fs.writeFileSync(CONFIG_PATH, JSON.stringify(incoming, null, 2), 'utf8');
     console.log('📝 Configuration saved to', CONFIG_PATH);

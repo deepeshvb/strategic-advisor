@@ -215,7 +215,7 @@ app.post('/api/ai/analyze', async (req, res) => {
     });
     
     const response = await anthropic.messages.create({
-      model: 'claude-sonnet-4-20250514',
+      model: 'claude-sonnet-5-5',
       max_tokens: 4000,
       messages: [{ role: 'user', content: query }]
     });

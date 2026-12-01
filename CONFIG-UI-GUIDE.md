@@ -90,7 +90,7 @@ For each channel:
 
 **Options:**
 1. **Cloud API Only** (Current)
-   - Uses Anthropic Claude Sonnet 4
+   - Uses Anthropic Claude Sonnet 5.5
    - Best performance
    - Requires internet
    - Data sent to Anthropic (encrypted)
