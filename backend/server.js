@@ -1,5 +1,5 @@
 /** Version marker - bump to verify new code is deployed */
-const BACKEND_VERSION = '2025-02-13-employee-insights-fix';
+const BACKEND_VERSION = '2026-03-02-can-spam-compliance';
 import express from 'express';
 import multer from 'multer';
 import dotenv from 'dotenv';
@@ -33,6 +33,7 @@ if (!backendHadVars) {
 }
 
 import { transcribeVoiceNote, getFfmpegPath } from './voice-transcription.js';
+import { createEmailCompliance } from './communications/email-compliance.js';
 // Cloud: mount a persistent disk at DATA_DIR (default /data). Local: backend/.
 const DATA_DIR = process.env.DATA_DIR
   ? path.resolve(process.env.DATA_DIR)
@@ -51,6 +52,18 @@ const BEER_MULE_STATE_PATH = path.join(DATA_DIR, 'beer-mule-state.json');
 if (DATA_DIR !== __dirname) {
   console.log(`💾 Persistent data dir: ${DATA_DIR}`);
 }
+
+const emailCompliance = createEmailCompliance({
+  dataDir: DATA_DIR,
+  loadConfig: () => {
+    try {
+      if (fs.existsSync(CONFIG_PATH)) return JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
+    } catch (_) {
+      /* ignore */
+    }
+    return {};
+  },
+});
 
 const app = express();
 // Cloud hosts (Render/Fly/Railway) inject PORT; keep BACKEND_PORT for local Windows installs.
@@ -191,22 +204,72 @@ function getBriefingUnavailableHtml(reason) {
     ${tableBlock}`;
 }
 
+/**
+ * Unified outbound send with CAN-SPAM footer + List-Unsubscribe headers.
+ * kind: 'transactional' (default) | 'commercial'
+ * Commercial/marketing recipients who unsubscribed are skipped.
+ */
+async function sendCompliantEmail({ to, subject, html, text, kind = 'transactional' }) {
+  if (!to || (!useSendGrid && !emailTransporter)) return { sent: false, reason: 'not_configured' };
+  const fromAddr = process.env.SENDGRID_FROM || emailFromAddress || process.env.EMAIL_USER || process.env.GMAIL_USER;
+  const from = `Strategic AI Advisor <${fromAddr}>`;
+  const { payload, suppressed } = emailCompliance.buildMailPayload({
+    to,
+    from,
+    subject,
+    html,
+    text,
+    kind,
+  });
+  if (suppressed && (kind === 'commercial' || kind === 'marketing')) {
+    console.log('📧 Skipped commercial email (unsubscribed):', String(to).replace(/^(.{2}).*@/, '$1***@'));
+    return { sent: false, reason: 'unsubscribed' };
+  }
+  if (!emailCompliance.getSenderIdentity().addressConfigured) {
+    console.warn('⚠️ COMPANY_PHYSICAL_ADDRESS / senderPhysicalAddress not set — CAN-SPAM requires a valid physical postal address on commercial mail.');
+  }
+  if (useSendGrid) {
+    try {
+      await sgMail.send(payload);
+      return { sent: true };
+    } catch (e) {
+      if ((e?.response?.body?.errors?.[0]?.message || '').includes('authorization') && emailTransporter) {
+        console.warn('⚠️ SendGrid failed (invalid API key?), falling back to SMTP');
+        await emailTransporter.sendMail({
+          from: payload.from,
+          to: payload.to,
+          subject: payload.subject,
+          html: payload.html,
+          text: payload.text,
+          headers: payload.headers,
+        });
+        return { sent: true, via: 'smtp_fallback' };
+      }
+      throw e;
+    }
+  }
+  await emailTransporter.sendMail({
+    from: payload.from,
+    to: payload.to,
+    subject: payload.subject,
+    html: payload.html,
+    text: payload.text,
+    headers: payload.headers,
+  });
+  return { sent: true };
+}
+
 // Helper: send email briefing to admin (from config). Optional customHtml; otherwise includes company status.
-async function sendEmailBriefing(toEmail, subjectSuffix = '', customHtml = null) {
+// Scheduled briefings are commercial/relationship digests — include full CAN-SPAM footer.
+async function sendEmailBriefing(toEmail, subjectSuffix = '', customHtml = null, opts = {}) {
   if (!toEmail) return;
-  const from = `Strategic AI Advisor <${emailFromAddress || process.env.EMAIL_USER || process.env.GMAIL_USER}>`;
+  const kind = opts.kind || (String(subjectSuffix).includes('requested') || String(subjectSuffix).includes('Test') ? 'transactional' : 'commercial');
   const subject = `☀️ Briefing ${subjectSuffix} - ${new Date().toLocaleDateString()} ${new Date().toLocaleTimeString()}`;
   const hasCustom = customHtml != null && customHtml !== '' && String(customHtml).trim() !== 'null';
   const companyBlock = hasCustom ? customHtml : getCompanyBriefingHtml();
   if (!hasCustom) console.log('📧 sendEmailBriefing: no custom content — using getCompanyBriefingHtml() [All systems operational]');
   const html = `<h2>Strategic AI Advisor Briefing</h2><p>Your daily briefing is ready.</p>${companyBlock}<p>— Your Strategic AI Advisor</p>`;
-
-  if (useSendGrid) {
-    const sgFrom = process.env.SENDGRID_FROM || emailFromAddress;
-    await sgMail.send({ to: toEmail, from: `Strategic AI Advisor <${sgFrom}>`, subject, html });
-  } else if (emailTransporter) {
-    await emailTransporter.sendMail({ from, to: toEmail, subject, html });
-  }
+  await sendCompliantEmail({ to: toEmail, subject, html, kind });
 }
 
 // Generate live briefing HTML (and optional short voice script) from real channel data.
@@ -290,24 +353,13 @@ Do not give a generic "all good" summary when there is real unread or not-copied
   }
 }
 
-// Helper: send custom email reply (for agent responses via email)
-async function sendEmailReply(toEmail, subject, bodyText) {
+// Helper: send custom email reply (for agent responses via email).
+// opts.kind: 'transactional' (default) | 'commercial'
+async function sendEmailReply(toEmail, subject, bodyText, opts = {}) {
   if (!toEmail || (!useSendGrid && !emailTransporter)) return;
-  const html = `<div style="font-family:'Aptos',Aptos,'Segoe UI',sans-serif;font-size:12pt;max-width:600px"><pre style="font-family:inherit;font-size:12pt;white-space:pre-wrap;word-wrap:break-word;margin:0">${bodyText.replace(/</g, '&lt;').replace(/>/g, '&gt;')}</pre></div>`;
-  const from = `Strategic AI Advisor <${emailFromAddress || process.env.EMAIL_USER || process.env.GMAIL_USER}>`;
-  const fromAddr = process.env.SENDGRID_FROM || emailFromAddress;
-  if (useSendGrid) {
-    try {
-      await sgMail.send({ to: toEmail, from: `Strategic AI Advisor <${fromAddr}>`, subject, html });
-    } catch (e) {
-      if ((e?.response?.body?.errors?.[0]?.message || '').includes('authorization') && emailTransporter) {
-        console.warn('⚠️ SendGrid failed (invalid API key?), falling back to SMTP');
-        await emailTransporter.sendMail({ from, to: toEmail, subject, html });
-      } else throw e;
-    }
-  } else if (emailTransporter) {
-    await emailTransporter.sendMail({ from, to: toEmail, subject, html });
-  }
+  const kind = opts.kind || 'transactional';
+  const html = `<div style="font-family:'Aptos',Aptos,'Segoe UI',sans-serif;font-size:12pt;max-width:600px"><pre style="font-family:inherit;font-size:12pt;white-space:pre-wrap;word-wrap:break-word;margin:0">${String(bodyText).replace(/</g, '&lt;').replace(/>/g, '&gt;')}</pre></div>`;
+  await sendCompliantEmail({ to: toEmail, subject, html, text: String(bodyText), kind });
 }
 
 /** Detect if the user is asking for a draft email response (with tone/style options). */
@@ -437,6 +489,28 @@ app.post('/webhook/email', upload.any(), async (req, res) => {
   text = stripEmailSignature(text);
   const lowerSubject = subject.toLowerCase();
   const lowerText = text.toLowerCase();
+
+  // CAN-SPAM: honor plain-language unsubscribe replies promptly
+  const wantsUnsubscribe =
+    /^(unsubscribe|opt[\s-]?out|stop|remove me)\b/i.test(lowerSubject.trim()) ||
+    /^(unsubscribe|opt[\s-]?out|stop|remove me)\b/i.test(lowerText.trim()) ||
+    (lowerSubject.includes('unsubscribe') && lowerText.length < 200);
+  if (wantsUnsubscribe && senderEmail) {
+    emailCompliance.recordUnsubscribe(senderEmail, { source: 'inbound-email-reply' });
+    try {
+      await sendEmailReply(
+        senderEmail,
+        'Re: Unsubscribed',
+        `You have been unsubscribed from marketing emails (${senderEmail}). Transactional replies you request may still be delivered.`,
+        { kind: 'transactional' }
+      );
+    } catch (e) {
+      console.warn('📧 Unsubscribe confirmation send failed:', e.message);
+    }
+    console.log('📧 CAN-SPAM unsubscribe via inbound email:', senderEmail);
+    return;
+  }
+
   const wantsBriefing =
     lowerSubject === 'brief' || lowerSubject === 'briefing' || lowerSubject === 'status' || lowerText === 'brief' || lowerText === 'briefing' || lowerText === 'status' || /\b(status|briefing|brief)\b/.test(lowerText);
 
@@ -1311,6 +1385,49 @@ async function fetchChannelDataForEmployee(employeeName, options = {}) {
 }
 
 // Instant ping - no Azure/Graph, returns immediately. Use to verify server is reachable.
+// ----- CAN-SPAM: unsubscribe + compliance status -----
+app.get('/api/email/compliance', (req, res) => {
+  res.json({ success: true, ...emailCompliance.status() });
+});
+
+app.get('/api/email/unsubscribe', (req, res) => {
+  const email = String(req.query.email || '').trim();
+  const token = String(req.query.token || '').trim();
+  if (!email || !token || !emailCompliance.verifyUnsubscribeToken(email, token)) {
+    return res.status(400).type('html').send(`<!doctype html><html><body style="font-family:Arial,sans-serif;max-width:560px;margin:40px auto;padding:0 16px">
+      <h1>Unsubscribe link invalid</h1>
+      <p>This unsubscribe link is missing or invalid. Reply to any message with “unsubscribe” or contact the sender.</p>
+    </body></html>`);
+  }
+  const result = emailCompliance.recordUnsubscribe(email, {
+    source: 'one-click-get',
+    ip: req.ip,
+    userAgent: req.get('user-agent'),
+  });
+  console.log('📧 CAN-SPAM unsubscribe recorded:', result.email);
+  res.type('html').send(`<!doctype html><html><body style="font-family:Arial,sans-serif;max-width:560px;margin:40px auto;padding:0 16px">
+    <h1>You are unsubscribed</h1>
+    <p><strong>${String(result.email).replace(/</g, '&lt;')}</strong> will no longer receive marketing emails from Strategic AI Advisor.</p>
+    <p>Transactional messages (replies you request) may still be delivered.</p>
+  </body></html>`);
+});
+
+// RFC 8058 one-click unsubscribe (List-Unsubscribe-Post)
+app.post('/api/email/unsubscribe', express.urlencoded({ extended: true }), (req, res) => {
+  const email = String(req.query.email || req.body?.email || '').trim();
+  const token = String(req.query.token || req.body?.token || '').trim();
+  if (!email || !token || !emailCompliance.verifyUnsubscribeToken(email, token)) {
+    return res.status(400).json({ success: false, error: 'Invalid unsubscribe request' });
+  }
+  const result = emailCompliance.recordUnsubscribe(email, {
+    source: 'one-click-post',
+    ip: req.ip,
+    userAgent: req.get('user-agent'),
+  });
+  console.log('📧 CAN-SPAM one-click unsubscribe recorded:', result.email);
+  res.status(200).json({ success: true, email: result.email });
+});
+
 app.get('/api/ping', (req, res) => {
   res.json({ ok: true, timestamp: new Date().toISOString(), message: 'Backend is reachable' });
 });
@@ -3029,6 +3146,8 @@ app.get('/api/config', (req, res) => {
   const cfg = loadConfig();
   const intervalVal = cfg?.monitoring?.intervalMinutes ?? process.env.MONITORING_INTERVAL_MINUTES ?? '15';
   res.json({
+    senderLegalName: cfg?.senderLegalName ?? process.env.COMPANY_LEGAL_NAME ?? '',
+    senderPhysicalAddress: cfg?.senderPhysicalAddress ?? process.env.COMPANY_PHYSICAL_ADDRESS ?? '',
     ceo: {
       phoneNumber: cfg?.ceo?.phoneNumber ?? process.env.CEO_PHONE_NUMBER ?? '',
       whatsappNumber: cfg?.ceo?.whatsappNumber ?? process.env.CEO_WHATSAPP_NUMBER ?? '',
@@ -3280,7 +3399,7 @@ async function runStarkRecommendations(opts = {}) {
     }).join('\n');
     msg += `${buyList}\n\nFull daily digest will be sent at scheduled time.`;
     if (adminEmail && (useSendGrid || emailTransporter)) {
-      await sendEmailReply(adminEmail, 'StarkNavigator – Hot buy alert', msg);
+      await sendEmailReply(adminEmail, 'StarkNavigator – Hot buy alert', msg, { kind: 'commercial' });
       console.log('📧 StarkNavigator: hot alert sent by email');
     }
     if (adminWhatsApp && twilioClient) {
@@ -3341,7 +3460,7 @@ app.post('/api/stark-navigator/evaluate-purchase', express.json(), async (req, r
     if (hot && hotAlertEnabled && (adminEmail || adminWhatsApp)) {
       const msg = `🔥 StarkNavigator – Hot deal alert\n\n${description.slice(0, 200)}${description.length > 200 ? '…' : ''}\n\nRecommendation: ${action}\n${reason}`;
       if (adminEmail && (useSendGrid || emailTransporter)) {
-        await sendEmailReply(adminEmail, 'StarkNavigator – Hot deal alert', msg);
+        await sendEmailReply(adminEmail, 'StarkNavigator – Hot deal alert', msg, { kind: 'commercial' });
         console.log('📧 StarkNavigator: big-purchase hot alert sent by email');
       }
       if (adminWhatsApp && twilioClient) {
@@ -3377,7 +3496,7 @@ app.post('/api/stark-navigator/daily-send', express.json(), async (req, res) => 
     });
     const body = `StarkNavigator – Daily recommendations\n\n${bestBetLine}${lines.length ? lines.join('\n') : 'No recommendations today.'}`;
     if (adminEmail && (useSendGrid || emailTransporter)) {
-      await sendEmailReply(adminEmail, 'StarkNavigator – Daily recommendations', body);
+      await sendEmailReply(adminEmail, 'StarkNavigator – Daily recommendations', body, { kind: 'commercial' });
     }
     if (adminWhatsApp && twilioClient && body.length <= 1400) {
       try {
@@ -4023,7 +4142,7 @@ async function sendBeerMulePostAlert(payload) {
 
   if (emailTo && emailConfigured) {
     try {
-      await sendEmailReply(emailTo, subject, bodyText);
+      await sendEmailReply(emailTo, subject, bodyText, { kind: 'commercial' });
       emailSent = true;
       console.log('🍺 Beer Mule (Troon): alert sent by email to', emailTo);
     } catch (e) {
@@ -5160,7 +5279,7 @@ Produce the best itinerary: optimal route order (most economical), inter-city tr
         }
         for (const email of additionalEmails) {
           if (email && (useSendGrid || emailTransporter)) {
-            await sendEmailReply(email, subject, planTextWithConfirm);
+            await sendEmailReply(email, subject, planTextWithConfirm, { kind: 'commercial' });
             console.log('📧 Henry: plan sent to additional email', email);
           }
         }
@@ -7031,7 +7150,7 @@ function startMonitoring(boundPort) {
           return line;
         });
         const body = `StarkNavigator – Daily recommendations\n\n${bestBetLine}${lines.length ? lines.join('\n') : 'No recommendations today.'}`;
-        if (adminEmail && (useSendGrid || emailTransporter)) await sendEmailReply(adminEmail, 'StarkNavigator – Daily recommendations', body);
+        if (adminEmail && (useSendGrid || emailTransporter)) await sendEmailReply(adminEmail, 'StarkNavigator – Daily recommendations', body, { kind: 'commercial' });
         if (adminWhatsApp && twilioClient && body.length <= 1400) {
           try { await sendWhatsApp(body, false, `whatsapp:${String(adminWhatsApp).replace(/^\+/, '').replace(/^whatsapp:/i, '')}`); } catch (_) {}
         } else if (adminWhatsApp && twilioClient) {
