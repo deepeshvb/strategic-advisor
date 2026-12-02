@@ -1,17 +1,25 @@
 import nodemailer from 'nodemailer';
 import dotenv from 'dotenv';
+import path from 'path';
+import { fileURLToPath } from 'url';
+import { createEmailCompliance } from './email-compliance.js';
 
 dotenv.config({ path: '.env.backend' });
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const dataDir = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : path.resolve(__dirname, '..');
 
 interface EmailOptions {
   subject: string;
   body: string;
   isHTML?: boolean;
+  kind?: 'transactional' | 'commercial';
 }
 
 class EmailService {
   private transporter: nodemailer.Transporter;
   private ceoEmail: string;
+  private compliance = createEmailCompliance({ dataDir });
 
   constructor() {
     this.ceoEmail = process.env.CEO_EMAIL || '';
@@ -27,18 +35,36 @@ class EmailService {
   }
 
   /**
-   * Send email to CEO
+   * Send email to CEO (CAN-SPAM footer + List-Unsubscribe)
    */
   async sendEmail(options: EmailOptions): Promise<void> {
     try {
-      const mailOptions = {
-        from: `Strategic AI Advisor <${process.env.GMAIL_USER}>`,
+      const from = `Strategic AI Advisor <${process.env.GMAIL_USER}>`;
+      const kind = options.kind || 'transactional';
+      const html = options.isHTML
+        ? options.body
+        : `<pre style="white-space:pre-wrap;font-family:inherit">${options.body.replace(/</g, '&lt;').replace(/>/g, '&gt;')}</pre>`;
+      const { payload, suppressed } = this.compliance.buildMailPayload({
         to: this.ceoEmail,
+        from,
         subject: options.subject,
-        [options.isHTML ? 'html' : 'text']: options.body,
-      };
+        html,
+        text: options.isHTML ? undefined : options.body,
+        kind,
+      });
+      if (suppressed && kind === 'commercial') {
+        console.log('📧 Skipped commercial email (unsubscribed)');
+        return;
+      }
 
-      const info = await this.transporter.sendMail(mailOptions);
+      const info = await this.transporter.sendMail({
+        from: payload.from,
+        to: payload.to,
+        subject: payload.subject,
+        html: payload.html,
+        text: payload.text,
+        headers: payload.headers,
+      });
       console.log(`✅ Email sent: ${info.messageId}`);
     } catch (error) {
       console.error('❌ Email error:', error);
@@ -89,6 +115,7 @@ class EmailService {
       subject,
       body,
       isHTML: true,
+      kind: 'commercial',
     });
   }
 
@@ -134,6 +161,7 @@ class EmailService {
       subject,
       body,
       isHTML: true,
+      kind: 'commercial',
     });
   }
 }
