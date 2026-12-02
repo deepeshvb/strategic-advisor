@@ -31,9 +31,9 @@ Use the same email you verified in step 3 for `SENDGRID_FROM`.
    SendGrid (and other ESPs) pause marketing when messages lack a physical address or unsubscribe mechanism.
    - Set in `.env.backend`:
      ```env
-     COMPANY_LEGAL_NAME=Your Company LLC
-     COMPANY_PHYSICAL_ADDRESS=123 Main St, City, ST 12345, USA
-     EMAIL_UNSUBSCRIBE_BASE_URL=https://your-public-backend.example.com
+     COMPANY_LEGAL_NAME=Jersey Technology Partners LLC
+     COMPANY_PHYSICAL_ADDRESS=44 Milltown Rd., 2nd Floor, East Brunswick, NJ 08816, USA
+     EMAIL_UNSUBSCRIBE_BASE_URL=https://webhook.lobstermoltys.com
      ```
    - Or set **Legal / company name** and **Physical mailing address** under Config → General → Email sender (CAN-SPAM).
    - Outbound mail automatically includes a footer, `List-Unsubscribe` headers, and honors `/api/email/unsubscribe`.
