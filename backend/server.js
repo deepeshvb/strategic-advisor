@@ -1,5 +1,5 @@
 /** Version marker - bump to verify new code is deployed */
-const BACKEND_VERSION = '2026-03-02-can-spam-compliance';
+const BACKEND_VERSION = '2026-12-03-render-crash-139-fix';
 import express from 'express';
 import multer from 'multer';
 import dotenv from 'dotenv';
@@ -1023,8 +1023,17 @@ async function testCompanyChannels(company, { fetchTeamsData, fetchMailData, fet
 async function fetchAllChannelDataForContext(employeeNameOrNames = null, options = {}) {
   const FETCH_TIMEOUT_MS = parseInt(process.env.BRIEFING_FETCH_TIMEOUT_MS, 10) || 3600000; // 60 min default — full tenant (all mailboxes) can take 20–45 min; set BRIEFING_FETCH_TIMEOUT_MS in .env to raise further if needed
   const employeeNames = Array.isArray(employeeNameOrNames) ? employeeNameOrNames : (employeeNameOrNames ? [employeeNameOrNames] : []);
-  const { comprehensive = false, daysBack = 90, receivedSince: optionsReceivedSince } = options;
+  const { comprehensive = false, daysBack = 90, receivedSince: optionsReceivedSince, cacheMode = false } = options;
   const receivedSince = optionsReceivedSince != null ? optionsReceivedSince : (employeeNames.length ? getReceivedSinceISO(daysBack) : null);
+  // Background cache on small Render plans must stay light — full tenant pulls caused exit 139 (SIGSEGV/OOM) ~50s after boot.
+  const cloudCacheCaps = cacheMode && IS_CLOUD
+    ? {
+        maxUsers: Math.min(25, Math.max(1, parseInt(process.env.CHANNEL_CACHE_MAX_USERS, 10) || 20)),
+        messagesPerUser: Math.min(10, Math.max(1, parseInt(process.env.CHANNEL_CACHE_MESSAGES_PER_USER, 10) || 5)),
+        ceoMsgs: Math.min(40, Math.max(1, parseInt(process.env.CHANNEL_CACHE_CEO_MSGS, 10) || 30)),
+        imapPerFolder: Math.min(40, Math.max(1, parseInt(process.env.CHANNEL_CACHE_IMAP_PER_FOLDER, 10) || 25)),
+      }
+    : null;
 
   const fetchPromise = (async () => {
     try {
@@ -1074,6 +1083,18 @@ async function fetchAllChannelDataForContext(employeeNameOrNames = null, options
         const cfgMsg = parseInt(emailCfg.messagesPerUser, 10);
         messagesPerUser = Math.min(500, cfgMsg && cfgMsg > 0 ? Math.max(cfgMsg, 35) : (comprehensive ? 50 : 40));
       }
+      if (cloudCacheCaps) {
+        maxUsers = Math.min(maxUsers, cloudCacheCaps.maxUsers);
+        messagesPerUser = Math.min(messagesPerUser, cloudCacheCaps.messagesPerUser);
+        console.log(`📦 Cloud cache mode: capping Graph fetch to ${maxUsers} users × ${messagesPerUser} msgs (avoid Render OOM/exit 139)`);
+      } else if (IS_CLOUD && !employeeNames.length) {
+        // Soft cap for non-cache cloud pulls (briefings) — still fuller than cache, safer than 100+ mailboxes on 512MB.
+        const softMax = Math.min(60, Math.max(1, parseInt(process.env.CLOUD_MAX_USERS, 10) || 40));
+        if (maxUsers > softMax) {
+          console.log(`☁️ Cloud soft-cap: reducing maxUsers ${maxUsers} → ${softMax}`);
+          maxUsers = softMax;
+        }
+      }
       const ceoEmail = toFetch[0].channels?.email?.adminEmail || toFetch[0].channels?.teams?.userPrincipalName;
       const ceoEmailForFetch = toFetch[0].channels?.email?.adminEmail || toFetch[0].channels?.teams?.userPrincipalName;
       const prioritizeEmails = [ceoEmail, ...employeeNames].filter(Boolean);
@@ -1082,7 +1103,8 @@ async function fetchAllChannelDataForContext(employeeNameOrNames = null, options
       }
       const emailPromise = hasOutlookMonitorAll && creds?.azureAppId && typeof fetchMailFromAllUsers === 'function'
         ? (async () => {
-            const ceoMsgs = employeeNames.length ? (comprehensive ? 250 : 150) : 80;
+            let ceoMsgs = employeeNames.length ? (comprehensive ? 250 : 150) : 80;
+            if (cloudCacheCaps) ceoMsgs = Math.min(ceoMsgs, cloudCacheCaps.ceoMsgs);
             const ceoOptions = employeeNames.length && receivedSince ? { receivedSince } : {};
             // Fetch from every company with Outlook + Azure so we include all tenants (e.g. Jersey Tech + Othain)
             const outlookCompanies = toFetch.filter((c) => isOutlookEmail(c) && (c.channels?.teams?.azureAppId || c.channels?.calendar?.azureAppId));
@@ -1146,7 +1168,8 @@ async function fetchAllChannelDataForContext(employeeNameOrNames = null, options
           const provider = (ch.email?.provider || 'outlook').toLowerCase();
           if (provider === 'gmail' || provider === 'imap') {
             const { fetchMailViaImap } = await import('./services/imap-service.js');
-            email = await fetchMailViaImap(ch.email, { messagesPerFolder: 80, receivedSince });
+            const imapLimit = cloudCacheCaps?.imapPerFolder || 80;
+            email = await fetchMailViaImap(ch.email, { messagesPerFolder: imapLimit, receivedSince });
           } else if (creds?.azureAppId) {
             if (emailPromise) {
               email = await emailPromise;
@@ -1175,7 +1198,8 @@ async function fetchAllChannelDataForContext(employeeNameOrNames = null, options
           for (const mb of addMailboxes) {
             if (!mb.adminEmail || (!mb.appPassword && !mb.oauthRefreshToken)) continue;
             try {
-              const result = await fetchMailViaImap(mb, { messagesPerFolder: 80, receivedSince });
+              const imapLimit = cloudCacheCaps?.imapPerFolder || 80;
+              const result = await fetchMailViaImap(mb, { messagesPerFolder: imapLimit, receivedSince });
               if (result.byUser?.length) email.byUser.push(...result.byUser);
             } catch (_) { /* skip failed mailbox */ }
           }
@@ -1238,6 +1262,7 @@ async function fetchAllChannelDataForContext(employeeNameOrNames = null, options
 // Background cache for full channel data — person/insight queries use this so replies are fast and full-scope fetch runs on a schedule
 const CHANNEL_CACHE_MAX_AGE_MS = Math.max(30 * 60 * 1000, parseInt(process.env.CHANNEL_CACHE_MAX_AGE_MS, 10) || 45 * 60 * 1000); // 45 min default
 let channelDataCache = { data: null, timestamp: 0 };
+let channelCacheRefreshInFlight = false;
 
 function getCachedChannelData() {
   if (!channelDataCache.data || !channelDataCache.data.companies?.length) return null;
@@ -1246,9 +1271,26 @@ function getCachedChannelData() {
   return channelDataCache.data;
 }
 
-async function refreshChannelDataCache() {
+function logMemory(label) {
   try {
-    const data = await fetchAllChannelDataForContext();
+    const m = process.memoryUsage();
+    const mb = (n) => `${Math.round(n / 1024 / 1024)}MB`;
+    console.log(`🧠 Memory [${label}]: rss=${mb(m.rss)} heap=${mb(m.heapUsed)}/${mb(m.heapTotal)} ext=${mb(m.external)}`);
+  } catch (_) {
+    /* ignore */
+  }
+}
+
+async function refreshChannelDataCache() {
+  if (channelCacheRefreshInFlight) {
+    console.log('📦 Channel cache refresh already in flight — skipping overlap');
+    return;
+  }
+  channelCacheRefreshInFlight = true;
+  logMemory('cache-refresh-start');
+  try {
+    // On cloud, always use cacheMode caps so scheduled refreshes cannot OOM the starter instance.
+    const data = await fetchAllChannelDataForContext(null, { cacheMode: true });
     if (data?.companies?.length && !data._fetchTimeout && !data._error) {
       channelDataCache = { data, timestamp: Date.now() };
       const mailboxes = (data.companies || []).reduce((s, c) => s + (c.channels?.email?.byUser?.length || 0), 0);
@@ -1258,6 +1300,9 @@ async function refreshChannelDataCache() {
     }
   } catch (err) {
     console.warn('📦 Channel data cache refresh failed:', err.message);
+  } finally {
+    channelCacheRefreshInFlight = false;
+    logMemory('cache-refresh-end');
   }
 }
 
@@ -2167,6 +2212,7 @@ app.get('/api/debug/last-error', (req, res) => {
 
 // Health check
 app.get('/health', (req, res) => {
+  const mem = process.memoryUsage();
   res.json({
     status: 'running',
     service: 'Strategic AI Advisor - Backend',
@@ -2175,6 +2221,16 @@ app.get('/health', (req, res) => {
     dataDir: DATA_DIR,
     uptime: process.uptime(),
     timestamp: new Date().toISOString(),
+    memory: {
+      rssMB: Math.round(mem.rss / 1024 / 1024),
+      heapUsedMB: Math.round(mem.heapUsed / 1024 / 1024),
+      heapTotalMB: Math.round(mem.heapTotal / 1024 / 1024),
+    },
+    channelCache: {
+      ready: !!getCachedChannelData(),
+      ageSec: channelDataCache.timestamp ? Math.round((Date.now() - channelDataCache.timestamp) / 1000) : null,
+      refreshInFlight: channelCacheRefreshInFlight,
+    },
     services: {
       twilio: !!twilioClient,
       claude: !!anthropicClient,
@@ -6952,13 +7008,18 @@ function startMonitoring(boundPort) {
     console.log('📂 Briefings: companies-config ready —', companies.length, 'companies,', withChannels, 'with channels');
   }
 
-  // Schedule monitoring every X minutes — refresh full channel data cache for fast person/insight queries
+  // Schedule monitoring every X minutes — refresh channel data cache for fast person/insight queries
   cron.schedule(`*/${intervalMinutes} * * * *`, () => {
     console.log('🔄 Running monitoring cycle...');
     refreshChannelDataCache().then(() => console.log('✅ Monitoring cycle complete')).catch(() => console.log('✅ Monitoring cycle complete'));
   });
-  // First cache refresh shortly after startup so person queries have data without waiting for first cron
-  setTimeout(() => { refreshChannelDataCache(); }, 30 * 1000);
+  // Defer first cache refresh on cloud so the process can pass health checks before Graph/IMAP work.
+  // 30s was too aggressive on Render starter and correlated with exit 139 crash loops.
+  const firstCacheDelayMs = IS_CLOUD
+    ? Math.max(60_000, parseInt(process.env.CHANNEL_CACHE_START_DELAY_MS, 10) || 120_000)
+    : 30_000;
+  console.log(`📦 First channel cache refresh scheduled in ${Math.round(firstCacheDelayMs / 1000)}s`);
+  setTimeout(() => { refreshChannelDataCache(); }, firstCacheDelayMs);
 
   // Parse "HH:mm" to cron "minute hour"
   function parseTimeToCron(timeStr) {
@@ -7294,10 +7355,23 @@ function startServer() {
   tryListen(PORT);
 }
 
-// Graceful shutdown
+// Graceful shutdown / crash diagnostics (helps diagnose Render exit 139 vs JS errors)
 process.on('SIGINT', () => {
   console.log('\n🛑 Shutting down gracefully...');
   process.exit(0);
+});
+process.on('SIGTERM', () => {
+  console.log('\n🛑 Received SIGTERM — shutting down...');
+  logMemory('sigterm');
+  process.exit(0);
+});
+process.on('uncaughtException', (err) => {
+  console.error('💥 uncaughtException:', err?.stack || err);
+  logMemory('uncaughtException');
+});
+process.on('unhandledRejection', (reason) => {
+  console.error('💥 unhandledRejection:', reason?.stack || reason);
+  logMemory('unhandledRejection');
 });
 
 // Start the service
