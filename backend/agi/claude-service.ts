@@ -36,7 +36,7 @@ class ClaudeService {
       const systemPrompt = this.getAGISystemPrompt();
 
       const response = await this.client.messages.create({
-        model: 'claude-3-5-sonnet-20241022',
+        model: process.env.ANTHROPIC_MODEL || 'claude-sonnet-5-5',
         max_tokens: 4000,
         temperature: 0.7,
         system: systemPrompt,
