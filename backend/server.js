@@ -1,5 +1,5 @@
 /** Version marker - bump to verify new code is deployed */
-const BACKEND_VERSION = '2026-12-03-render-crash-139-fix';
+const BACKEND_VERSION = '2026-12-03-render-oom-hardening';
 import express from 'express';
 import multer from 'multer';
 import dotenv from 'dotenv';
@@ -280,11 +280,17 @@ async function generateLiveBriefingHtml(mode, opts = {}) {
   const label = isMorning ? 'Start of day' : 'End of day';
   try {
     console.log(`📊 Fetching live channel data for ${label} briefing...`);
-    const channelData = await fetchAllChannelDataForContext();
+    // Prefer in-memory cache on cloud so briefings don't trigger a second full Graph pull.
+    let channelData = getCachedChannelData();
+    if (channelData) {
+      console.log(`📊 ${label} briefing: using channel cache (age ${Math.round((Date.now() - channelDataCache.timestamp) / 1000)}s)`);
+    } else {
+      channelData = await fetchAllChannelDataForContext(null, { cacheMode: IS_CLOUD });
+    }
     let contextStr = '';
     if (channelData?.companies?.length) {
       const jsonStr = JSON.stringify(channelData, null, 2);
-      const ctxLimit = 60000;
+      const ctxLimit = IS_CLOUD ? 35000 : 60000;
       contextStr = jsonStr.length > ctxLimit ? jsonStr.slice(0, ctxLimit) + '\n...[truncated]' : jsonStr;
       const totalMessages = (channelData.companies || []).reduce((sum, c) => {
         const byUser = c.channels?.email?.byUser || [];
@@ -685,7 +691,12 @@ app.post('/webhook/email', upload.any(), async (req, res) => {
             channelData = await fetchAllChannelDataForContext(employeeNames, { comprehensive, daysBack, receivedSince });
           }
           for (const employeeName of employeeNames) {
-              const employeeData = await fetchChannelDataForEmployee(employeeName, { receivedSince, messagesPerUser: comprehensive ? 300 : (employeeNames.length ? 220 : 150) });
+              const employeeData = await fetchChannelDataForEmployee(employeeName, {
+                receivedSince,
+                messagesPerUser: IS_CLOUD
+                  ? (comprehensive ? 25 : 20)
+                  : (comprehensive ? 300 : (employeeNames.length ? 220 : 150)),
+              });
               if (employeeData.companies?.length) {
                 const emp = employeeData.companies[0];
                 const empEmail = emp.channels?.email?._matchedUser?.userPrincipalName || emp.channels?.email?.byUser?.[0]?.userEmail;
@@ -1025,13 +1036,29 @@ async function fetchAllChannelDataForContext(employeeNameOrNames = null, options
   const employeeNames = Array.isArray(employeeNameOrNames) ? employeeNameOrNames : (employeeNameOrNames ? [employeeNameOrNames] : []);
   const { comprehensive = false, daysBack = 90, receivedSince: optionsReceivedSince, cacheMode = false } = options;
   const receivedSince = optionsReceivedSince != null ? optionsReceivedSince : (employeeNames.length ? getReceivedSinceISO(daysBack) : null);
-  // Background cache on small Render plans must stay light — full tenant pulls caused exit 139 (SIGSEGV/OOM) ~50s after boot.
-  const cloudCacheCaps = cacheMode && IS_CLOUD
+  // Render starter (~512MB): aggressive caps for ALL cloud Graph pulls. Full tenant scans OOM the instance.
+  const cloudCaps = IS_CLOUD
     ? {
-        maxUsers: Math.min(25, Math.max(1, parseInt(process.env.CHANNEL_CACHE_MAX_USERS, 10) || 20)),
-        messagesPerUser: Math.min(10, Math.max(1, parseInt(process.env.CHANNEL_CACHE_MESSAGES_PER_USER, 10) || 5)),
-        ceoMsgs: Math.min(40, Math.max(1, parseInt(process.env.CHANNEL_CACHE_CEO_MSGS, 10) || 30)),
-        imapPerFolder: Math.min(40, Math.max(1, parseInt(process.env.CHANNEL_CACHE_IMAP_PER_FOLDER, 10) || 25)),
+        maxUsers: Math.min(
+          cacheMode ? 12 : (employeeNames.length ? 25 : 15),
+          Math.max(1, parseInt(
+            cacheMode
+              ? (process.env.CHANNEL_CACHE_MAX_USERS || '8')
+              : (employeeNames.length ? (process.env.CLOUD_EMPLOYEE_MAX_USERS || '20') : (process.env.CLOUD_MAX_USERS || '12')),
+            10
+          ))
+        ),
+        messagesPerUser: Math.min(
+          cacheMode ? 5 : (employeeNames.length ? 20 : 8),
+          Math.max(1, parseInt(
+            cacheMode
+              ? (process.env.CHANNEL_CACHE_MESSAGES_PER_USER || '3')
+              : (employeeNames.length ? (process.env.CLOUD_EMPLOYEE_MESSAGES || '15') : (process.env.CLOUD_MAX_MESSAGES_PER_USER || '5')),
+            10
+          ))
+        ),
+        ceoMsgs: Math.min(30, Math.max(1, parseInt(process.env.CHANNEL_CACHE_CEO_MSGS || (cacheMode ? '20' : '40'), 10))),
+        imapPerFolder: Math.min(30, Math.max(1, parseInt(process.env.CHANNEL_CACHE_IMAP_PER_FOLDER || '20', 10))),
       }
     : null;
 
@@ -1083,17 +1110,10 @@ async function fetchAllChannelDataForContext(employeeNameOrNames = null, options
         const cfgMsg = parseInt(emailCfg.messagesPerUser, 10);
         messagesPerUser = Math.min(500, cfgMsg && cfgMsg > 0 ? Math.max(cfgMsg, 35) : (comprehensive ? 50 : 40));
       }
-      if (cloudCacheCaps) {
-        maxUsers = Math.min(maxUsers, cloudCacheCaps.maxUsers);
-        messagesPerUser = Math.min(messagesPerUser, cloudCacheCaps.messagesPerUser);
-        console.log(`📦 Cloud cache mode: capping Graph fetch to ${maxUsers} users × ${messagesPerUser} msgs (avoid Render OOM/exit 139)`);
-      } else if (IS_CLOUD && !employeeNames.length) {
-        // Soft cap for non-cache cloud pulls (briefings) — still fuller than cache, safer than 100+ mailboxes on 512MB.
-        const softMax = Math.min(60, Math.max(1, parseInt(process.env.CLOUD_MAX_USERS, 10) || 40));
-        if (maxUsers > softMax) {
-          console.log(`☁️ Cloud soft-cap: reducing maxUsers ${maxUsers} → ${softMax}`);
-          maxUsers = softMax;
-        }
+      if (cloudCaps) {
+        maxUsers = Math.min(maxUsers, cloudCaps.maxUsers);
+        messagesPerUser = Math.min(messagesPerUser, cloudCaps.messagesPerUser);
+        console.log(`☁️ Cloud Graph cap: ${maxUsers} users × ${messagesPerUser} msgs (cacheMode=${!!cacheMode}, employees=${employeeNames.length})`);
       }
       const ceoEmail = toFetch[0].channels?.email?.adminEmail || toFetch[0].channels?.teams?.userPrincipalName;
       const ceoEmailForFetch = toFetch[0].channels?.email?.adminEmail || toFetch[0].channels?.teams?.userPrincipalName;
@@ -1104,7 +1124,7 @@ async function fetchAllChannelDataForContext(employeeNameOrNames = null, options
       const emailPromise = hasOutlookMonitorAll && creds?.azureAppId && typeof fetchMailFromAllUsers === 'function'
         ? (async () => {
             let ceoMsgs = employeeNames.length ? (comprehensive ? 250 : 150) : 80;
-            if (cloudCacheCaps) ceoMsgs = Math.min(ceoMsgs, cloudCacheCaps.ceoMsgs);
+            if (cloudCaps) ceoMsgs = Math.min(ceoMsgs, cloudCaps.ceoMsgs);
             const ceoOptions = employeeNames.length && receivedSince ? { receivedSince } : {};
             // Fetch from every company with Outlook + Azure so we include all tenants (e.g. Jersey Tech + Othain)
             const outlookCompanies = toFetch.filter((c) => isOutlookEmail(c) && (c.channels?.teams?.azureAppId || c.channels?.calendar?.azureAppId));
@@ -1168,7 +1188,7 @@ async function fetchAllChannelDataForContext(employeeNameOrNames = null, options
           const provider = (ch.email?.provider || 'outlook').toLowerCase();
           if (provider === 'gmail' || provider === 'imap') {
             const { fetchMailViaImap } = await import('./services/imap-service.js');
-            const imapLimit = cloudCacheCaps?.imapPerFolder || 80;
+            const imapLimit = cloudCaps?.imapPerFolder || 80;
             email = await fetchMailViaImap(ch.email, { messagesPerFolder: imapLimit, receivedSince });
           } else if (creds?.azureAppId) {
             if (emailPromise) {
@@ -1198,7 +1218,7 @@ async function fetchAllChannelDataForContext(employeeNameOrNames = null, options
           for (const mb of addMailboxes) {
             if (!mb.adminEmail || (!mb.appPassword && !mb.oauthRefreshToken)) continue;
             try {
-              const imapLimit = cloudCacheCaps?.imapPerFolder || 80;
+              const imapLimit = cloudCaps?.imapPerFolder || 80;
               const result = await fetchMailViaImap(mb, { messagesPerFolder: imapLimit, receivedSince });
               if (result.byUser?.length) email.byUser.push(...result.byUser);
             } catch (_) { /* skip failed mailbox */ }
@@ -1259,16 +1279,26 @@ async function fetchAllChannelDataForContext(employeeNameOrNames = null, options
   return Promise.race([fetchPromise, timeoutPromise]);
 }
 
-// Background cache for full channel data — person/insight queries use this so replies are fast and full-scope fetch runs on a schedule
+// Background cache for channel data — person/insight queries use this so replies are fast
 const CHANNEL_CACHE_MAX_AGE_MS = Math.max(30 * 60 * 1000, parseInt(process.env.CHANNEL_CACHE_MAX_AGE_MS, 10) || 45 * 60 * 1000); // 45 min default
+const CLOUD_RSS_SKIP_MB = Math.max(200, parseInt(process.env.CLOUD_RSS_SKIP_MB, 10) || 380);
 let channelDataCache = { data: null, timestamp: 0 };
 let channelCacheRefreshInFlight = false;
+let heavyFetchChain = Promise.resolve();
 
 function getCachedChannelData() {
   if (!channelDataCache.data || !channelDataCache.data.companies?.length) return null;
   if (channelDataCache.data._fetchTimeout) return null;
   if (Date.now() - channelDataCache.timestamp > CHANNEL_CACHE_MAX_AGE_MS) return null;
   return channelDataCache.data;
+}
+
+function getRssMB() {
+  try {
+    return Math.round(process.memoryUsage().rss / 1024 / 1024);
+  } catch (_) {
+    return 0;
+  }
 }
 
 function logMemory(label) {
@@ -1281,20 +1311,81 @@ function logMemory(label) {
   }
 }
 
+/** Serialize heavy Graph/IMAP work so cache refresh + WhatsApp don't stack and OOM. */
+function withHeavyFetch(label, fn) {
+  const run = async () => {
+    const rss = getRssMB();
+    if (IS_CLOUD && rss >= CLOUD_RSS_SKIP_MB) {
+      console.warn(`☁️ Skipping ${label}: RSS ${rss}MB ≥ ${CLOUD_RSS_SKIP_MB}MB (avoid Render OOM)`);
+      return null;
+    }
+    logMemory(label + '-start');
+    try {
+      return await fn();
+    } finally {
+      logMemory(label + '-end');
+    }
+  };
+  const next = heavyFetchChain.then(run, run);
+  // Keep chain alive even if a task throws
+  heavyFetchChain = next.catch(() => {});
+  return next;
+}
+
+/** Drop bulky fields before keeping channel data in process memory. */
+function slimChannelDataForCache(data) {
+  if (!data?.companies) return data;
+  const slimMsg = (m) => ({
+    subject: m.subject,
+    from: m.from,
+    fromName: m.fromName,
+    toRecipients: Array.isArray(m.toRecipients) ? m.toRecipients.slice(0, 8) : m.toRecipients,
+    ccRecipients: Array.isArray(m.ccRecipients) ? m.ccRecipients.slice(0, 8) : m.ccRecipients,
+    received: m.received,
+    isRead: m.isRead,
+    preview: typeof m.preview === 'string' ? m.preview.slice(0, 160) : m.preview,
+    folder: m.folder,
+    user: m.user,
+    userEmail: m.userEmail,
+  });
+  return {
+    ...data,
+    companies: data.companies.map((c) => {
+      const email = c.channels?.email;
+      if (!email?.byUser) return c;
+      return {
+        ...c,
+        channels: {
+          ...c.channels,
+          email: {
+            ...email,
+            byUser: email.byUser.map((u) => ({
+              ...u,
+              messages: Array.isArray(u.messages) ? u.messages.slice(0, 20).map(slimMsg) : u.messages,
+            })),
+          },
+        },
+      };
+    }),
+  };
+}
+
 async function refreshChannelDataCache() {
   if (channelCacheRefreshInFlight) {
     console.log('📦 Channel cache refresh already in flight — skipping overlap');
     return;
   }
   channelCacheRefreshInFlight = true;
-  logMemory('cache-refresh-start');
   try {
-    // On cloud, always use cacheMode caps so scheduled refreshes cannot OOM the starter instance.
-    const data = await fetchAllChannelDataForContext(null, { cacheMode: true });
+    const data = await withHeavyFetch('cache-refresh', () =>
+      fetchAllChannelDataForContext(null, { cacheMode: true })
+    );
     if (data?.companies?.length && !data._fetchTimeout && !data._error) {
-      channelDataCache = { data, timestamp: Date.now() };
+      channelDataCache = { data: slimChannelDataForCache(data), timestamp: Date.now() };
       const mailboxes = (data.companies || []).reduce((s, c) => s + (c.channels?.email?.byUser?.length || 0), 0);
-      console.log('📦 Channel data cache refreshed:', data.companies.length, 'companies,', mailboxes, 'mailboxes');
+      console.log('📦 Channel data cache refreshed:', data.companies.length, 'companies,', mailboxes, 'mailboxes', `rss=${getRssMB()}MB`);
+    } else if (data == null) {
+      console.warn('📦 Channel cache refresh skipped (memory pressure).');
     } else {
       console.warn('📦 Channel cache refresh: no data (timeout or error) — person queries may fall back to live fetch.');
     }
@@ -1302,7 +1393,6 @@ async function refreshChannelDataCache() {
     console.warn('📦 Channel data cache refresh failed:', err.message);
   } finally {
     channelCacheRefreshInFlight = false;
-    logMemory('cache-refresh-end');
   }
 }
 
@@ -1383,7 +1473,11 @@ function getReceivedSinceISO(daysBack) {
 /** Fetch channel data for a SPECIFIC employee (when CEO asks about one person). options: { receivedSince, messagesPerUser } */
 async function fetchChannelDataForEmployee(employeeName, options = {}) {
   const FETCH_TIMEOUT_MS = 90000; // slightly longer for comprehensive
-  const messagesPerUser = options.messagesPerUser ?? 150;
+  let messagesPerUser = options.messagesPerUser ?? 150;
+  if (IS_CLOUD) {
+    const cloudEmpMsgs = Math.max(1, parseInt(process.env.CLOUD_EMPLOYEE_MESSAGES, 10) || 20);
+    messagesPerUser = Math.min(messagesPerUser, cloudEmpMsgs);
+  }
   const receivedSince = options.receivedSince ?? null;
   const fn = async () => {
     try {
@@ -2919,7 +3013,12 @@ Or ask me anything! You can also send a voice note. Examples:
                 channelData = await fetchAllChannelDataForContext(employeeNames, { comprehensive, daysBack, receivedSince });
               }
               for (const employeeName of employeeNames) {
-              const employeeData = await fetchChannelDataForEmployee(employeeName, { receivedSince, messagesPerUser: comprehensive ? 300 : (employeeNames.length ? 220 : 150) });
+              const employeeData = await fetchChannelDataForEmployee(employeeName, {
+                receivedSince,
+                messagesPerUser: IS_CLOUD
+                  ? (comprehensive ? 25 : 20)
+                  : (comprehensive ? 300 : (employeeNames.length ? 220 : 150)),
+              });
               if (employeeData.companies?.length) {
                 const emp = employeeData.companies[0];
                 const empEmail = emp.channels?.email?._matchedUser?.userPrincipalName || emp.channels?.email?.byUser?.[0]?.userEmail;
