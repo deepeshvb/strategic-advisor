@@ -487,6 +487,11 @@ app.post('/webhook/email', upload.any(), async (req, res) => {
 
   const rawEmailBodyForDraft = text ? String(text).slice(0, 12000) : ''; // keep for draft-reply context
   text = stripEmailSignature(text);
+  // SendGrid raw MIME often yields only a signature; fall back to subject as the request
+  if ((!text || text.length < 40) && subject) {
+    console.log('📧 Inbound email body empty/signature-only — using subject as query:', subject);
+    text = subject;
+  }
   const lowerSubject = subject.toLowerCase();
   const lowerText = text.toLowerCase();
 
@@ -512,7 +517,10 @@ app.post('/webhook/email', upload.any(), async (req, res) => {
   }
 
   const wantsBriefing =
-    lowerSubject === 'brief' || lowerSubject === 'briefing' || lowerSubject === 'status' || lowerText === 'brief' || lowerText === 'briefing' || lowerText === 'status' || /\b(status|briefing|brief)\b/.test(lowerText);
+    lowerSubject === 'brief' || lowerSubject === 'briefing' || lowerSubject === 'status' ||
+    lowerText === 'brief' || lowerText === 'briefing' || lowerText === 'status' ||
+    /\b(status|briefing|brief)\b/.test(lowerSubject) ||
+    /\b(status|briefing|brief)\b/.test(lowerText);
 
   const wantsKandidly = (lowerSubject.includes('kandidly') || lowerText.includes('kandidly') || lowerSubject.includes('screen candidate') || lowerText.includes('screen candidate') || lowerSubject.includes('hiring screen') || lowerText.includes('hiring screen')) && (loadConfig()?.kandidly?.enabled === true);
 
@@ -2197,6 +2205,7 @@ async function sendWhatsApp(message, urgent = false, toNumber = null) {
   if (!fromNumber || !toFormatted) {
     throw new Error('WhatsApp From/To missing. Set TWILIO_WHATSAPP_NUMBER and CEO_PHONE_NUMBER (E.164).');
   }
+  // Sandbox sender is +14155238886; a normal SMS Twilio number will fail with "could not find a Channel"
 
   // Twilio WhatsApp limit: 1600 chars per message; split into multiple messages if needed
   const MAX_PER_MSG = 1500;
@@ -2222,14 +2231,17 @@ async function sendWhatsApp(message, urgent = false, toNumber = null) {
       sentCount++;
       console.log(`✅ WhatsApp sent part ${j + 1}/${chunks.length} to ${toFormatted}`);
     } catch (err) {
-      console.error(`❌ WhatsApp part ${j + 1}/${chunks.length} failed:`, err.message);
+      console.error(`❌ WhatsApp part ${j + 1}/${chunks.length} failed:`, err.message, `| from=${fromNumber} to=${toFormatted}`);
+      if (/could not find a Channel|same channel/i.test(err.message || '')) {
+        console.error('💡 Set Render env TWILIO_WHATSAPP_NUMBER to your Twilio WhatsApp sender (sandbox: +14155238886), then Save.');
+      }
       try {
         await new Promise((r) => setTimeout(r, 2000));
         await sendPart();
         sentCount++;
         console.log(`✅ WhatsApp part ${j + 1} retry succeeded`);
       } catch (retryErr) {
-        console.error(`❌ WhatsApp part ${j + 1} retry failed:`, retryErr.message);
+        console.error(`❌ WhatsApp part ${j + 1} retry failed:`, retryErr.message, `| from=${fromNumber} to=${toFormatted}`);
         try {
           fs.appendFileSync(path.join(projectRoot, 'webhook-errors.log'),
             `${new Date().toISOString()} | WhatsApp part ${j + 1}/${chunks.length} failed | ${retryErr.message}\n`, 'utf8');
