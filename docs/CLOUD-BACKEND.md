@@ -46,4 +46,4 @@ Unchanged: `npm run start:backend` (port 3000) + `npm run dev` (Vite proxies `/a
 - Persistent agent state (config, Henry trips, Beer Mule state) lives on the Render disk at `/data` via `DATA_DIR`.
 - Free Render web services sleep; use at least the **starter** plan so monitoring and webhooks stay awake.
 - Do not commit `.env.backend`. Secrets belong only in the Render dashboard.
-- **Exit 139 (SIGSEGV) crash loops:** usually memory pressure from the enterprise Graph “monitor all mailboxes” cache refresh on a 512MB instance. The backend now caps/defers that background refresh on cloud (`CHANNEL_CACHE_*` env vars) and prefers OS `ffmpeg`. If crashes persist, upgrade the Render plan or lower `CHANNEL_CACHE_MAX_USERS`. Check `/health` for `memory.rssMB` and `version`.
+- **Exit 139 / “exceeded its memory limit”:** starter is ~512MB. Enterprise Graph mailbox scans OOM the box. Cloud mode hard-caps Graph/IMAP, serializes heavy work, slims cached payloads, and skips refresh when RSS is high (`CLOUD_*` / `CHANNEL_CACHE_*`). For full-tenant monitoring, upgrade the Render instance. Check `/health` for `memory.rssMB` and `version`.

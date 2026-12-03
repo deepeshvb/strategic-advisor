@@ -23,17 +23,31 @@ services:
         value: "0.0.0.0"
       - key: DATA_DIR
         value: "/data"
-      # Leave headroom under Render starter RAM so Graph fetches fail as JS OOM instead of native SIGSEGV (exit 139)
+      # Keep Node heap well under Render starter ~512MB so Graph spikes don't OOM the box
       - key: NODE_OPTIONS
-        value: "--max-old-space-size=384"
+        value: "--max-old-space-size=256"
       - key: PREFER_SYSTEM_FFMPEG
         value: "1"
       - key: CHANNEL_CACHE_START_DELAY_MS
-        value: "120000"
+        value: "180000"
       - key: CHANNEL_CACHE_MAX_USERS
-        value: "20"
+        value: "8"
       - key: CHANNEL_CACHE_MESSAGES_PER_USER
+        value: "3"
+      - key: CHANNEL_CACHE_CEO_MSGS
+        value: "20"
+      - key: CLOUD_MAX_USERS
+        value: "12"
+      - key: CLOUD_MAX_MESSAGES_PER_USER
         value: "5"
+      - key: CLOUD_EMPLOYEE_MAX_USERS
+        value: "20"
+      - key: CLOUD_EMPLOYEE_MESSAGES
+        value: "20"
+      - key: CLOUD_PREVIEW_CHARS
+        value: "140"
+      - key: CLOUD_RSS_SKIP_MB
+        value: "380"
       # Avoid WhatsApp spam / extra Twilio work during deploy restart loops
       - key: SKIP_STARTUP_WHATSAPP
         value: "1"
@@ -74,4 +88,4 @@ services:
       - key: ALPHA_VANTAGE_API_KEY
         sync: false
       - key: MONITORING_INTERVAL_MINUTES
-        value: "15"
+        value: "30"
