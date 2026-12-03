@@ -23,8 +23,20 @@ services:
         value: "0.0.0.0"
       - key: DATA_DIR
         value: "/data"
+      # Leave headroom under Render starter RAM so Graph fetches fail as JS OOM instead of native SIGSEGV (exit 139)
+      - key: NODE_OPTIONS
+        value: "--max-old-space-size=384"
+      - key: PREFER_SYSTEM_FFMPEG
+        value: "1"
+      - key: CHANNEL_CACHE_START_DELAY_MS
+        value: "120000"
+      - key: CHANNEL_CACHE_MAX_USERS
+        value: "20"
+      - key: CHANNEL_CACHE_MESSAGES_PER_USER
+        value: "5"
+      # Avoid WhatsApp spam / extra Twilio work during deploy restart loops
       - key: SKIP_STARTUP_WHATSAPP
-        value: "0"
+        value: "1"
       # Public URL used in OAuth redirects and webhook logs (update after custom domain)
       - key: BACKEND_URL
         sync: false
