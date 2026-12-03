@@ -37,7 +37,8 @@ class ClaudeService {
 
       const response = await this.client.messages.create({
         model: process.env.ANTHROPIC_MODEL || 'claude-sonnet-5-5',
-        max_tokens: 4000,
+        max_tokens: 16384,
+        thinking: { type: 'between_tools' },
         system: systemPrompt,
         messages: [
           {
@@ -49,8 +50,12 @@ class ClaudeService {
         ],
       });
 
-      const content = response.content[0];
-      const text = content.type === 'text' ? content.text : 'No response';
+      const blocks = Array.isArray(response.content) ? response.content : [];
+      const text = blocks
+        .filter((b: any) => b && b.type === 'text' && typeof b.text === 'string')
+        .map((b: any) => b.text)
+        .join('\n')
+        .trim() || 'No response';
 
       console.log('✅ Claude response received');
 
