@@ -2175,15 +2175,28 @@ app.get('/health', (req, res) => {
   });
 });
 
+// Normalize to Twilio WhatsApp address: whatsapp:+E164 (both From and To must use whatsapp: channel)
+function formatWhatsAppAddress(value) {
+  let n = String(value || '').trim();
+  if (!n) return '';
+  n = n.replace(/^whatsapp:/i, '').trim();
+  n = n.replace(/[^\d+]/g, '');
+  if (!n) return '';
+  if (!n.startsWith('+')) n = `+${n}`;
+  return `whatsapp:${n}`;
+}
+
 // Send WhatsApp message
 // toNumber: optional - use sender's From (e.g. whatsapp:+1234567890) to reply; otherwise CEO_PHONE_NUMBER
 async function sendWhatsApp(message, urgent = false, toNumber = null) {
   if (!twilioClient) throw new Error('Twilio not configured');
 
   const emoji = urgent ? '🚨 ' : '📱 ';
-  const fromNumber = process.env.TWILIO_WHATSAPP_NUMBER || 'whatsapp:+14155238886';
-  const to = toNumber || `whatsapp:${process.env.CEO_PHONE_NUMBER}`;
-  const toFormatted = to.startsWith('whatsapp:') ? to : `whatsapp:${to.replace(/^\+/, '')}`;
+  const fromNumber = formatWhatsAppAddress(process.env.TWILIO_WHATSAPP_NUMBER || 'whatsapp:+14155238886');
+  const toFormatted = formatWhatsAppAddress(toNumber || process.env.CEO_WHATSAPP_NUMBER || process.env.CEO_PHONE_NUMBER);
+  if (!fromNumber || !toFormatted) {
+    throw new Error('WhatsApp From/To missing. Set TWILIO_WHATSAPP_NUMBER and CEO_PHONE_NUMBER (E.164).');
+  }
 
   // Twilio WhatsApp limit: 1600 chars per message; split into multiple messages if needed
   const MAX_PER_MSG = 1500;
@@ -2330,10 +2343,10 @@ async function askClaude(query, context = '', retryCount = 0, systemPromptOverri
   try {
     const cfg = loadConfig();
     const model = resolveCloudModel(cfg?.llm?.cloudModel);
+    // Sonnet 5.5 rejects temperature/top_p/top_k — omit sampling params
     const response = await anthropicClient.messages.create({
       model,
       max_tokens: 8192,
-      temperature: 0.7,
       system: systemPrompt,
       messages: [
         {

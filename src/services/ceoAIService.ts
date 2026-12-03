@@ -325,7 +325,6 @@ export async function generateCEOResponse(
       body: JSON.stringify({
         model: 'claude-sonnet-5-5',
         max_tokens: 4000,
-        temperature: 0.7,
         system: CEO_SYSTEM_PROMPT,
         messages: [
           {

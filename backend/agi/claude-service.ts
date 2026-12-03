@@ -38,7 +38,6 @@ class ClaudeService {
       const response = await this.client.messages.create({
         model: process.env.ANTHROPIC_MODEL || 'claude-sonnet-5-5',
         max_tokens: 4000,
-        temperature: 0.7,
         system: systemPrompt,
         messages: [
           {
