@@ -2343,10 +2343,12 @@ async function askClaude(query, context = '', retryCount = 0, systemPromptOverri
   try {
     const cfg = loadConfig();
     const model = resolveCloudModel(cfg?.llm?.cloudModel);
-    // Sonnet 5.5 rejects temperature/top_p/top_k — omit sampling params
+    // Sonnet 5.5: no temperature; adaptive thinking is on by default and counts toward max_tokens.
+    // Use between_tools so short agent replies aren't empty, and collect all text blocks.
     const response = await anthropicClient.messages.create({
       model,
-      max_tokens: 8192,
+      max_tokens: 16384,
+      thinking: { type: 'between_tools' },
       system: systemPrompt,
       messages: [
         {
@@ -2358,8 +2360,17 @@ async function askClaude(query, context = '', retryCount = 0, systemPromptOverri
       ],
     }, { timeout: 600000 }); // 10 min per request
 
-    const content = response.content[0];
-    const text = content.type === 'text' ? content.text : 'No response';
+    const blocks = Array.isArray(response.content) ? response.content : [];
+    const text = blocks
+      .filter((b) => b && b.type === 'text' && typeof b.text === 'string')
+      .map((b) => b.text)
+      .join('\n')
+      .trim();
+    if (!text) {
+      const types = blocks.map((b) => b?.type || typeof b).join(',') || 'none';
+      console.warn(`⚠️ Claude returned no text blocks (content types: ${types}, stop: ${response.stop_reason})`);
+      return 'I processed your request but had no text to return. Please try again in a moment.';
+    }
 
     console.log('✅ Claude response received:', text.substring(0, 100) + '...');
 
