@@ -2328,8 +2328,10 @@ async function askClaude(query, context = '', retryCount = 0, systemPromptOverri
 
   const systemPrompt = systemPromptOverride != null ? systemPromptOverride : CEO_SYSTEM_PROMPT;
   try {
+    const cfg = loadConfig();
+    const model = resolveCloudModel(cfg?.llm?.cloudModel);
     const response = await anthropicClient.messages.create({
-      model: 'claude-sonnet-4-20250514',
+      model,
       max_tokens: 8192,
       temperature: 0.7,
       system: systemPrompt,
@@ -3126,6 +3128,23 @@ function loadConfig() {
   return null;
 }
 
+// Retired Anthropic model IDs → current Sonnet (keeps saved config.json from breaking chat/email)
+const DEFAULT_CLOUD_MODEL = 'claude-sonnet-5-5';
+const RETIRED_CLOUD_MODELS = new Set([
+  'claude-sonnet-4-20250514',
+  'claude-sonnet-4-5',
+  'claude-sonnet-4-5-20250929',
+  'claude-3-5-sonnet-20241022',
+  'claude-3-7-sonnet-20250219',
+  'claude-opus-4-20250514',
+  'claude-opus-4-1-20250805',
+]);
+function resolveCloudModel(preferred) {
+  const candidate = (preferred || process.env.ANTHROPIC_MODEL || DEFAULT_CLOUD_MODEL).trim();
+  if (!candidate || RETIRED_CLOUD_MODELS.has(candidate)) return DEFAULT_CLOUD_MODEL;
+  return candidate;
+}
+
 function getAdminEmail() {
   const cfg = loadConfig();
   const fromCfg = (cfg?.ceo?.email || process.env.CEO_EMAIL || process.env.EMAIL_USER || process.env.GMAIL_USER || '').trim();
@@ -3182,7 +3201,7 @@ app.get('/api/config', (req, res) => {
     },
     llm: {
       strategy: cfg?.llm?.strategy ?? process.env.LLM_STRATEGY ?? 'cloud',
-      cloudModel: cfg?.llm?.cloudModel ?? 'claude-sonnet-4-20250514',
+      cloudModel: resolveCloudModel(cfg?.llm?.cloudModel),
       localModel: cfg?.llm?.localModel ?? process.env.LOCAL_LLM_MODEL ?? 'llama3.1:8b',
     },
     travelAgent: {

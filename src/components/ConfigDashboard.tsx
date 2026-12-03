@@ -1736,7 +1736,7 @@ export const ConfigDashboard: React.FC = () => {
       monitoring: { intervalMinutes: 15, alertOnlyUrgent: false, quietHoursEnabled: false, quietHoursStart: '22:00', quietHoursEnd: '07:00' },
       briefings: { morningTime: '08:00', eveningTime: '18:00', voiceMorning: true, voiceEvening: true, emailMorning: true, emailEvening: true, frequency: 'daily', meetingPrepEnabled: false, meetingPrepTimezone: 'Eastern Standard Time', meetingTranscriptionEnabled: false, meetingTranscriptionHoursLookback: 4, weeklyReviewEnabled: false, weeklyReviewDay: 0, weeklyReviewTime: '18:00' },
       twilio: { phoneNumber: '', whatsappEnabled: false },
-      llm: { strategy: 'cloud', cloudModel: 'claude-sonnet-4-20250514', localModel: 'llama3.1:8b' },
+      llm: { strategy: 'cloud', cloudModel: 'claude-sonnet-5-5', localModel: 'llama3.1:8b' },
       travelAgent: {
         enabled: false,
         currency: 'USD',
@@ -3177,7 +3177,7 @@ export const ConfigDashboard: React.FC = () => {
                       disabled
                       className="config-input bg-gray-700/70 text-gray-400 cursor-not-allowed"
                     />
-                    <p className="text-xs text-gray-500 mt-1">Anthropic Claude Sonnet 4</p>
+                    <p className="text-xs text-gray-500 mt-1">Anthropic Claude Sonnet 5.5</p>
                   </div>
                 )}
                 {(config.llm.strategy === 'local' || config.llm.strategy === 'hybrid') && (

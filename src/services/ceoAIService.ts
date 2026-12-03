@@ -323,7 +323,7 @@ export async function generateCEOResponse(
         'anthropic-dangerous-direct-browser-access': 'true', // Required for browser requests
       },
       body: JSON.stringify({
-        model: 'claude-3-5-sonnet-20241022',
+        model: 'claude-sonnet-5-5',
         max_tokens: 4000,
         temperature: 0.7,
         system: CEO_SYSTEM_PROMPT,
