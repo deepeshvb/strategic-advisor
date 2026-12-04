@@ -1,5 +1,5 @@
 /** Version marker - bump to verify new code is deployed */
-const BACKEND_VERSION = '2026-12-03-whatsapp-briefing-content';
+const BACKEND_VERSION = '2026-12-03-company-wide-briefings';
 
 /** Cloud caps for cross-mailbox sender search (was 80×100 and hung after WhatsApp ack). */
 function getTargetedSearchLimits(comprehensive, employeeCount = 1) {
@@ -326,24 +326,51 @@ async function generateLiveBriefingHtml(mode, opts = {}) {
   const label = isMorning ? 'Start of day' : 'End of day';
   try {
     console.log(`📊 Fetching live channel data for ${label} briefing...`);
-    // Prefer in-memory cache on cloud so briefings don't trigger a second full Graph pull.
-    let channelData = getCachedChannelData();
-    if (channelData) {
-      console.log(`📊 ${label} briefing: using channel cache (age ${Math.round((Date.now() - channelDataCache.timestamp) / 1000)}s)`);
-    } else {
-      channelData = await fetchAllChannelDataForContext(null, { cacheMode: IS_CLOUD });
+    // Do NOT use the lean background cache for briefings on cloud — that cache is intentionally
+    // tiny (≈8×3) for memory safety and only covers a couple of mailboxes. Briefings need a
+    // dedicated company-wide pull (still capped for Render starter).
+    let channelData = null;
+    if (!IS_CLOUD) {
+      channelData = getCachedChannelData();
+      if (channelData) {
+        console.log(`📊 ${label} briefing: using channel cache (age ${Math.round((Date.now() - channelDataCache.timestamp) / 1000)}s)`);
+      }
+    }
+    if (!channelData) {
+      channelData = await withHeavyFetch(`briefing-${mode}`, () =>
+        fetchAllChannelDataForContext(null, { briefingMode: true, cacheMode: false })
+      );
+      if (!channelData) {
+        // Memory pressure — fall back to whatever lean cache exists rather than failing hard.
+        channelData = getCachedChannelData();
+        if (channelData) {
+          console.warn(`📊 ${label} briefing: heavy fetch skipped (RSS); using lean cache fallback`);
+        }
+      } else {
+        const mailboxes = (channelData.companies || []).reduce((s, c) => s + (c.channels?.email?.byUser?.length || 0), 0);
+        console.log(`📊 ${label} briefing: dedicated company-wide fetch — ${mailboxes} mailboxes`);
+      }
     }
     let contextStr = '';
     if (channelData?.companies?.length) {
+      const mailboxUsers = [];
+      for (const c of channelData.companies || []) {
+        for (const u of c.channels?.email?.byUser || []) {
+          mailboxUsers.push(u.user || u.userPrincipalName || u.userEmail || 'unknown');
+        }
+      }
+      const uniqueMailboxes = [...new Set(mailboxUsers)];
+      const rosterLine = `[BRIEFING SCOPE: ${uniqueMailboxes.length} mailboxes in this dataset: ${uniqueMailboxes.slice(0, 60).join('; ')}${uniqueMailboxes.length > 60 ? '; …' : ''}. Cover the company — do not pretend only the CEO mailbox exists. Recent messages are included whether read or unread.]\n\n`;
       const jsonStr = JSON.stringify(channelData, null, 2);
-      const ctxLimit = IS_CLOUD ? 35000 : 60000;
-      contextStr = jsonStr.length > ctxLimit ? jsonStr.slice(0, ctxLimit) + '\n...[truncated]' : jsonStr;
+      // Briefings need more room than chat acks; still capped so Claude/prompt fit in memory.
+      const ctxLimit = IS_CLOUD ? Math.max(45000, parseInt(process.env.CLOUD_BRIEFING_CTX_CHARS, 10) || 70000) : 120000;
+      contextStr = rosterLine + (jsonStr.length > ctxLimit ? jsonStr.slice(0, ctxLimit) + '\n...[truncated — prefer summarizing all mailboxes already listed above]' : jsonStr);
       const totalMessages = (channelData.companies || []).reduce((sum, c) => {
         const byUser = c.channels?.email?.byUser || [];
         return sum + byUser.reduce((s, u) => s + (u.messages?.length || 0), 0);
       }, 0);
       const totalTeams = (channelData.companies || []).reduce((sum, c) => sum + (c.channels?.teams?.recentMessages?.length || 0), 0);
-      console.log(`Live briefing: using channel data for ${channelData.companies.length} company/companies (${contextStr.length} chars) — ${totalMessages} emails, ${totalTeams} Teams messages`);
+      console.log(`Live briefing: using channel data for ${channelData.companies.length} company/companies (${contextStr.length} chars) — ${uniqueMailboxes.length} mailboxes, ${totalMessages} emails, ${totalTeams} Teams messages`);
       if (totalMessages === 0 && totalTeams === 0) {
         contextStr = `[The following JSON is the live fetch result. It has ZERO emails and ZERO Teams messages. Tell the CEO: "Live data was fetched from your configured channels but no emails or Teams messages were returned. This may be due to permissions, date range, or the mailboxes being empty. Check Azure app permissions (Mail.Read, etc.) and admin consent."]\n\n` + contextStr;
       }
@@ -355,15 +382,19 @@ async function generateLiveBriefingHtml(mode, opts = {}) {
         : '';
       contextStr = `[Data fetch failed: ${reason}. Tell the user: We couldn't pull data from your channels.${timeoutHint} To see the exact error, open http://localhost:3000/api/briefing-health in your browser (backend must be running). Then fix Azure/M365 credentials in Config Dashboard and ensure monitorAllUserMailboxes is enabled for at least one company.]`;
     }
-    const unreadFocus = `CRITICAL: The data includes isRead (true/false), toRecipients, ccRecipients, and folder (inbox/sent). You MUST prioritize and explicitly mention:
-- UNREAD emails (isRead: false) and unread or recent Teams messages the CEO may not have seen.
-- Emails and threads where the CEO is NOT in toRecipients or ccRecipients (conversations they are not copied on).
-- Emails sent directly TO the CEO (inbox, toRecipients) that are unread or need attention.
-Do not give a generic "all good" summary when there is real unread or not-copied content—summarize that content.`;
+    const companyWideFocus = `CRITICAL: This is a COMPANY-WIDE briefing across employee mailboxes (monitorAllUserMailboxes), not a CEO-inbox-only digest.
+State the mailbox scope up front (how many mailboxes / which people appear in byUser).
+Include RECENT activity from employees whether messages are read or unread — do NOT limit the briefing to isRead:false only.
+Still call out:
+- Unread items the CEO may have missed
+- Threads where the CEO is NOT in toRecipients/ccRecipients (not copied)
+- Direct emails to the CEO that need attention
+- Important recent sent/received items across the company that affect strategy, customers, hiring, ops, or risk
+Do not give a generic "all good" summary when the JSON has real content. If data was truncated mid-stream, say which mailboxes you covered and which looked incomplete.`;
     const noHallucination = `STRICT: Only mention people, email addresses, subjects, and message content that appear EXACTLY in the JSON data below. Do NOT invent, infer, or add any names, emails, or threads that are not present in the data. If the data is empty or has no items in a category, say so; do not fill with made-up examples.`;
     const instruction = isMorning
-      ? `Using the live data below (unread/recent emails and Teams for all employees in configured companies), produce a concise START-OF-DAY briefing for the CEO. ${noHallucination} ${unreadFocus} Include: what they need to be aware of, urgent items, key threads they are not copied on, and unread or direct emails. Output valid HTML only (no markdown): use <h3>, <ul>, <li>, <p>, <strong>. Keep it scannable and actionable.`
-      : `Using the live data below (emails and Teams for all employees), produce a concise END-OF-DAY summary for the CEO. ${noHallucination} ${unreadFocus} Include: what happened today, follow-ups for tomorrow, and any unread or not-copied items to be aware of. Output valid HTML only (no markdown): use <h3>, <ul>, <li>, <p>, <strong>. Keep it scannable.`;
+      ? `Using the live data below (recent emails and Teams across monitored employee mailboxes), produce a concise START-OF-DAY briefing for the CEO. ${noHallucination} ${companyWideFocus} Include: company-wide awareness, urgent items, key threads they are not copied on, and important direct emails. Output valid HTML only (no markdown): use <h3>, <ul>, <li>, <p>, <strong>. Keep it scannable and actionable.`
+      : `Using the live data below (emails and Teams across monitored employee mailboxes), produce a concise END-OF-DAY summary for the CEO. ${noHallucination} ${companyWideFocus} Include: what happened across the company today, follow-ups for tomorrow, and any unread or not-copied items to be aware of. Output valid HTML only (no markdown): use <h3>, <ul>, <li>, <p>, <strong>. Keep it scannable.`;
     let response = await askAI(instruction, contextStr);
     let raw = (response || '').trim();
     let html = raw.replace(/^```html?\s*/i, '').replace(/\s*```\s*$/i, '').trim();
@@ -1112,11 +1143,19 @@ async function testCompanyChannels(company, { fetchTeamsData, fetchMailData, fet
 async function fetchAllChannelDataForContext(employeeNameOrNames = null, options = {}) {
   const FETCH_TIMEOUT_MS = parseInt(process.env.BRIEFING_FETCH_TIMEOUT_MS, 10) || 3600000; // 60 min default — full tenant (all mailboxes) can take 20–45 min; set BRIEFING_FETCH_TIMEOUT_MS in .env to raise further if needed
   const employeeNames = Array.isArray(employeeNameOrNames) ? employeeNameOrNames : (employeeNameOrNames ? [employeeNameOrNames] : []);
-  const { comprehensive = false, daysBack = 90, receivedSince: optionsReceivedSince, cacheMode = false } = options;
+  const { comprehensive = false, daysBack = 90, receivedSince: optionsReceivedSince, cacheMode = false, briefingMode = false } = options;
   const receivedSince = optionsReceivedSince != null ? optionsReceivedSince : (employeeNames.length ? getReceivedSinceISO(daysBack) : null);
   // Render starter (~512MB): aggressive caps for ALL cloud Graph pulls. Full tenant scans OOM the instance.
+  // briefingMode is intentionally wider than the lean background cache so briefings cover the company, not 2 mailboxes.
   const cloudCaps = IS_CLOUD
-    ? {
+    ? (briefingMode
+      ? {
+          maxUsers: Math.min(60, Math.max(15, parseInt(process.env.CLOUD_BRIEFING_MAX_USERS, 10) || 40)),
+          messagesPerUser: Math.min(20, Math.max(5, parseInt(process.env.CLOUD_BRIEFING_MESSAGES_PER_USER, 10) || 10)),
+          ceoMsgs: Math.min(100, Math.max(20, parseInt(process.env.CLOUD_BRIEFING_CEO_MSGS, 10) || 50)),
+          imapPerFolder: Math.min(40, Math.max(10, parseInt(process.env.CLOUD_BRIEFING_IMAP_PER_FOLDER, 10) || 25)),
+        }
+      : {
         maxUsers: Math.min(
           cacheMode ? 12 : (employeeNames.length ? 25 : 15),
           Math.max(1, parseInt(
@@ -1137,7 +1176,7 @@ async function fetchAllChannelDataForContext(employeeNameOrNames = null, options
         ),
         ceoMsgs: Math.min(30, Math.max(1, parseInt(process.env.CHANNEL_CACHE_CEO_MSGS || (cacheMode ? '20' : '40'), 10))),
         imapPerFolder: Math.min(30, Math.max(1, parseInt(process.env.CHANNEL_CACHE_IMAP_PER_FOLDER || '20', 10))),
-      }
+      })
     : null;
 
   const fetchPromise = (async () => {
@@ -1191,7 +1230,7 @@ async function fetchAllChannelDataForContext(employeeNameOrNames = null, options
       if (cloudCaps) {
         maxUsers = Math.min(maxUsers, cloudCaps.maxUsers);
         messagesPerUser = Math.min(messagesPerUser, cloudCaps.messagesPerUser);
-        console.log(`☁️ Cloud Graph cap: ${maxUsers} users × ${messagesPerUser} msgs (cacheMode=${!!cacheMode}, employees=${employeeNames.length})`);
+        console.log(`☁️ Cloud Graph cap: ${maxUsers} users × ${messagesPerUser} msgs (cacheMode=${!!cacheMode}, briefingMode=${!!briefingMode}, employees=${employeeNames.length})`);
       }
       const ceoEmail = toFetch[0].channels?.email?.adminEmail || toFetch[0].channels?.teams?.userPrincipalName;
       const ceoEmailForFetch = toFetch[0].channels?.email?.adminEmail || toFetch[0].channels?.teams?.userPrincipalName;

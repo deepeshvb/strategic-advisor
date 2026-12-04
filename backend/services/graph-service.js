@@ -324,7 +324,14 @@ export async function fetchMailFromAllUsers(tenantId, clientId, clientSecret, ma
     }
 
     const dateFilter = receivedSince ? `receivedDateTime ge '${receivedSince}'` : null;
-    for (const user of users.slice(0, maxUsers)) {
+    // Keep scanning the directory until we collect maxUsers SUCCESSFUL mailboxes.
+    // Many AAD users have no Exchange mailbox; slicing first N alone often left briefings
+    // with only the CEO + 1 shared mailbox on cloud.
+    const candidateLimit = Math.min(users.length, Math.max(maxUsers * 5, maxUsers + 20));
+    let attempted = 0;
+    for (const user of users.slice(0, candidateLimit)) {
+      if (result.byUser.length >= maxUsers) break;
+      attempted++;
       try {
         const perUser = messagesPerUser;
         const inboxReq = client.api(`/users/${user.id}/mailFolders/inbox/messages`)
@@ -345,6 +352,9 @@ export async function fetchMailFromAllUsers(tenantId, clientId, clientSecret, ma
       } catch (_) {
         // User may not have mailbox or access denied
       }
+    }
+    if (IS_CLOUD_GRAPH) {
+      console.log(`☁️ Graph mailboxes: ${result.byUser.length}/${maxUsers} succeeded after trying ${attempted} directory users`);
     }
 
     return result;
