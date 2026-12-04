@@ -1,15 +1,22 @@
 #!/usr/bin/env python3
-"""Build Lobster-Console-Agents-Cloud-Deployment-Guide.docx (no cost section)."""
+"""Build Lobster-Console-Agents-Cloud-Deployment-Guide.docx (no cost section).
+
+Includes console screenshots and sample WhatsApp/email message graphics.
+Images live under docs/images/doc-ready/ (jpg preferred).
+"""
 from __future__ import annotations
 
 import os
 from docx import Document
 from docx.shared import Inches, Pt, RGBColor
+from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.oxml.ns import qn
 
-OUT_REPO = os.path.join(os.path.dirname(__file__), "Lobster-Console-Agents-Cloud-Deployment-Guide.docx")
+HERE = os.path.dirname(__file__)
+IMG = os.path.join(HERE, "images", "doc-ready")
+OUT_REPO = os.path.join(HERE, "Lobster-Console-Agents-Cloud-Deployment-Guide.docx")
 OUT_ART = "/opt/cursor/artifacts/Lobster-Console-Agents-Cloud-Deployment-Guide.docx"
-OUT_MD = os.path.join(os.path.dirname(__file__), "Lobster-Console-Agents-Cloud-Deployment-Guide.md")
+OUT_MD = os.path.join(HERE, "Lobster-Console-Agents-Cloud-Deployment-Guide.md")
 
 CONSOLE = "https://strategic-advisor.vercel.app"
 HEALTH = "https://webhook.lobstermoltys.com/health"
@@ -19,13 +26,21 @@ EMAIL_HOOK = f"{WEBHOOK_HOST}/webhook/email"
 REPO = "deepeshvb/strategic-advisor"
 
 
+def _img(*names: str) -> str | None:
+    for n in names:
+        p = os.path.join(IMG, n)
+        if os.path.exists(p):
+            return p
+    return None
+
+
 def build_doc() -> Document:
     doc = Document()
     for section in doc.sections:
-        section.top_margin = Inches(0.85)
-        section.bottom_margin = Inches(0.85)
-        section.left_margin = Inches(1.0)
-        section.right_margin = Inches(1.0)
+        section.top_margin = Inches(0.75)
+        section.bottom_margin = Inches(0.75)
+        section.left_margin = Inches(0.9)
+        section.right_margin = Inches(0.9)
 
     styles = doc.styles
     normal = styles["Normal"]
@@ -73,6 +88,23 @@ def build_doc() -> Document:
         r.bold = True
         p.add_run(text)
 
+    def caption(text: str):
+        p = doc.add_paragraph()
+        run = p.add_run(text)
+        run.italic = True
+        run.font.size = Pt(9)
+        run.font.color.rgb = RGBColor.from_string("4A5568")
+        p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+
+    def add_pic(names, width=6.1, cap: str | None = None):
+        path = _img(*names) if isinstance(names, (list, tuple)) else _img(names)
+        if not path:
+            doc.add_paragraph(f"[Image missing: {names}]")
+            return
+        doc.add_picture(path, width=Inches(width))
+        if cap:
+            caption(cap)
+
     # -------- Title --------
     doc.add_heading("Lobster Console — Agents & Cloud Deployment Guide", level=0)
     p = doc.add_paragraph()
@@ -94,18 +126,19 @@ def build_doc() -> Document:
     doc.add_heading("How to use this document", level=1)
     bullets(
         [
-            "Part A — What the system is and what each agent does",
+            "Part A — What the system is, what each agent does, and where messages go (with graphics)",
             "Part B — Create every account (detailed signup steps)",
             "Part C — Deploy to the cloud in order (Render, DNS, Twilio, Vercel, console config)",
-            "Part D — Configure each agent inside Lobster Console",
-            "Part E — Everyday WhatsApp and console use",
+            "Part D — Configure each agent inside Lobster Console (with UI screenshots)",
+            "Part E — Everyday WhatsApp/console use + sample messages (WhatsApp / email)",
             "Part F — Troubleshooting",
             "Part G — Glossary and links",
         ]
     )
     note(
         "This guide intentionally does not include dollar estimates. Vendor prices change; "
-        "check each vendor’s own pricing page when you choose a plan."
+        "check each vendor’s own pricing page when you choose a plan. Screenshots show the Lobster Console UI; "
+        "sample message cards show typical WhatsApp/email content and delivery channels."
     )
 
     # -------- Part A --------
@@ -168,7 +201,25 @@ def build_doc() -> Document:
         "checked about every 30 minutes; urgent-only alerts; no unsolicited voice calls 10:00 PM–5:00 AM."
     )
 
-    doc.add_heading("A3. Big picture flow", level=2)
+    doc.add_heading("A3. Where each agent sends messages", level=2)
+    add_pic(
+        ["00-agent-channel-map.jpg", "00-agent-channel-map.png"],
+        6.2,
+        "Figure A1 — Agent → channel map (WhatsApp / Email / Phone / Notion)",
+    )
+    table(
+        ["Agent", "Typical messages", "WhatsApp", "Email", "Phone", "Other"],
+        [
+            ["Chief of Staff", "Health OK/WARN, remediations", "Yes", "—", "—", "Console"],
+            ["Chanakya", "Briefings; meeting prep Reminder; meeting minutes; urgent", "Yes", "Yes", "No (prep)", "Notion (optional minutes)"],
+            ["Henry", "Trip plans; reservation-window / price alerts; appointment reminders", "Yes", "Yes", "Yes (reminders)", "—"],
+            ["StarkNavigator", "Morning digest; hot-buy alerts", "Yes", "Yes", "—", "—"],
+            ["Beer Mule", "Hunt spotted alerts", "Yes", "—", "—", "Console"],
+            ["Kandidly", "Screening summary + full report", "Yes (summary)", "Yes (full)", "—", "—"],
+        ],
+    )
+
+    doc.add_heading("A4. Big picture flow", level=2)
     bullets(
         [
             "You send a WhatsApp message → Twilio receives it → Twilio calls your Render webhook URL.",
@@ -456,6 +507,11 @@ def build_doc() -> Document:
             "Save. Wait for success confirmation.",
         ]
     )
+    add_pic(
+        ["01-general.jpg", "01-general.png", "00-console-landing.jpg"],
+        6.2,
+        "Figure D1 — Console → General (contact + companies)",
+    )
 
     doc.add_heading("D2. Chief of Staff", level=2)
     numbered(
@@ -466,6 +522,7 @@ def build_doc() -> Document:
             "Click Run health check once. Confirm overall status is OK / WARN with readable reasons — not a confusing DISABLED from an idle optional agent.",
         ]
     )
+    add_pic(["02-chief-of-staff.jpg", "02-chief-of-staff.png"], 6.2, "Figure D2 — Console → Chief of Staff")
 
     doc.add_heading("D3. Chanakya", level=2)
     numbered(
@@ -482,6 +539,17 @@ def build_doc() -> Document:
             "Save. Prove prep with Console “Send meeting prep now” or WhatsApp meeting prep. Prove minutes with “Process meeting minutes now” after a transcribed Teams meeting ends.",
         ]
     )
+    add_pic(["03-chanakya.jpg", "03-chanakya.png"], 6.2, "Figure D3 — Console → Chanakya (briefings)")
+    add_pic(
+        ["03b-chanakya-meeting-prep.jpg", "03b-chanakya-meeting-prep.png"],
+        6.2,
+        "Figure D4 — Chanakya meeting prep Reminder settings",
+    )
+    add_pic(
+        ["03c-chanakya-meeting-minutes.jpg", "03c-chanakya-meeting-minutes.png"],
+        6.2,
+        "Figure D5 — Chanakya meeting minutes + Notion",
+    )
 
     doc.add_heading("D4. Henry", level=2)
     numbered(
@@ -492,6 +560,7 @@ def build_doc() -> Document:
             "Create a test trip or reminder and confirm WhatsApp/email behavior.",
         ]
     )
+    add_pic(["04-henry.jpg", "04-henry.png"], 6.2, "Figure D6 — Console → Henry")
 
     doc.add_heading("D5. StarkNavigator", level=2)
     numbered(
@@ -502,6 +571,7 @@ def build_doc() -> Document:
             "Add symbols and investment criteria. Enable morning digest if desired. Run Get recommendations now once.",
         ]
     )
+    add_pic(["06-stark-navigator.jpg", "06-stark-navigator.png"], 6.2, "Figure D7 — Console → StarkNavigator")
 
     doc.add_heading("D6. Beer Mule", level=2)
     numbered(
@@ -512,6 +582,7 @@ def build_doc() -> Document:
             "Idle with no hunts shows as sleeping in Chief of Staff — that is normal.",
         ]
     )
+    add_pic(["05-beer-mule.jpg", "05-beer-mule.png"], 6.2, "Figure D8 — Console → Beer Mule")
 
     doc.add_heading("D7. Kandidly", level=2)
     numbered(
@@ -521,9 +592,10 @@ def build_doc() -> Document:
             "Confirm a report email arrives when you run a screen.",
         ]
     )
+    add_pic(["07-kandidly.jpg", "07-kandidly.png"], 6.2, "Figure D9 — Console → Kandidly")
 
     # -------- Part E --------
-    doc.add_heading("Part E — Everyday use", level=1)
+    doc.add_heading("Part E — Everyday use & sample messages", level=1)
     doc.add_heading("E1. WhatsApp cheat sheet", level=2)
     table(
         ["You type", "Result"],
@@ -548,6 +620,86 @@ def build_doc() -> Document:
             "After pushing code to main, Render auto-deploys when autoDeploy is on; Vercel redeploys the UI.",
             "Never run laptop tunnel + Render against the same Twilio webhook at the same time.",
         ]
+    )
+
+    doc.add_heading("E3. Sample messages (what you receive, and where)", level=2)
+    doc.add_paragraph(
+        "These are representative samples. Exact wording varies with your live data. "
+        "Each figure caption lists the delivery channel(s)."
+    )
+
+    doc.add_heading("Chief of Staff → WhatsApp", level=3)
+    bullets(["Trigger: WhatsApp `cos` / `cos fix`, or scheduled health cycle.", "Channel: WhatsApp to CEO contact."])
+    add_pic(["sample-cos-whatsapp.jpg", "sample-cos-whatsapp.png"], 5.7, "Figure E1 — Sample Chief of Staff WhatsApp")
+
+    doc.add_heading("Chanakya — morning briefing → WhatsApp + Email", level=3)
+    bullets(["Trigger: ~8:00 AM ET, or WhatsApp `brief`.", "Channels: WhatsApp + Email."])
+    add_pic(
+        ["sample-chanakya-brief-whatsapp.jpg", "sample-chanakya-brief-whatsapp.png"],
+        5.7,
+        "Figure E2 — Sample morning briefing WhatsApp",
+    )
+
+    doc.add_heading("Chanakya — meeting prep Reminder → WhatsApp + Email", level=3)
+    bullets(
+        [
+            "Trigger: ~15 minutes before a calendar meeting (or Console / WhatsApp `meeting prep`).",
+            "Channels: WhatsApp + Email. No phone call.",
+            "Must include Who / About / Prepare under the Reminder line.",
+        ]
+    )
+    add_pic(
+        ["sample-chanakya-meeting-prep-whatsapp.jpg", "sample-chanakya-meeting-prep-whatsapp.png"],
+        5.7,
+        "Figure E3 — Sample meeting prep WhatsApp Reminder",
+    )
+    add_pic(
+        ["sample-chanakya-meeting-prep-email.jpg", "sample-chanakya-meeting-prep-email.png"],
+        5.7,
+        "Figure E4 — Sample meeting prep email",
+    )
+
+    doc.add_heading("Chanakya — meeting minutes → Email (+ WhatsApp notice, optional Notion)", level=3)
+    bullets(
+        [
+            "Trigger: after accepted Teams meetings; cron ~every 30 min.",
+            "Source: Teams transcript via Graph (no dial-in).",
+            "Channels: Email full minutes; optional short WhatsApp; optional Notion.",
+        ]
+    )
+    add_pic(
+        ["sample-chanakya-meeting-minutes-email.jpg", "sample-chanakya-meeting-minutes-email.png"],
+        5.7,
+        "Figure E5 — Sample meeting minutes email",
+    )
+
+    doc.add_heading("Henry → WhatsApp + Email (+ phone for reminders)", level=3)
+    bullets(
+        [
+            "Reservation-window / price alerts → WhatsApp + Email.",
+            "Saved travel/restaurant/appointment reminders → optional voice call.",
+        ]
+    )
+    add_pic(["sample-henry-whatsapp.jpg", "sample-henry-whatsapp.png"], 5.7, "Figure E6 — Sample Henry WhatsApp")
+
+    doc.add_heading("StarkNavigator → WhatsApp + Email", level=3)
+    bullets(["Hot buy alerts immediately; morning digest on schedule."])
+    add_pic(["sample-stark-whatsapp.jpg", "sample-stark-whatsapp.png"], 5.7, "Figure E7 — Sample StarkNavigator WhatsApp")
+
+    doc.add_heading("Beer Mule → WhatsApp", level=3)
+    bullets(["Hunt spotted alerts to WhatsApp; details also in Console."])
+    add_pic(
+        ["sample-beer-mule-whatsapp.jpg", "sample-beer-mule-whatsapp.png"],
+        5.7,
+        "Figure E8 — Sample Beer Mule WhatsApp",
+    )
+
+    doc.add_heading("Kandidly → WhatsApp + Email", level=3)
+    bullets(["WhatsApp: short score summary. Email: full screening report."])
+    add_pic(
+        ["sample-kandidly-whatsapp.jpg", "sample-kandidly-whatsapp.png"],
+        5.7,
+        "Figure E9 — Sample Kandidly WhatsApp",
     )
 
     # -------- Part F --------
@@ -644,24 +796,25 @@ def write_markdown_mirror() -> str:
 
 **Canonical file:** [Lobster-Console-Agents-Cloud-Deployment-Guide.docx](./Lobster-Console-Agents-Cloud-Deployment-Guide.docx)
 
-Plain-language Word guide for non-technical operators:
+Single Word guide for non-technical operators (create, deploy, configure, and operate):
 
-- What each agent does (including Chanakya meeting prep reminders and Teams transcript minutes)
-- **Detailed create-account steps** (GitHub, Anthropic, Twilio, SendGrid, Azure, Notion, Alpha Vantage, Render, Vercel, DNS)
-- **Ordered cloud deploy** (Render Blueprint → DNS → Twilio webhook → Vercel → unlock → prove)
-- Per-agent console configuration (prep reminders, meeting minutes, optional Notion)
-- Everyday WhatsApp commands and troubleshooting
+- What each agent does + **where messages go** (WhatsApp / Email / Phone / Notion)
+- **Console UI screenshots** for every agent tab (including Chanakya meeting prep + minutes)
+- **Sample WhatsApp and email messages** for each agent
+- Detailed create-account steps and ordered cloud deploy
+- Troubleshooting
 
 This edition **does not include cost estimates**. Check each vendor’s pricing page when choosing plans.
 
-Also see: [Chanakya-Meeting-Prep-and-Minutes.md](./Chanakya-Meeting-Prep-and-Minutes.md) (focused meeting prep + minutes guide).
+Optional deep-dive (meetings only): [Chanakya-Meeting-Prep-and-Minutes.md](./Chanakya-Meeting-Prep-and-Minutes.md)
 
 Production console: {CONSOLE}  
 Backend health: {HEALTH}
 
-Rebuild the `.docx` with:
+Rebuild the `.docx` (requires images under `docs/images/doc-ready/`):
 
 ```bash
+python3 docs/_generate_sample_message_graphics.py   # optional: refresh sample cards
 python3 docs/_build_agents_cloud_guide.py
 ```
 """
