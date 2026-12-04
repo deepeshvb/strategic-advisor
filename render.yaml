@@ -82,6 +82,9 @@ services:
         sync: false
       - key: FRONTEND_URL
         value: https://strategic-advisor.vercel.app
+      # Lock Config API + Vercel UI (set a long random value in Render; enter it to unlock the UI)
+      - key: DASHBOARD_ACCESS_TOKEN
+        sync: false
       # Secrets — set once in Render dashboard (sync: false = do not commit values)
       - key: TWILIO_ACCOUNT_SID
         sync: false

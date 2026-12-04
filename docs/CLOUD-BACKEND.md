@@ -36,6 +36,7 @@ After the backend is reachable at the public URL:
 
 1. Redeploy Vercel (so `vercel.json` rewrites apply), **or**
 2. Set env `VITE_BACKEND_URL=https://webhook.lobstermoltys.com` and redeploy.
+3. **Lock access:** set `DASHBOARD_ACCESS_TOKEN` on Render, unlock the UI with that token, and turn on Vercel Deployment Protection. See [SECURITY.md](./SECURITY.md).
 
 ## Local development
 

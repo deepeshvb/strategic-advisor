@@ -1,5 +1,6 @@
 import { Component, ErrorInfo, ReactNode } from 'react';
 import { ConfigDashboard } from './components/ConfigDashboard';
+import { DashboardAccessGate } from './components/DashboardAccessGate';
 
 class ErrorBoundary extends Component<{ children: ReactNode }, { hasError: boolean; error?: string }> {
   state = { hasError: false, error: '' };
@@ -26,7 +27,9 @@ class ErrorBoundary extends Component<{ children: ReactNode }, { hasError: boole
 function App() {
   return (
     <ErrorBoundary>
-      <ConfigDashboard />
+      <DashboardAccessGate>
+        <ConfigDashboard />
+      </DashboardAccessGate>
     </ErrorBoundary>
   );
 }
