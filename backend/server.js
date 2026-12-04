@@ -2951,7 +2951,7 @@ app.get('/api/test/email-briefing', async (req, res) => {
   }
 });
 
-// ----- Chanakya: Meeting prep — topic, attendees, prepare/aware; email + WhatsApp (+ voice on automatic 15-min send) -----
+// ----- Chanakya: Meeting prep — topic, attendees, prepare/aware; email + WhatsApp only (no phone call) -----
 const MEETING_PREP_SYSTEM_PROMPT = `You are Chanakya, a CEO meeting-prep assistant. You receive calendar facts PLUS related email snippets for each meeting.
 
 For EACH meeting produce a scannable markdown brief with ALL of these sections (never skip a section):
@@ -3019,7 +3019,7 @@ function splitMeetingAttendees(ev) {
   return { required, optional };
 }
 
-/** First N plain sentences / clauses from invite body for About / voice. */
+/** First N plain sentences / clauses from invite body for About section. */
 function meetingAboutSnippet(ev, maxChars = 420) {
   const body = (ev.bodyText || ev.bodyPreview || '').replace(/\s+/g, ' ').trim();
   if (body) {
@@ -3149,30 +3149,6 @@ function buildCompactMeetingPrepWhatsApp(ev, opts = {}) {
     msg = msg.slice(0, 1380).trim() + '\n\n… Full prep in email.';
   }
   return msg;
-}
-
-/** Spoken script for the 15-min prep voice call. */
-function buildMeetingPrepVoiceScript(ev, minutesBefore = 15) {
-  const org = ev.organizer?.name || ev.organizer?.address || null;
-  const { required, optional } = splitMeetingAttendees(ev);
-  const names = [...required, ...optional]
-    .map((a) => a.name || a.address)
-    .filter(Boolean)
-    .filter((n) => !org || String(n).toLowerCase() !== String(org).toLowerCase())
-    .slice(0, 5);
-  const who = [org, ...names].filter(Boolean);
-  const whoPhrase = who.length
-    ? `On it: ${who.slice(0, 4).join(', ')}${who.length > 4 ? `, and ${who.length - 4} more` : ''}.`
-    : 'Attendee list was empty on the calendar invite.';
-  const about = meetingAboutSnippet(ev, 180);
-  const prep = defaultPrepareBullets(ev).slice(0, 3).join(' Next: ');
-  return [
-    `Meeting prep. ${ev.subject || 'Your next meeting'} starts in about ${minutesBefore} minutes.`,
-    whoPhrase,
-    `About: ${about}`,
-    `Prepare: ${prep}`,
-    'Full prep is on WhatsApp and email.',
-  ].join(' ');
 }
 
 function isThinMeetingPrepMarkdown(md) {
@@ -3342,7 +3318,6 @@ async function runMeetingPrepForEvents(events, opts = {}) {
       factsPlain: '',
       plain: 'No meetings.',
       whatsappCompact: 'No upcoming meetings.',
-      voiceScript: null,
       enriched: [],
     };
   }
@@ -3391,16 +3366,12 @@ async function runMeetingPrepForEvents(events, opts = {}) {
       enriched.length > 4 ? `\n…+${enriched.length - 4} more in email.` : null,
       emailNote ? `\n${emailNote}` : null,
     ].filter(Boolean).join('\n');
-  const voiceScript = enriched.length === 1
-    ? buildMeetingPrepVoiceScript(enriched[0], opts.minutesBefore || 15)
-    : `You have ${enriched.length} meetings coming up. ${enriched.slice(0, 3).map((e) => e.subject || 'Meeting').join('; ')}. Full prep is on WhatsApp and email.`;
 
   return {
     markdown: prepMarkdown,
     factsPlain,
     plain,
     whatsappCompact,
-    voiceScript,
     enriched,
     usedLlm,
   };
@@ -3443,7 +3414,6 @@ async function runMeetingPrep(nextHours = 24, opts = {}) {
   let prepPlain = '';
   let prepHtml = '';
   let whatsappCompact = '';
-  let voiceScript = null;
   if (!events || events.length === 0) {
     prepPlain = `Chanakya – Meeting prep\n\nNo upcoming meetings in the next ${nextHours} hours.`;
     prepHtml = `<div style="font-family:Segoe UI,Arial,sans-serif"><p>${prepPlain.replace(/\n/g, '<br>')}</p></div>`;
@@ -3457,7 +3427,6 @@ async function runMeetingPrep(nextHours = 24, opts = {}) {
     prepPlain = `${title}\n\n${out.plain}`;
     prepHtml = wrapMeetingPrepEmailHtml(title, out.markdown, out.factsPlain);
     whatsappCompact = out.whatsappCompact || prepPlain;
-    voiceScript = out.voiceScript;
   }
 
   const subject = title;
@@ -3489,18 +3458,15 @@ async function runMeetingPrep(nextHours = 24, opts = {}) {
     whatsappError: whatsappError || undefined,
     prepPlain,
     whatsappCompact,
-    voiceScript,
     title,
   };
 }
 
-/** Send meeting prep for a single meeting (used by 15-min-before cron). */
+/** Send meeting prep for a single meeting (used by 15-min-before cron). Email + WhatsApp only — no phone call. */
 async function sendMeetingPrepForOneMeeting(ev, minutesBefore, opts = {}) {
   const toEmail = getAdminEmail();
   const toWhatsApp = getAdminWhatsAppNumber();
-  const cfg = loadConfig();
-  const phone = cfg?.ceo?.phoneNumber || process.env.CEO_PHONE_NUMBER;
-  if (!toEmail && !toWhatsApp && !phone) return;
+  if (!toEmail && !toWhatsApp) return;
   const companiesCfg = loadCompaniesConfig({ silent: true });
   const creds = opts.creds || companiesCfg?.companies?.[0]?.channels?.teams || companiesCfg?.companies?.[0]?.channels?.calendar;
   const ceoUpn = opts.ceoUpn || creds?.userPrincipalName || companiesCfg?.companies?.[0]?.channels?.email?.adminEmail || getAdminEmail();
@@ -3524,20 +3490,6 @@ async function sendMeetingPrepForOneMeeting(ev, minutesBefore, opts = {}) {
       || buildCompactMeetingPrepWhatsApp(out.enriched?.[0] || ev, { minutesBefore, emailNote: canEmail ? 'Full detail emailed.' : null });
     await sendWhatsApp(msg, false, `whatsapp:${String(toWhatsApp).replace(/^\+/, '').replace(/^whatsapp:/i, '')}`);
     console.log('📱 Chanakya: meeting prep sent by WhatsApp for', ev.subject);
-  }
-  // Voice call with actual prep details (topic, who, what to prepare) — not a bare reminder.
-  if (twilioClient && phone) {
-    const script = out.voiceScript || buildMeetingPrepVoiceScript(ev, minutesBefore);
-    try {
-      await makeVoiceCall(script);
-      console.log('📞 Chanakya: meeting prep voice call sent for', ev.subject);
-    } catch (callErr) {
-      if (callErr?.code === 'QUIET_HOURS') {
-        console.warn('🔕 Chanakya meeting prep voice deferred (quiet hours):', ev.subject);
-      } else {
-        console.warn('Chanakya meeting prep voice call failed:', callErr.message);
-      }
-    }
   }
 }
 
@@ -9300,7 +9252,7 @@ function startMonitoring(boundPort) {
 
   console.log(`📅 Chanakya schedule: morning ${String(morning.hour).padStart(2, '0')}:${String(morning.minute).padStart(2, '0')}, evening ${String(evening.hour).padStart(2, '0')}:${String(evening.minute).padStart(2, '0')} (${frequency}); outside that → meeting prep + urgent only`);
 
-  // Chanakya meeting prep (automatic): send prep 15 minutes before each meeting (email + WhatsApp + voice)
+  // Chanakya meeting prep (automatic): send prep 15 minutes before each meeting (email + WhatsApp only)
   const meetingPrepEnabled = cfg?.briefings?.meetingPrepEnabled === true;
   if (meetingPrepEnabled) {
     cron.schedule('* * * * *', async () => {
@@ -9348,7 +9300,7 @@ function startMonitoring(boundPort) {
         console.warn('Meeting prep (15 min) cron error:', e.message);
       }
     });
-    console.log('📋 Meeting prep: will send 15 minutes before each meeting via email + WhatsApp + voice (check every minute)');
+    console.log('📋 Meeting prep: will send 15 minutes before each meeting via email + WhatsApp (check every minute)');
   }
 
   // Chanakya weekly review: send weekly summary, incomplete tasks, and next-week priorities (email + WhatsApp)

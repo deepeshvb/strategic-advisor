@@ -162,8 +162,8 @@ def build_doc() -> Document:
     )
     doc.add_paragraph(
         "Typical Chanakya rhythm (Eastern Time, as commonly configured): ~8:00 AM morning briefing, "
-        "~6:00 PM evening briefing, meeting prep ~15 minutes before meetings (email + WhatsApp + voice with "
-        "topic/attendees/prepare details), urgent-only alerts, no unsolicited voice calls 10:00 PM–5:00 AM."
+        "~6:00 PM evening briefing, meeting prep ~15 minutes before meetings (email + WhatsApp with "
+        "topic/attendees/prepare details; no phone call), urgent-only alerts, no unsolicited voice calls 10:00 PM–5:00 AM."
     )
 
     doc.add_heading("A3. Big picture flow", level=2)
@@ -453,7 +453,7 @@ def build_doc() -> Document:
         [
             "Enable Chanakya / briefings.",
             "Set morning and evening times (example 08:00 and 18:00 Eastern).",
-            "Enable meeting prep if you want automatic prep ~15 minutes before each meeting (email + WhatsApp + voice with topic, attendees, and prepare points).",
+            "Enable meeting prep if you want automatic prep ~15 minutes before each meeting (email + WhatsApp with topic, attendees, and prepare points; no phone call).",
             "Set meeting prep timezone (Windows-style name such as Eastern Standard Time).",
             "Configure monitoring / quiet hours (voice quiet hours commonly 22:00–05:00 Eastern).",
             "Save. Test with Console “Send meeting prep now” or WhatsApp meeting prep.",
