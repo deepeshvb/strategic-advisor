@@ -25,6 +25,7 @@ export function createChiefOfStaff(deps) {
     isCloud,
     readBeerMuleState,
     companiesConfigured,
+    starkStockApiReady,
     channelCacheMaxAgeMs = 45 * 60 * 1000,
   } = deps;
 
@@ -176,8 +177,11 @@ export function createChiefOfStaff(deps) {
       return { id: 'stark', name: 'StarkNavigator', status: 'disabled', summary: 'Disabled', issues: [], remediations: [] };
     }
     const issues = [];
-    if (!(process.env.ALPHA_VANTAGE_API_KEY || process.env.STARK_STOCK_API_KEY)) {
-      issues.push(issue('stark', 'warn', 'alpha_vantage', 'No Alpha Vantage key — stock scans use mock data'));
+    const hasStockKey =
+      (typeof starkStockApiReady === 'function' && starkStockApiReady()) ||
+      !!(String(process.env.ALPHA_VANTAGE_API_KEY || process.env.STARK_STOCK_API_KEY || '').trim());
+    if (!hasStockKey) {
+      issues.push(issue('stark', 'warn', 'alpha_vantage', 'No Alpha Vantage key — stock scans use mock data. Set ALPHA_VANTAGE_API_KEY on Render (backend service) or paste it in Lobster Console → StarkNavigator.'));
     }
     if (!String(cfg?.starkNavigator?.criteria || '').trim()) {
       issues.push(issue('stark', 'warn', 'criteria', 'Investment criteria are empty'));

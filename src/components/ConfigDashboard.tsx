@@ -109,6 +109,9 @@ interface Config {
     dailyScheduleEnabled: boolean;
     dailyScheduleTime: string;
     hotAlertEnabled: boolean;
+    alphaVantageApiKey?: string;
+    alphaVantageConfigured?: boolean;
+    alphaVantageFromEnv?: boolean;
   };
   kandidly?: {
     enabled: boolean;

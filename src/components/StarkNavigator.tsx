@@ -8,6 +8,9 @@ interface StarkConfig {
   dailyScheduleEnabled: boolean;
   dailyScheduleTime: string;
   hotAlertEnabled: boolean;
+  alphaVantageApiKey: string;
+  alphaVantageConfigured?: boolean;
+  alphaVantageFromEnv?: boolean;
 }
 
 interface Recommendation {
@@ -30,6 +33,7 @@ export default function StarkNavigator() {
     dailyScheduleEnabled: false,
     dailyScheduleTime: '08:00',
     hotAlertEnabled: true,
+    alphaVantageApiKey: '',
   });
   const [fullConfig, setFullConfig] = useState<Record<string, unknown> | null>(null);
   const [loading, setLoading] = useState(true);
@@ -58,6 +62,9 @@ export default function StarkNavigator() {
           dailyScheduleEnabled: sn.dailyScheduleEnabled === true,
           dailyScheduleTime: sn.dailyScheduleTime ?? '08:00',
           hotAlertEnabled: sn.hotAlertEnabled !== false,
+          alphaVantageApiKey: sn.alphaVantageApiKey ?? '',
+          alphaVantageConfigured: sn.alphaVantageConfigured === true,
+          alphaVantageFromEnv: sn.alphaVantageFromEnv === true,
         });
       }
     } catch (e) {
@@ -201,6 +208,26 @@ export default function StarkNavigator() {
               className="config-input w-full"
             />
             <p className="text-xs text-gray-500 mt-1">Comma-separated tickers. Blank = default data center & AI list. Max 5 per run (API limit).</p>
+          </div>
+
+          <div>
+            <label className="config-label">Alpha Vantage API key (live stock quotes)</label>
+            <input
+              type="password"
+              autoComplete="off"
+              value={config.alphaVantageApiKey}
+              onChange={(e) => setConfig((c) => ({ ...c, alphaVantageApiKey: e.target.value }))}
+              placeholder={config.alphaVantageConfigured ? '•••••••• (saved — paste a new key to replace)' : 'Paste key from alphavantage.co'}
+              className="config-input w-full"
+            />
+            <p className="text-xs text-gray-500 mt-1">
+              Free key: <a href="https://www.alphavantage.co/support/#api-key" target="_blank" rel="noreferrer" className="text-lobster-400 underline">alphavantage.co</a>.
+              {config.alphaVantageConfigured
+                ? (config.alphaVantageFromEnv
+                  ? ' Backend already sees a key from Render env ALPHA_VANTAGE_API_KEY.'
+                  : ' Key is saved in Config (this field).')
+                : ' Without a key, stock scans use mock data. You can also set ALPHA_VANTAGE_API_KEY on the Render backend service.'}
+            </p>
           </div>
 
           <div className="pt-4 border-t border-gray-700">
