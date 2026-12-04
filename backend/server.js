@@ -1,5 +1,5 @@
 /** Version marker - bump to verify new code is deployed */
-const BACKEND_VERSION = '2026-12-04-employee-teams-calendar-briefings';
+const BACKEND_VERSION = '2026-12-04-briefing-full-prompt-pack';
 
 /** Effective cloud briefing Graph caps (safe to expose on /health — not secrets). */
 function getCloudBriefingCaps() {
@@ -7,7 +7,8 @@ function getCloudBriefingCaps() {
     maxUsers: Math.min(500, Math.max(30, parseInt(process.env.CLOUD_BRIEFING_MAX_USERS, 10) || 300)),
     messagesPerUser: Math.min(25, Math.max(3, parseInt(process.env.CLOUD_BRIEFING_MESSAGES_PER_USER, 10) || 8)),
     ceoMsgs: Math.min(80, Math.max(12, parseInt(process.env.CLOUD_BRIEFING_CEO_MSGS, 10) || 30)),
-    ctxChars: Math.max(55000, parseInt(process.env.CLOUD_BRIEFING_CTX_CHARS, 10) || 120000),
+    // Prompt pack budget (chars). Graph can scan 300 mailboxes; this is what Claude sees.
+    ctxChars: Math.max(80000, parseInt(process.env.CLOUD_BRIEFING_CTX_CHARS, 10) || 180000),
     // Extra employees beyond CEO whose joined Teams / calendars are scanned for briefings.
     teamsUsers: Math.min(120, Math.max(4, parseInt(process.env.CLOUD_BRIEFING_TEAMS_USERS, 10) || 40)),
     calendarUsers: Math.min(150, Math.max(8, parseInt(process.env.CLOUD_BRIEFING_CALENDAR_USERS, 10) || 60)),
@@ -351,26 +352,54 @@ function htmlBriefingToPlainText(html) {
 }
 
 /** Compact one mail item for briefing prompts (keeps more mailboxes inside the char budget). */
-function compactBriefingMail(m, ceoEmailsLower) {
+function compactBriefingMail(m, ceoEmailsLower, { slim = false } = {}) {
   const to = (m.toRecipients || []).map((x) => String(x || '').toLowerCase());
   const cc = (m.ccRecipients || []).map((x) => String(x || '').toLowerCase());
   const ceoCopied = ceoEmailsLower.some((e) => to.includes(e) || cc.includes(e));
+  if (slim) {
+    return {
+      s: (m.subject || '').slice(0, 100),
+      f: m.fromName || m.from || '',
+      r: m.received,
+      u: m.isRead === false,
+      folder: m.folder === 'sent' ? 'sent' : 'in',
+      p: (m.preview || '').slice(0, 90),
+      ceoCopied,
+    };
+  }
   return {
     subject: m.subject,
     from: m.fromName ? `${m.fromName} <${m.from || ''}>` : m.from,
-    to: (m.toRecipients || []).slice(0, 6),
-    cc: (m.ccRecipients || []).slice(0, 4),
+    to: (m.toRecipients || []).slice(0, 4),
+    cc: (m.ccRecipients || []).slice(0, 3),
     received: m.received,
     isRead: m.isRead,
     folder: m.folder,
-    preview: (m.preview || '').slice(0, 120),
+    preview: (m.preview || '').slice(0, 100),
     ceoCopied,
   };
 }
 
+function packJsonWithinBudget(items, budget, limit = 9999) {
+  const out = [];
+  let used = 2;
+  for (const item of items.slice(0, limit)) {
+    const piece = JSON.stringify(item);
+    if (used + piece.length + 1 > budget) break;
+    out.push(item);
+    used += piece.length + 1;
+  }
+  return { items: out, used };
+}
+
 /**
- * Build briefing context that FAIRLY covers all mailboxes instead of JSON-slicing after the CEO inbox.
- * Prioritizes not-copied threads from employee mailboxes — the main CEO ask.
+ * Build briefing context that covers the FULL Graph scan in the Claude prompt.
+ * Previous pack dumped fat per-mailbox JSON and hit the char budget ~80 employee mailboxes
+ * even when Graph had scanned 200+. Strategy:
+ *  1) Global notCopiedHighlights from EVERY scanned mailbox (CEO's main ask)
+ *  2) Thin digest row for every employee mailbox
+ *  3) Separate Teams / calendar budgets so calendar is not starved
+ *  4) Compact JSON (no pretty-print)
  */
 function buildBalancedBriefingContext(channelData, opts = {}) {
   const ctxLimit = opts.ctxLimit || 70000;
@@ -386,13 +415,12 @@ function buildBalancedBriefingContext(channelData, opts = {}) {
       const key = String(u.userPrincipalName || u.userEmail || label).toLowerCase();
       mailboxUsers.push(label);
       const isCeo = ceoEmailsLower.some((e) => key.includes(e) || e.includes(key));
-      const msgs = (u.messages || []).map((m) => compactBriefingMail(m, ceoEmailsLower));
-      // Prefer not-copied items in employee mailboxes
+      const msgs = (u.messages || []).map((m) => compactBriefingMail(m, ceoEmailsLower, { slim: !isCeo }));
       msgs.sort((a, b) => {
         if (!isCeo) {
           if (a.ceoCopied !== b.ceoCopied) return a.ceoCopied ? 1 : -1;
         }
-        return new Date(b.received || 0) - new Date(a.received || 0);
+        return new Date(b.r || b.received || 0) - new Date(a.r || a.received || 0);
       });
       mailboxBuckets.push({ company: c.company || c.name || c.companyId, label, key, isCeo, messages: msgs });
     }
@@ -408,13 +436,13 @@ function buildBalancedBriefingContext(channelData, opts = {}) {
       const preview = (m.preview || m.bodyPreview || m.text || m.body || '').toString().replace(/\s+/g, ' ').trim();
       if (!preview && !m.subject) continue;
       teamsMsgs.push({
-        company: c.company || c.name,
+        co: c.company || c.name,
         team: m.team,
-        channel: m.channel,
+        ch: m.channel,
         from: m.from || m.fromName,
-        created: m.created,
-        preview: preview.slice(0, 180),
-        sourceUser: m.sourceUser || null,
+        at: m.created,
+        p: preview.slice(0, 120),
+        who: m.sourceUser || null,
       });
     }
     const calItems = [
@@ -428,137 +456,170 @@ function buildBalancedBriefingContext(channelData, opts = {}) {
       if (seenCal.has(dedupeKey)) continue;
       seenCal.add(dedupeKey);
       calendarEvents.push({
-        company: c.company || c.name,
+        co: c.company || c.name,
         when: e.when || null,
-        subject: e.subject,
+        s: e.subject,
         start: e.start,
         end: e.end,
-        location: e.location || null,
-        organizer: e.organizer || null,
-        attendees: (e.attendees || []).slice(0, 12),
-        sourceUser: e.sourceUser || null,
-        sourceUsers: (e.sourceUsers || []).slice(0, 12),
-        preview: (e.bodyPreview || e.preview || '').toString().replace(/\s+/g, ' ').trim().slice(0, 160) || null,
+        org: e.organizer || null,
+        att: (e.attendees || []).slice(0, 10),
+        who: e.sourceUser || null,
+        whos: (e.sourceUsers || []).slice(0, 10),
       });
     }
   }
 
-  const rosterLine = `[BRIEFING SCOPE: ${uniqueMailboxes.length} mailboxes: ${uniqueMailboxes.slice(0, 80).join('; ')}${uniqueMailboxes.length > 80 ? '; …' : ''}.
-Teams messages in dataset: ${teamsMsgs.length}. Calendar events: ${calendarEvents.length}${calendarUsersScanned ? ` (from ~${calendarUsersScanned} employee calendars)` : ''}.
-Cover the WHOLE company — employee mail, Teams channel activity, AND meetings employees are attending (calendar.sourceUsers / attendees), not CEO-inbox/calendar alone. Highlight threads where ceoCopied=false.]`;
+  const ceoBuckets = mailboxBuckets.filter((b) => b.isCeo);
+  const otherBuckets = mailboxBuckets.filter((b) => !b.isCeo);
 
-  // Reserve Teams/calendar first so mailbox packing cannot wipe channel detail at the end of JSON.
-  let remaining = Math.max(8000, ctxLimit - rosterLine.length - 800);
-  const sideBudget = Math.min(40000, Math.floor(remaining * 0.4));
-  const teamsSlice = [];
-  let sideUsed = 2;
-  for (const t of teamsMsgs.slice(0, 120)) {
-    const piece = JSON.stringify(t);
-    if (sideUsed + piece.length + 1 > sideBudget) break;
-    teamsSlice.push(t);
-    sideUsed += piece.length + 1;
+  // Global not-copied pool from the FULL scan (not only mailboxes that later fit in detail).
+  const notCopiedHighlights = [];
+  for (const b of otherBuckets) {
+    for (const m of b.messages) {
+      if (m.ceoCopied !== false) continue;
+      notCopiedHighlights.push({
+        co: b.company,
+        mb: b.label,
+        s: m.s || m.subject,
+        f: m.f || m.from,
+        r: m.r || m.received,
+        u: m.u === true || m.isRead === false,
+        folder: m.folder,
+        p: m.p || m.preview,
+      });
+    }
   }
-  const calSlice = [];
-  // Prefer today's meetings, then upcoming
+  notCopiedHighlights.sort((a, b) => new Date(b.r || 0) - new Date(a.r || 0));
+
+  const rosterLine = `[BRIEFING SCOPE]
+mailboxesScanned=${uniqueMailboxes.length} (Graph pull). employeeMailboxes=${otherBuckets.length}.
+notCopiedInScan=${notCopiedHighlights.length}. teamsInScan=${teamsMsgs.length}. calendarInScan=${calendarEvents.length}${calendarUsersScanned ? ` (from ~${calendarUsersScanned} employee calendars)` : ''}.
+IMPORTANT: mailboxesScanned is the real coverage. If employeeDigests has fewer rows, that is prompt packing — still use notCopiedHighlights (drawn from the FULL scan) and do NOT say the Graph scan stopped early.
+Cover the WHOLE company — not-copied employee mail, Teams, and meetings employees attend. Lead with concerns/sentiment on ceoCopied=false items.`;
+
+  let remaining = Math.max(12000, ctxLimit - rosterLine.length - 600);
+
+  // Separate Teams vs calendar budgets so calendar is never starved by Teams.
+  const teamsBudget = Math.min(28000, Math.floor(remaining * 0.18));
+  const calBudget = Math.min(32000, Math.floor(remaining * 0.22));
+  const teamsPack = packJsonWithinBudget(teamsMsgs, teamsBudget, 100);
   const calOrdered = [
     ...calendarEvents.filter((e) => e.when === 'today'),
     ...calendarEvents.filter((e) => e.when !== 'today'),
   ];
-  for (const e of calOrdered.slice(0, 100)) {
-    const piece = JSON.stringify(e);
-    if (sideUsed + piece.length + 1 > sideBudget) break;
-    calSlice.push(e);
-    sideUsed += piece.length + 1;
-  }
-  remaining -= sideUsed;
+  const calPack = packJsonWithinBudget(calOrdered, calBudget, 80);
+  remaining -= teamsPack.used + calPack.used;
 
-  const ceoBuckets = mailboxBuckets.filter((b) => b.isCeo);
-  const otherBuckets = mailboxBuckets.filter((b) => !b.isCeo);
-  const ceoBudget = Math.min(Math.floor(remaining * 0.2), 16000);
-  const otherBudget = remaining - ceoBudget;
+  const ceoBudget = Math.min(Math.floor(remaining * 0.15), 18000);
+  const highlightBudget = Math.min(Math.floor(remaining * 0.45), 70000);
+  const digestBudget = remaining - ceoBudget - highlightBudget;
 
-  function packBuckets(buckets, budget) {
-    const out = buckets.map((b) => ({
-      company: b.company,
-      mailbox: b.label,
-      isCeoMailbox: b.isCeo,
-      messages: [],
-      notCopiedCount: 0,
-    }));
-    if (!buckets.length || budget < 200) return out;
-    const per = Math.max(400, Math.floor(budget / buckets.length));
-    let used = 2;
-    // Round-robin so early CEO truncation cannot wipe employee mailboxes
-    let added = true;
-    const idx = buckets.map(() => 0);
-    while (added && used < budget) {
-      added = false;
-      for (let i = 0; i < buckets.length; i++) {
-        const b = buckets[i];
-        if (idx[i] >= b.messages.length) continue;
-        const msg = b.messages[idx[i]];
-        const piece = JSON.stringify(msg);
-        const mailboxOverhead = out[i].messages.length === 0 ? JSON.stringify({ company: b.company, mailbox: b.label }).length + 40 : 0;
-        if (used + piece.length + mailboxOverhead + 1 > budget) continue;
-        // Soft per-mailbox cap, then allow leftovers in a second pass via round-robin
-        const mailboxUsed = JSON.stringify(out[i].messages).length;
-        if (mailboxUsed + piece.length > per * 1.35 && out.some((o, j) => j !== i && idx[j] < buckets[j].messages.length)) {
-          continue;
-        }
-        out[i].messages.push(msg);
-        if (msg.ceoCopied === false) out[i].notCopiedCount += 1;
-        idx[i] += 1;
-        used += piece.length + 1;
-        added = true;
-      }
-    }
-    return out.filter((o) => o.messages.length > 0 || buckets.length <= 3);
+  // CEO mailboxes: keep a bit more detail (full compact, not slim)
+  const packedCeo = [];
+  let ceoUsed = 2;
+  for (const b of ceoBuckets) {
+    const row = {
+      co: b.company,
+      mb: b.label,
+      msgs: b.messages.slice(0, 12).map((m) => ({
+        s: (m.subject || '').slice(0, 100),
+        f: m.from,
+        r: m.received,
+        u: m.isRead === false,
+        folder: m.folder,
+        p: (m.preview || '').slice(0, 100),
+        ceoCopied: m.ceoCopied,
+      })),
+    };
+    const piece = JSON.stringify(row);
+    if (ceoUsed + piece.length + 1 > ceoBudget && packedCeo.length) break;
+    packedCeo.push(row);
+    ceoUsed += piece.length + 1;
   }
 
-  const packedCeo = packBuckets(ceoBuckets, ceoBudget);
-  const packedOthers = packBuckets(otherBuckets, otherBudget);
-  const notCopiedTotal = [...packedCeo, ...packedOthers].reduce((s, b) => s + (b.notCopiedCount || 0), 0);
+  const highlightPack = packJsonWithinBudget(notCopiedHighlights, highlightBudget, 220);
 
-  // Put teams/calendar BEFORE large mailbox arrays so a hard char cut cannot drop channel text.
+  // Thin digest for EVERY employee mailbox so the prompt is not alphabet-truncated.
+  const digests = otherBuckets.map((b) => {
+    const notCopied = b.messages.filter((m) => m.ceoCopied === false).length;
+    const top = b.messages.slice(0, 2).map((m) => m.s || m.subject || '').filter(Boolean);
+    return {
+      co: b.company,
+      mb: b.label,
+      n: b.messages.length,
+      nc: notCopied,
+      top,
+    };
+  });
+  // Prefer digests with not-copied first, but keep all that fit — try full set with tight rows.
+  digests.sort((a, b) => (b.nc - a.nc) || (b.n - a.n));
+  let digestPack = packJsonWithinBudget(digests, Math.max(digestBudget, 8000), digests.length);
+  // If we could not fit everyone, shrink to mailbox+nc only and retry for full coverage.
+  if (digestPack.items.length < digests.length) {
+    const tiny = digests.map((d) => ({ co: d.co, mb: d.mb, nc: d.nc, top: (d.top || []).slice(0, 1) }));
+    digestPack = packJsonWithinBudget(tiny, Math.max(digestBudget, 12000), tiny.length);
+  }
+
   const payload = {
-    mailboxesIncluded: uniqueMailboxes.length,
-    notCopiedMessagesIncluded: notCopiedTotal,
-    teamsMessageCount: teamsSlice.length,
-    calendarEventCount: calSlice.length,
-    teams: teamsSlice,
-    calendar: calSlice,
+    mailboxesScanned: uniqueMailboxes.length,
+    employeeMailboxesScanned: otherBuckets.length,
+    employeeDigestsInPrompt: digestPack.items.length,
+    notCopiedInScan: notCopiedHighlights.length,
+    notCopiedHighlightsInPrompt: highlightPack.items.length,
+    teamsInScan: teamsMsgs.length,
+    teamsInPrompt: teamsPack.items.length,
+    calendarInScan: calendarEvents.length,
+    calendarInPrompt: calPack.items.length,
+    coverageNote:
+      digestPack.items.length < otherBuckets.length
+        ? `Prompt includes ${digestPack.items.length}/${otherBuckets.length} employee digests; notCopiedHighlights still sample the FULL scan (${notCopiedHighlights.length} not-copied).`
+        : `Prompt includes digests for all ${otherBuckets.length} employee mailboxes from the Graph scan.`,
+    notCopiedHighlights: highlightPack.items,
+    employeeDigests: digestPack.items,
     ceoMailboxes: packedCeo,
-    employeeMailboxes: packedOthers,
+    teams: teamsPack.items,
+    calendar: calPack.items,
   };
 
-  let jsonStr = JSON.stringify(payload, null, 2);
-  // If still over limit, shrink employee mailboxes first (keep teams/calendar intact).
-  while (rosterLine.length + 2 + jsonStr.length > ctxLimit && payload.employeeMailboxes.length) {
-    const last = payload.employeeMailboxes[payload.employeeMailboxes.length - 1];
-    if (last.messages?.length) last.messages.pop();
-    else payload.employeeMailboxes.pop();
-    jsonStr = JSON.stringify(payload, null, 2);
+  let jsonStr = JSON.stringify(payload);
+  // Trim highlights first if over limit, then digests (never drop coverageNote / counts).
+  while (rosterLine.length + 2 + jsonStr.length > ctxLimit && payload.notCopiedHighlights.length > 40) {
+    payload.notCopiedHighlights.pop();
+    payload.notCopiedHighlightsInPrompt = payload.notCopiedHighlights.length;
+    jsonStr = JSON.stringify(payload);
   }
-  while (rosterLine.length + 2 + jsonStr.length > ctxLimit && payload.ceoMailboxes.length) {
-    const last = payload.ceoMailboxes[payload.ceoMailboxes.length - 1];
-    if (last.messages?.length) last.messages.pop();
-    else payload.ceoMailboxes.pop();
-    jsonStr = JSON.stringify(payload, null, 2);
+  while (rosterLine.length + 2 + jsonStr.length > ctxLimit && payload.employeeDigests.length > 50) {
+    payload.employeeDigests.pop();
+    payload.employeeDigestsInPrompt = payload.employeeDigests.length;
+    payload.coverageNote = `Prompt includes ${payload.employeeDigests.length}/${otherBuckets.length} employee digests; notCopiedHighlights still sample the FULL scan.`;
+    jsonStr = JSON.stringify(payload);
   }
+  while (rosterLine.length + 2 + jsonStr.length > ctxLimit && payload.teams.length > 20) {
+    payload.teams.pop();
+    payload.teamsInPrompt = payload.teams.length;
+    jsonStr = JSON.stringify(payload);
+  }
+  while (rosterLine.length + 2 + jsonStr.length > ctxLimit && payload.calendar.length > 15) {
+    payload.calendar.pop();
+    payload.calendarInPrompt = payload.calendar.length;
+    jsonStr = JSON.stringify(payload);
+  }
+
   const contextStr = `${rosterLine}\n\n${jsonStr}`;
   console.log(
-    `📊 Briefing context pack: ${uniqueMailboxes.length} mailboxes, ` +
-    `${packedCeo.reduce((s, b) => s + b.messages.length, 0)} CEO msgs, ` +
-    `${packedOthers.reduce((s, b) => s + b.messages.length, 0)} employee msgs, ` +
-    `${notCopiedTotal} not-copied, ${teamsSlice.length} Teams (with text), ${calSlice.length} calendar, ${contextStr.length} chars`
+    `📊 Briefing context pack: scanned ${uniqueMailboxes.length} mailboxes, ` +
+    `digests ${payload.employeeDigestsInPrompt}/${otherBuckets.length}, ` +
+    `notCopied highlights ${payload.notCopiedHighlightsInPrompt}/${notCopiedHighlights.length}, ` +
+    `CEO rows ${packedCeo.length}, teams ${payload.teamsInPrompt}, calendar ${payload.calendarInPrompt}, ` +
+    `${contextStr.length} chars`
   );
   return {
     contextStr,
     uniqueMailboxes,
     totalMessages: mailboxBuckets.reduce((s, b) => s + b.messages.length, 0),
     totalTeams: teamsMsgs.length,
-    packedEmployeeMailboxes: packedOthers.length,
-    notCopiedTotal,
+    packedEmployeeMailboxes: payload.employeeDigestsInPrompt,
+    notCopiedTotal: notCopiedHighlights.length,
   };
 }
 
@@ -623,20 +684,18 @@ async function generateLiveBriefingHtml(mode, opts = {}) {
       contextStr = `[Data fetch failed: ${reason}. Tell the user: We couldn't pull data from your channels.${timeoutHint} To see the exact error, open http://localhost:3000/api/briefing-health in your browser (backend must be running). Then fix Azure/M365 credentials in Config Dashboard and ensure monitorAllUserMailboxes is enabled for at least one company.]`;
     }
     const companyWideFocus = `CRITICAL: This is a COMPANY-WIDE briefing across employee mailboxes (monitorAllUserMailboxes), Teams channels, and employee calendars — not a CEO-inbox-only digest.
-The JSON is already balanced: use employeeMailboxes AND ceoMailboxes AND teams AND calendar. Messages have ceoCopied true/false — treat ceoCopied=false as "CEO not copied / not on to/cc".
-State mailbox scope up front (mailboxesIncluded, how many employee vs CEO mailboxes have messages in this prompt). If mailboxesIncluded is less than the full tenant, say the cloud scan capped coverage and still report what is in the data.
-Include RECENT activity from employees whether messages are read or unread — do NOT limit the briefing to isRead:false only.
-REQUIRED — Meetings / Calendar: Using calendar[] (sourceUser/sourceUsers + attendees), list today's and near-term meetings employees are participating in — not only CEO calendar items. Call out client, hiring, vendor, or cross-team meetings that matter. If calendarEventCount is 0, say so explicitly.
-REQUIRED — Teams: Summarize notable channel activity from teams[] (use sourceUser when present). Do not claim there is no Teams activity if teamsMessageCount > 0.
-Prioritize what the CEO needs to be AWARE OF or CONCERNED ABOUT:
-- Threads with ceoCopied=false (not copied) — escalate risk, client issues, HR attrition, payroll, escalations, blocked work, negative/frustrated tone
-- Sentiment / tone: call out frustration, urgency, conflict, praise, or risk language when evident in subjects/previews (do not invent tone)
-- Unread items the CEO may have missed
-- Direct emails to the CEO that need a decision
-- Employee meetings and Teams chatter that the CEO may not be on
-- Cross-company or client-facing issues (Presidio, Amex GBT, vendors, hiring, ops)
-Do not give a generic "all good" summary when the JSON has real content. If employeeMailboxes is empty, say company-wide visibility failed; do not invent not-copied threads.`;
-    const noHallucination = `STRICT: Only mention people, email addresses, subjects, and message content that appear EXACTLY in the JSON data below. Do NOT invent, infer, or add any names, emails, or threads that are not present in the data. Sentiment labels must be grounded in wording that appears in the data. If the data is empty or has no items in a category, say so; do not fill with made-up examples.`;
+JSON fields:
+- mailboxesScanned / employeeMailboxesScanned = real Graph coverage (authoritative)
+- notCopiedHighlights[] = CEO-not-copied threads sampled from the FULL scan (fields: mb, s=subject, f=from, p=preview, u=unread)
+- employeeDigests[] = one thin row per employee mailbox (mb, nc=notCopiedCount, top=subjects)
+- ceoMailboxes[] / teams[] / calendar[] = supporting detail (calendar att/whos = attendees/source users)
+State scope as mailboxesScanned (NOT "only N employee mailboxes in the prompt"). If employeeDigestsInPrompt < employeeMailboxesScanned, say prompt packing trimmed digests — do NOT claim the Graph scan capped early when mailboxesScanned is high.
+REQUIRED — Not-copied: lead with notCopiedHighlights (risk, attrition, payroll, client, blocked work, negative tone).
+REQUIRED — Meetings: use calendar[] (att/whos) for meetings employees are in today/near-term.
+REQUIRED — Teams: summarize teams[] when teamsInPrompt > 0.
+Also cover CEO decisions, unread risk, Presidio/Amex GBT/hiring/ops. Sentiment only when wording supports it.
+If notCopiedHighlights is empty AND employeeDigests is empty, say company-wide visibility failed; do not invent threads.`;
+    const noHallucination = `STRICT: Only mention people, email addresses, subjects, and message content that appear EXACTLY in the JSON data below. Field shortcuts: s=subject, f=from, p=preview, mb=mailbox, nc=notCopiedCount. Do NOT invent names/emails/threads. Sentiment must be grounded in wording in the data.`;
     const instruction = isMorning
       ? `Using the live data below (recent emails, Teams, and employee calendars across monitored mailboxes), produce a concise START-OF-DAY briefing for the CEO. ${noHallucination} ${companyWideFocus} Lead with concerns and not-copied items, then meetings employees are in, then decisions needed, then awareness. Output valid HTML only (no markdown): use <h3>, <ul>, <li>, <p>, <strong>. Keep it scannable and actionable.`
       : `Using the live data below (emails, Teams, and employee calendars across monitored mailboxes), produce a concise END-OF-DAY summary for the CEO. ${noHallucination} ${companyWideFocus} Lead with concerns and not-copied items, then meetings that happened/are upcoming, then follow-ups for tomorrow. Output valid HTML only (no markdown): use <h3>, <ul>, <li>, <p>, <strong>. Keep it scannable.`;

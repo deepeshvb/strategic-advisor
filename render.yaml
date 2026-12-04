@@ -62,7 +62,7 @@ services:
       - key: CLOUD_BRIEFING_CEO_MSGS
         value: "30"
       - key: CLOUD_BRIEFING_CTX_CHARS
-        value: "120000"
+        value: "180000"
       # Extra employees (beyond CEO) whose Teams / calendars are scanned for briefings
       - key: CLOUD_BRIEFING_TEAMS_USERS
         value: "40"
