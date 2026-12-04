@@ -25,9 +25,9 @@ class MonitoringEngine {
     this.config = {
       intervalMinutes: parseInt(process.env.MONITORING_INTERVAL_MINUTES || '15'),
       alertOnlyUrgent: process.env.ALERT_ONLY_URGENT === 'true',
-      quietHoursEnabled: process.env.QUIET_HOURS_ENABLED === 'true',
+      quietHoursEnabled: process.env.QUIET_HOURS_ENABLED !== 'false',
       quietHoursStart: process.env.QUIET_HOURS_START || '22:00',
-      quietHoursEnd: process.env.QUIET_HOURS_END || '07:00',
+      quietHoursEnd: process.env.QUIET_HOURS_END || '05:00',
     };
   }
 
@@ -255,10 +255,22 @@ class MonitoringEngine {
   private isQuietHours(): boolean {
     if (!this.config.quietHoursEnabled) return false;
 
-    const now = new Date();
-    const currentTime = `${now.getHours().toString().padStart(2, '0')}:${now.getMinutes().toString().padStart(2, '0')}`;
-
-    return currentTime >= this.config.quietHoursStart || currentTime < this.config.quietHoursEnd;
+    // Always evaluate in America/New_York — Render hosts run UTC.
+    const s = new Date().toLocaleString('en-US', {
+      timeZone: process.env.VOICE_QUIET_TIMEZONE || 'America/New_York',
+      hour12: false,
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+    const [hRaw, mRaw] = String(s).split(':');
+    let hour = parseInt(hRaw, 10);
+    const minute = parseInt(mRaw, 10) || 0;
+    if (!Number.isFinite(hour) || hour === 24) hour = 0;
+    const currentTime = `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`;
+    const start = this.config.quietHoursStart;
+    const end = this.config.quietHoursEnd;
+    if (start <= end) return currentTime >= start && currentTime < end;
+    return currentTime >= start || currentTime < end;
   }
 
   /**

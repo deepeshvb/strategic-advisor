@@ -1,5 +1,5 @@
 /** Version marker - bump to verify new code is deployed */
-const BACKEND_VERSION = '2026-12-04-briefing-no-lean-fallback';
+const BACKEND_VERSION = '2026-12-04-voice-quiet-hours';
 
 /** Effective cloud briefing Graph caps (safe to expose on /health — not secrets). */
 function getCloudBriefingCaps() {
@@ -3342,6 +3342,17 @@ app.get('/health', (req, res) => {
     })(),
     briefingSnapshot: briefingSnapshotHealth(),
     briefingMinMailboxes: BRIEFING_MIN_MAILBOXES,
+    voiceQuietHours: (() => {
+      const c = loadConfig();
+      return {
+        active: isVoiceQuietHours(c),
+        disabledByEnv: process.env.VOICE_QUIET_HOURS_DISABLED === 'true',
+        start: c?.monitoring?.quietHoursStart || process.env.QUIET_HOURS_START || '22:00',
+        end: c?.monitoring?.quietHoursEnd || process.env.QUIET_HOURS_END || '05:00',
+        timeZone: VOICE_QUIET_TZ,
+        now: getHhMmInTimeZone(VOICE_QUIET_TZ).hhmm,
+      };
+    })(),
     channelCache: {
       ready: !!getCachedChannelData(),
       ageSec: channelDataCache.timestamp ? Math.round((Date.now() - channelDataCache.timestamp) / 1000) : null,
@@ -3460,11 +3471,64 @@ function escapeTwiML(text) {
     .replace(/'/g, '&apos;');
 }
 
+/** Voice quiet hours: no agent-initiated calls overnight (CEO local time). */
+const VOICE_QUIET_TZ = process.env.VOICE_QUIET_TIMEZONE || 'America/New_York';
+
+function getHhMmInTimeZone(timeZone = VOICE_QUIET_TZ) {
+  const s = new Date().toLocaleString('en-US', {
+    timeZone,
+    hour12: false,
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+  // en-US can yield "24:xx" at midnight on some Node builds — normalize.
+  const [hRaw, mRaw] = String(s).split(':');
+  let hour = parseInt(hRaw, 10);
+  const minute = parseInt(mRaw, 10) || 0;
+  if (!Number.isFinite(hour) || hour === 24) hour = 0;
+  return {
+    hour,
+    minute,
+    hhmm: `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`,
+  };
+}
+
+/**
+ * Quiet hours for outbound voice. Always ON: 22:00–05:00 America/New_York
+ * (config/env can change the window; only VOICE_QUIET_HOURS_DISABLED=true turns it off).
+ * User-initiated calls pass options.bypassQuietHours.
+ */
+function isVoiceQuietHours(cfg = null) {
+  if (process.env.VOICE_QUIET_HOURS_DISABLED === 'true') return false;
+  const c = cfg || loadConfig();
+  const start = String(c?.monitoring?.quietHoursStart || process.env.QUIET_HOURS_START || '22:00').trim();
+  const end = String(c?.monitoring?.quietHoursEnd || process.env.QUIET_HOURS_END || '05:00').trim();
+  const { hhmm: now } = getHhMmInTimeZone(VOICE_QUIET_TZ);
+  if (start <= end) {
+    // Same-day window e.g. 13:00–17:00
+    return now >= start && now < end;
+  }
+  // Overnight window e.g. 22:00–05:00
+  return now >= start || now < end;
+}
+
 // Make voice call - toNumber: optional override; options.agent === 'henry' uses Henry sign-off
+// options.bypassQuietHours: true for explicit user-initiated calls ("call me now", WhatsApp "call")
 async function makeVoiceCall(message, toNumber = null, options = {}) {
   if (!twilioClient) throw new Error('Twilio not configured');
 
   const cfg = loadConfig();
+  if (!options.bypassQuietHours && isVoiceQuietHours(cfg)) {
+    const { hhmm } = getHhMmInTimeZone(VOICE_QUIET_TZ);
+    const start = cfg?.monitoring?.quietHoursStart || process.env.QUIET_HOURS_START || '22:00';
+    const end = cfg?.monitoring?.quietHoursEnd || process.env.QUIET_HOURS_END || '05:00';
+    const msg = `Quiet hours (${start}–${end} ${VOICE_QUIET_TZ}) — voice call skipped (now ${hhmm})`;
+    console.warn(`🔕 ${msg}`);
+    const err = new Error(msg);
+    err.code = 'QUIET_HOURS';
+    throw err;
+  }
+
   const to = (toNumber || cfg?.ceo?.phoneNumber || process.env.CEO_PHONE_NUMBER || '').replace(/\s/g, '');
   if (!to) throw new Error('No phone number configured. Set Contact Information in Config Dashboard.');
 
@@ -4052,7 +4116,7 @@ Or ask me anything! You can also send a voice note. Examples:
 • "Check Mohammed's messages from last week"
 • "What's happening across my companies?"`;
       } else if (lowerBody === 'call' || lowerBody === 'call me') {
-        await makeVoiceCall('This is a test briefing. Your Strategic AI Advisor is working correctly.');
+        await makeVoiceCall('This is a test briefing. Your Strategic AI Advisor is working correctly.', null, { bypassQuietHours: true });
         response = '📞 Calling you now...';
       } else {
         // Fetch + Claude - wrap so we ALWAYS return a response (never throw to user)
@@ -4476,9 +4540,10 @@ app.get('/api/config', (req, res) => {
     monitoring: {
       intervalMinutes: parseInt(String(intervalVal), 10),
       alertOnlyUrgent: cfg?.monitoring?.alertOnlyUrgent ?? process.env.ALERT_ONLY_URGENT === 'true',
-      quietHoursEnabled: cfg?.monitoring?.quietHoursEnabled ?? process.env.QUIET_HOURS_ENABLED === 'true',
+      // Voice quiet hours default ON 22:00–05:00 ET (agent will not place outbound calls overnight).
+      quietHoursEnabled: cfg?.monitoring?.quietHoursEnabled !== false && process.env.QUIET_HOURS_ENABLED !== 'false',
       quietHoursStart: cfg?.monitoring?.quietHoursStart ?? process.env.QUIET_HOURS_START ?? '22:00',
-      quietHoursEnd: cfg?.monitoring?.quietHoursEnd ?? process.env.QUIET_HOURS_END ?? '07:00',
+      quietHoursEnd: cfg?.monitoring?.quietHoursEnd ?? process.env.QUIET_HOURS_END ?? '05:00',
     },
     briefings: {
       morningTime: cfg?.briefings?.morningTime ?? process.env.MORNING_BRIEFING_TIME ?? '08:00',
@@ -7579,7 +7644,8 @@ app.post('/api/henry/call-with-plan', express.json(), async (req, res) => {
       script = script.slice(0, maxVoiceLen) + '... Full plan is in the app.';
     }
     const message = `Henry here. Your travel plan for ${dest}: ${script}`;
-    await makeVoiceCall(message, null, { agent: 'henry' });
+    // User requested the call from the app — allow during quiet hours.
+    await makeVoiceCall(message, null, { agent: 'henry', bypassQuietHours: true });
     res.json({ success: true, message: `Henry is calling you with your ${dest} plan.` });
   } catch (e) {
     console.error('Henry call-with-plan failed:', e.message);
@@ -7831,7 +7897,8 @@ app.post('/api/voice-call', express.json(), async (req, res) => {
       return res.status(400).json({ success: false, error: 'No phone number configured. Set Contact Information → Phone Number in Config Dashboard and Save.' });
     }
     const message = req.body?.message || 'This is your Strategic AI Advisor. You requested an on-demand voice briefing. All systems operational.';
-    const call = await makeVoiceCall(message, toNumber);
+    // User clicked "Call me now" — allow even during quiet hours.
+    const call = await makeVoiceCall(message, toNumber, { bypassQuietHours: true });
     res.json({
       success: true,
       message: `Voice call initiated to ${toNumber}. You should receive a call shortly.`,
@@ -8433,21 +8500,35 @@ function startMonitoring(boundPort) {
   cron.schedule('*/15 * * * *', async () => {
     const c = loadConfig();
     if (!(c?.travelAgent?.reminderCallsEnabled !== false && twilioClient && (c?.ceo?.phoneNumber || process.env.CEO_PHONE_NUMBER))) return;
+    if (isVoiceQuietHours(c)) {
+      console.log('🔕 Henry reminders: quiet hours — deferring voice calls until morning');
+      return;
+    }
     try {
       const items = readHenryItems();
       const now = new Date();
       const in30 = new Date(now.getTime() + 30 * 60 * 1000);
+      // Include reminders that came due overnight during quiet hours (up to 12h overdue).
+      const overdueFloor = new Date(now.getTime() - 12 * 60 * 60 * 1000);
       let changed = false;
       for (const item of items) {
         if (item.reminderNotified) continue;
         const at = new Date(item.reminderAt || item.at);
-        if (at >= now && at <= in30) {
+        if (at <= in30 && at >= overdueFloor) {
           const typeLabel = item.type === 'travel' ? 'Trip' : item.type === 'restaurant' ? 'Restaurant reservation' : 'Appointment';
           const msg = `Reminder: ${typeLabel} — ${item.title}. ${item.destination ? `Destination: ${item.destination}. ` : ''}Coming up soon.`;
-          await makeVoiceCall(msg, null, { agent: 'henry' });
-          item.reminderNotified = true;
-          changed = true;
-          console.log('📞 Henry reminder call sent for', item.type, item.title);
+          try {
+            await makeVoiceCall(msg, null, { agent: 'henry' });
+            item.reminderNotified = true;
+            changed = true;
+            console.log('📞 Henry reminder call sent for', item.type, item.title);
+          } catch (callErr) {
+            if (callErr?.code === 'QUIET_HOURS') {
+              console.warn('🔕 Henry reminder deferred (quiet hours):', item.title);
+            } else {
+              throw callErr;
+            }
+          }
         }
       }
       if (changed) writeHenryItems(items);

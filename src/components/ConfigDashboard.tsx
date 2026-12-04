@@ -1733,7 +1733,7 @@ export const ConfigDashboard: React.FC = () => {
       senderLegalName: '',
       senderPhysicalAddress: '',
       ceo: { phoneNumber: '', whatsappNumber: '', email: '' },
-      monitoring: { intervalMinutes: 15, alertOnlyUrgent: false, quietHoursEnabled: false, quietHoursStart: '22:00', quietHoursEnd: '07:00' },
+      monitoring: { intervalMinutes: 15, alertOnlyUrgent: false, quietHoursEnabled: true, quietHoursStart: '22:00', quietHoursEnd: '05:00' },
       briefings: { morningTime: '08:00', eveningTime: '18:00', voiceMorning: true, voiceEvening: true, emailMorning: true, emailEvening: true, frequency: 'daily', meetingPrepEnabled: false, meetingPrepTimezone: 'Eastern Standard Time', meetingTranscriptionEnabled: false, meetingTranscriptionHoursLookback: 4, weeklyReviewEnabled: false, weeklyReviewDay: 0, weeklyReviewTime: '18:00' },
       twilio: { phoneNumber: '', whatsappEnabled: false },
       llm: { strategy: 'cloud', cloudModel: 'claude-sonnet-5-5', localModel: 'llama3.1:8b' },
@@ -2674,12 +2674,15 @@ export const ConfigDashboard: React.FC = () => {
                     onChange={(e) => setConfig({ ...config, monitoring: { ...config.monitoring, quietHoursEnabled: e.target.checked }})}
                     className="rounded border-gray-500 bg-gray-600 text-lobster-500 focus:ring-lobster-500"
                   />
-                  <span>Enable quiet hours</span>
+                  <span>Enable quiet hours (no agent voice calls overnight)</span>
                 </label>
+                <p className="text-xs text-gray-500 pl-7 -mt-1">
+                  Default 10:00 PM – 5:00 AM Eastern. Briefings/reminders/alerts will not call you in this window. WhatsApp &quot;call&quot; and Config &quot;Call me now&quot; still work if you ask.
+                </p>
                 {config.monitoring.quietHoursEnabled && (
                   <div className="grid md:grid-cols-2 gap-4 pl-7">
                     <div>
-                      <label className="config-label">Quiet hours start</label>
+                      <label className="config-label">Quiet hours start (ET)</label>
                       <input
                         type="time"
                         value={config.monitoring.quietHoursStart}
@@ -2688,7 +2691,7 @@ export const ConfigDashboard: React.FC = () => {
                       />
                     </div>
                     <div>
-                      <label className="config-label">Quiet hours end</label>
+                      <label className="config-label">Quiet hours end (ET)</label>
                       <input
                         type="time"
                         value={config.monitoring.quietHoursEnd}
