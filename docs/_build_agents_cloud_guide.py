@@ -244,6 +244,7 @@ def build_doc() -> Document:
             ["cos fix", "Health check + safe remediations"],
             ["cos improve / improve agents", "Fleet upgrades + new/market agent ideas"],
             ["cos invent / new agents / invent agents", "Ideation-only: efficiency + marketable agents"],
+            ["BUILD B1 / BUILD <name> / approve <name>", "Green-light an idea (WhatsApp or email reply) → config apply or build brief"],
         ],
     )
 
@@ -592,7 +593,8 @@ def build_doc() -> Document:
             "Click Invent new agents for an ideation-only pass (or rely on the scheduled improve cycle, which also invents when ideation is on).",
             "Review New agents to build (you/company) vs Market / groundbreaking ideas (proposed name, problem, differentiator, GTM, build complexity).",
             "Dismiss ideas you skip. Building a proposed agent is a separate product decision — CoS does not auto-create code from the web.",
-            "Prove WhatsApp: `cos invent` should return a short digest of new + market ideas.",
+            "Prove WhatsApp: `cos invent` should return a short digest of new + market ideas with codes like B1, B2.",
+            "Green-light: reply WhatsApp `BUILD B1` or `BUILD <name>`, or reply to the email digest the same way, or click Approve & build in Console. Config ideas apply immediately; new/market/feature ideas get a stored build brief (emailed + Console → Approved builds). CoS does not auto-push new agent code to git.",
         ]
     )
     add_pic(["02-chief-of-staff.jpg", "02-chief-of-staff.png"], 6.2, "Figure D2 — Console → Chief of Staff")
@@ -680,6 +682,7 @@ def build_doc() -> Document:
             ["cos fix", "Health check + safe repairs"],
             ["cos improve / improve agents", "Capability review + new-agent / market ideas"],
             ["cos invent / new agents", "Invent efficiency agents + groundbreaking market agents"],
+            ["BUILD B1 / BUILD <name> / approve <name>", "Approve an idea → apply config or create build brief"],
             ["critical / urgent", "Urgent items"],
             ["call", "Phone call with a spoken summary"],
             ["Track beer …", "Beer Mule hunt"],

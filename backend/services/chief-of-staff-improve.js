@@ -149,15 +149,36 @@ export function createChiefOfStaffImprove(deps) {
   } = deps;
 
   const STORE_PATH = path.join(dataDir, 'chief-of-staff-improvements.json');
+  const BUILDS_PATH = path.join(dataDir, 'chief-of-staff-builds.json');
 
   function loadStore() {
     try {
       if (!fs.existsSync(STORE_PATH)) {
-        return { proposals: [], lastRunAt: null, lastDigestAt: null, appliedConfigPatches: [] };
+        return { proposals: [], lastRunAt: null, lastDigestAt: null, appliedConfigPatches: [], builds: [] };
       }
-      return JSON.parse(fs.readFileSync(STORE_PATH, 'utf8'));
+      const store = JSON.parse(fs.readFileSync(STORE_PATH, 'utf8'));
+      if (!Array.isArray(store.builds)) store.builds = loadBuildsFile();
+      return store;
     } catch {
-      return { proposals: [], lastRunAt: null, lastDigestAt: null, appliedConfigPatches: [] };
+      return { proposals: [], lastRunAt: null, lastDigestAt: null, appliedConfigPatches: [], builds: [] };
+    }
+  }
+
+  function loadBuildsFile() {
+    try {
+      if (!fs.existsSync(BUILDS_PATH)) return [];
+      const raw = JSON.parse(fs.readFileSync(BUILDS_PATH, 'utf8'));
+      return Array.isArray(raw?.builds) ? raw.builds : Array.isArray(raw) ? raw : [];
+    } catch {
+      return [];
+    }
+  }
+
+  function saveBuilds(builds) {
+    try {
+      fs.writeFileSync(BUILDS_PATH, JSON.stringify({ builds: (builds || []).slice(0, 80) }, null, 2), 'utf8');
+    } catch (e) {
+      console.warn('CoS builds save failed:', e.message);
     }
   }
 
@@ -559,8 +580,250 @@ Rules:
     return { cfg: next, applied };
   }
 
+  function assignReplyCodes(proposals) {
+    const actionable = (proposals || []).filter((p) => p.status === 'open' || p.status === 'sent');
+    let n = 1;
+    for (const p of actionable) {
+      p.replyCode = `B${n}`;
+      n += 1;
+    }
+    return actionable;
+  }
+
+  function normalizeMatchKey(s) {
+    return String(s || '')
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, ' ')
+      .trim();
+  }
+
+  function looksLikeProposalTarget(target) {
+    const t = String(target || '').trim();
+    if (!t || t.length > 100) return false;
+    const words = t.split(/\s+/).filter(Boolean);
+    if (words.length > 6) return false;
+    if (/^(a|an|the|me|us|it|this|that|something|someone|relationship|rapport|bridge|trust)\b/i.test(t)) return false;
+    if (/\b(relationship|rapport|consensus|momentum)\b/i.test(t) && words.length <= 3) return false;
+    return true;
+  }
+
+  /** Parse approve/build intent from WhatsApp or email text. */
+  function parseApproveCommand(text) {
+    const raw = String(text || '').trim();
+    if (!raw) return null;
+    const firstLine = raw.split(/\r?\n/).map((l) => l.trim()).find(Boolean) || '';
+    const patterns = [
+      /^(?:cos\s+)?(?:build|approve|go\s*ahead|green\s*light|ship|implement)\s+(?:on\s+|for\s+)?(.+?)\s*$/i,
+      /^(?:yes[,.]?\s+)?(?:build|approve)\s+(.+?)\s*$/i,
+      /^build\s*#?\s*([a-z0-9-]{2,80})\s*$/i,
+    ];
+    for (const re of patterns) {
+      const m = firstLine.match(re);
+      if (m && m[1]) {
+        let target = m[1].trim().replace(/^["'`]+|["'`]+$/g, '');
+        target = target.replace(/[.!?]+$/, '').trim();
+        if (looksLikeProposalTarget(target)) {
+          return { action: 'approve', target };
+        }
+      }
+    }
+    // Explicit "Build: Name" / "BUILD B2" in the opening lines (email replies)
+    const head = raw.split(/\r?\n/).slice(0, 8).join('\n');
+    const inline = head.match(/\b(?:build|approve)\s*[:#]\s*([A-Za-z0-9][A-Za-z0-9 ._-]{0,80})/i)
+      || head.match(/\bBUILD\s+(B\d+|[A-Za-z][A-Za-z0-9_-]{1,40})\b/);
+    if (inline && inline[1] && looksLikeProposalTarget(inline[1].trim())) {
+      return { action: 'approve', target: inline[1].trim().replace(/[.!?]+$/, '') };
+    }
+    return null;
+  }
+
+  function findProposal(store, target) {
+    const t = normalizeMatchKey(target);
+    if (!t) return null;
+    const list = store.proposals || [];
+    const codeMatch = t.match(/^b?\s*(\d+)$/) || String(target).trim().match(/^b(\d+)$/i);
+    if (codeMatch) {
+      const code = `B${codeMatch[1]}`;
+      const byCode = list.find((p) => String(p.replyCode || '').toUpperCase() === code.toUpperCase());
+      if (byCode) return byCode;
+    }
+    const upper = String(target).trim().toUpperCase();
+    if (/^B\d+$/i.test(upper)) {
+      const byCode = list.find((p) => String(p.replyCode || '').toUpperCase() === upper);
+      if (byCode) return byCode;
+    }
+    const scored = list
+      .filter((p) => p.status === 'open' || p.status === 'sent' || p.status === 'approved')
+      .map((p) => {
+        const keys = [p.replyCode, p.proposedName, p.title, p.agentId, p.fingerprint, p.id]
+          .filter(Boolean)
+          .map(normalizeMatchKey);
+        let score = 0;
+        for (const k of keys) {
+          if (k === t) score = Math.max(score, 100);
+          else if (k.startsWith(t) || t.startsWith(k)) score = Math.max(score, 80);
+          else if (k.includes(t) || t.includes(k)) score = Math.max(score, 60);
+        }
+        return { p, score };
+      })
+      .filter((x) => x.score > 0)
+      .sort((a, b) => b.score - a.score);
+    return scored[0]?.p || null;
+  }
+
+  async function generateBuildBrief(proposal) {
+    const name = proposal.proposedName || proposal.title;
+    const fallback = [
+      `# Build brief: ${name}`,
+      '',
+      `Type: ${proposal.actionType}`,
+      `Agent id: ${proposal.agentId}`,
+      proposal.audience ? `Audience: ${proposal.audience}` : '',
+      proposal.problem ? `Problem: ${proposal.problem}` : '',
+      proposal.rationale ? `Rationale: ${proposal.rationale}` : '',
+      proposal.differentiator ? `Differentiator: ${proposal.differentiator}` : '',
+      proposal.goToMarket ? `Go-to-market: ${proposal.goToMarket}` : '',
+      '',
+      'MVP scope:',
+      '- Define WhatsApp/email commands and Console tab (if needed)',
+      '- Persist state under DATA_DIR',
+      '- Wire health check into Chief of Staff',
+      '- Ship a thin vertical slice first; expand after CEO uses it for a week',
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    if (typeof askAI !== 'function') return fallback;
+    try {
+      const systemPrompt = `You are the Chief of Staff turning an approved idea into a concrete build brief for Lobster Console (React + Express + WhatsApp/email agents).
+Write a practical MVP build brief. Do NOT invent API secrets. Prefer Lobster patterns: ConfigDashboard tab, WhatsApp commands, DATA_DIR JSON state, Claude askAI, optional Graph.
+Output plain text (markdown ok), max ~900 words, with sections: Goal, User flows, WhatsApp/email commands, Data model, Config flags, MVP milestones (1 week), Out of scope, Risks.`;
+      const raw = await askAI(
+        `Approved proposal to build:\n${JSON.stringify(proposal, null, 2)}`,
+        '',
+        { systemPrompt, maxTokens: 3500, effort: 'medium', timeoutMs: 120000 }
+      );
+      const text = String(raw || '').trim();
+      return text.length > 80 ? text.slice(0, 12000) : fallback;
+    } catch (e) {
+      console.warn('CoS build brief LLM failed:', e.message);
+      return fallback;
+    }
+  }
+
+  /**
+   * CEO green-light: apply config upgrades immediately; for feature/new/market agents,
+   * generate and store a build brief (does not auto-push code to git).
+   */
+  async function approveAndBuild(targetOrId, opts = {}) {
+    const store = loadStore();
+    assignReplyCodes(store.proposals);
+    const proposal =
+      (opts.id && (store.proposals || []).find((p) => p.id === opts.id)) ||
+      findProposal(store, targetOrId);
+    if (!proposal) {
+      return {
+        ok: false,
+        error: 'proposal_not_found',
+        message: `Could not find an open idea matching "${targetOrId}". Reply "cos invent" or "cos improve" for the latest list, then BUILD <code> or BUILD <name>.`,
+      };
+    }
+    if (proposal.status === 'dismissed') {
+      return { ok: false, error: 'dismissed', message: `"${proposal.proposedName || proposal.title}" was dismissed. Run cos invent again if you want it back.` };
+    }
+
+    const channel = opts.channel || 'api';
+    const at = new Date().toISOString();
+    const label = proposal.proposedName || proposal.title;
+
+    // Config upgrades: apply now
+    if (proposal.actionType === 'config' && proposal.configPatch && typeof saveConfig === 'function') {
+      const cfg0 = (typeof loadConfig === 'function' ? loadConfig() : {}) || {};
+      const next = mergeDeep(cfg0, proposal.configPatch);
+      saveConfig(next);
+      proposal.status = 'applied';
+      proposal.appliedAt = at;
+      proposal.approvedAt = at;
+      proposal.approvedVia = channel;
+      store.appliedConfigPatches = [
+        ...(store.appliedConfigPatches || []),
+        { fingerprint: proposal.fingerprint, title: proposal.title, patch: proposal.configPatch, at, via: channel },
+      ].slice(-40);
+      saveStore(store);
+      return {
+        ok: true,
+        mode: 'config_applied',
+        proposal,
+        message: `✅ Applied config for "${label}". Change is live in Lobster config.`,
+        brief: null,
+      };
+    }
+
+    // Everything else: approve + generate build brief
+    proposal.status = 'approved';
+    proposal.approvedAt = at;
+    proposal.approvedVia = channel;
+    proposal.buildStatus = 'briefing';
+    saveStore(store);
+
+    const brief = await generateBuildBrief(proposal);
+    proposal.buildStatus = 'brief_ready';
+    proposal.buildBrief = brief;
+    proposal.updatedAt = new Date().toISOString();
+
+    const buildRecord = {
+      id: `bld_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
+      proposalId: proposal.id,
+      fingerprint: proposal.fingerprint,
+      actionType: proposal.actionType,
+      agentId: proposal.agentId,
+      name: label,
+      title: proposal.title,
+      status: 'brief_ready',
+      approvedVia: channel,
+      approvedAt: at,
+      brief,
+      audience: proposal.audience || null,
+      problem: proposal.problem || null,
+      differentiator: proposal.differentiator || null,
+      goToMarket: proposal.goToMarket || null,
+      buildComplexity: proposal.buildComplexity || null,
+    };
+    const builds = [buildRecord, ...(store.builds || loadBuildsFile())].slice(0, 80);
+    store.builds = builds;
+    saveStore(store);
+    saveBuilds(builds);
+
+    const shortBrief = brief.split('\n').slice(0, 12).join('\n');
+    const msg =
+      proposal.actionType === 'new_agent' || proposal.actionType === 'market_agent'
+        ? `✅ Approved "${label}" (${proposal.actionType}). Build brief is ready — full plan emailed/stored. This queues engineering work; CoS does not auto-push code to git.\n\nPreview:\n${shortBrief.slice(0, 700)}`
+        : `✅ Approved improvement "${label}". Build brief ready for the existing agent.\n\nPreview:\n${shortBrief.slice(0, 700)}`;
+
+    return { ok: true, mode: 'brief_ready', proposal, build: buildRecord, brief, message: msg };
+  }
+
+  function formatApproveWhatsApp(result) {
+    if (!result?.ok) return result?.message || 'Approve failed.';
+    let msg = result.message || 'Approved.';
+    if (msg.length > 1400) msg = msg.slice(0, 1380) + '\n…\nFull brief in Console → Chief of Staff → Approved builds.';
+    else msg += '\n\nConsole → Chief of Staff → Approved builds for the full brief.';
+    return msg;
+  }
+
   function formatImproveWhatsApp(result) {
-    const openAll = (result.proposals || []).filter((p) => p.status === 'open' || p.status === 'sent');
+    const openAll = assignReplyCodes((result.proposals || []).filter((p) => p.status === 'open' || p.status === 'sent'));
+    // Persist codes so BUILD B1 works later
+    try {
+      const store = loadStore();
+      const byId = new Map((store.proposals || []).map((p) => [p.id, p]));
+      for (const p of openAll) {
+        const ex = byId.get(p.id);
+        if (ex) ex.replyCode = p.replyCode;
+      }
+      saveStore(store);
+    } catch (_) {}
+
     const upgrades = openAll.filter((p) => !['new_agent', 'market_agent'].includes(p.actionType)).slice(0, 4);
     const newAgents = openAll.filter((p) => p.actionType === 'new_agent').slice(0, 3);
     const marketAgents = openAll.filter((p) => p.actionType === 'market_agent').slice(0, 3);
@@ -575,37 +838,53 @@ Rules:
     }
     if (upgrades.length) {
       lines.push('', 'Fleet upgrades:');
-      for (const p of upgrades) lines.push(`• [${p.priority}] ${p.agentId}: ${p.title}`);
+      for (const p of upgrades) lines.push(`• ${p.replyCode} [${p.priority}] ${p.agentId}: ${p.title}`);
     }
     if (newAgents.length) {
       lines.push('', 'New agents to build (you/company):');
       for (const p of newAgents) {
         const name = p.proposedName || p.title;
-        lines.push(`• ${name} — ${(p.problem || p.rationale || '').slice(0, 90)}`);
+        lines.push(`• ${p.replyCode} ${name} — ${(p.problem || p.rationale || '').slice(0, 80)}`);
       }
     }
     if (marketAgents.length) {
       lines.push('', 'Market / groundbreaking ideas:');
       for (const p of marketAgents) {
         const name = p.proposedName || p.title;
-        lines.push(`• ${name} — ${(p.differentiator || p.rationale || '').slice(0, 90)}`);
+        lines.push(`• ${p.replyCode} ${name} — ${(p.differentiator || p.rationale || '').slice(0, 80)}`);
       }
     }
     if (!upgrades.length && !newAgents.length && !marketAgents.length && !result.applied?.length) {
       lines.push('', 'No new open recommendations right now.');
     }
-    lines.push('', 'Reply "cos invent" for new-agent ideas, "cos improve" to re-run, "cos" for health.');
+    lines.push('', 'Like one? Reply BUILD B1 (or BUILD <name>). Email works too. "cos invent" / "cos improve" to refresh.');
     let msg = lines.join('\n');
     if (msg.length > 1500) msg = msg.slice(0, 1480) + '\n…';
     return msg;
   }
 
   function formatImproveEmail(result) {
-    const open = (result.proposals || []).filter((p) => p.status === 'open' || p.status === 'sent');
+    const open = assignReplyCodes((result.proposals || []).filter((p) => p.status === 'open' || p.status === 'sent'));
+    try {
+      const store = loadStore();
+      const byId = new Map((store.proposals || []).map((p) => [p.id, p]));
+      for (const p of open) {
+        const ex = byId.get(p.id);
+        if (ex) ex.replyCode = p.replyCode;
+      }
+      saveStore(store);
+    } catch (_) {}
+
     const lines = [
       'Chief of Staff — Capability improvement & new-agent ideation',
       `At: ${result.at}`,
       `Web research: ${result.usedWeb ? 'yes' : 'no'} | Ideation: ${result.ideation ? 'yes' : 'no'}`,
+      '',
+      'To green-light an idea, reply to this email (or WhatsApp) with:',
+      '  BUILD B1',
+      '  BUILD <idea name>',
+      '  approve <idea name>',
+      'Config upgrades apply immediately. New/market/feature ideas get a full build brief stored in Console → Chief of Staff.',
       '',
     ];
     if (result.applied?.length) {
@@ -623,7 +902,8 @@ Rules:
       if (!items.length) continue;
       lines.push(`# ${sec.label}`);
       for (const p of items) {
-        lines.push(`## ${p.proposedName || p.title}`);
+        lines.push(`## ${p.replyCode || ''} ${p.proposedName || p.title}`);
+        lines.push(`Reply: BUILD ${p.replyCode || p.proposedName || p.title}`);
         lines.push(`Id: ${p.agentId} | Priority: ${p.priority} | Type: ${p.actionType} | Source: ${p.source}`);
         if (p.audience) lines.push(`Audience: ${p.audience}`);
         if (p.problem) lines.push(`Problem: ${p.problem}`);
@@ -752,8 +1032,15 @@ Rules:
     runImprovementCycle,
     formatImproveWhatsApp,
     formatImproveEmail,
+    formatApproveWhatsApp,
+    parseApproveCommand,
+    findProposal,
+    approveAndBuild,
+    assignReplyCodes,
     loadStore,
     saveStore,
+    loadBuildsFile,
+    saveBuilds,
     buildCapabilityInventory,
     AGENT_CAPABILITY_CATALOG,
     NEW_AGENT_RESEARCH_QUERIES,
