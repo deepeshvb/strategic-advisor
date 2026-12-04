@@ -1,5 +1,5 @@
 /** Version marker - bump to verify new code is deployed */
-const BACKEND_VERSION = '2026-12-04-cos-overall-ok';
+const BACKEND_VERSION = '2026-12-04-stark-key-status';
 
 /** Effective cloud briefing Graph caps (safe to expose on /health — not secrets). */
 function getCloudBriefingCaps() {
@@ -5067,7 +5067,8 @@ app.get('/api/config', (req, res) => {
       dailyScheduleEnabled: cfg?.starkNavigator?.dailyScheduleEnabled === true,
       dailyScheduleTime: cfg?.starkNavigator?.dailyScheduleTime ?? '08:00',
       hotAlertEnabled: cfg?.starkNavigator?.hotAlertEnabled === true,
-      alphaVantageApiKey: getStarkStockApiKey() ? '••••••••' : '',
+      // Never echo the real key. Empty string + alphaVantageConfigured tells the UI status.
+      alphaVantageApiKey: '',
       alphaVantageConfigured: !!getStarkStockApiKey(),
       alphaVantageFromEnv: !!(process.env.ALPHA_VANTAGE_API_KEY || process.env.STARK_STOCK_API_KEY || '').trim(),
     },
@@ -5132,14 +5133,17 @@ app.post('/api/config', express.json(), (req, res) => {
     if (incoming.llm) {
       incoming.llm.cloudModel = resolveCloudModel(incoming.llm.cloudModel);
     }
-    if (cfg?.starkNavigator && incoming.starkNavigator) {
-      if (incoming.starkNavigator.alphaVantageApiKey === '••••••••' || incoming.starkNavigator.alphaVantageApiKey === '') {
-        // Keep previously saved key unless clearing explicitly via clearAlphaVantageApiKey
+    if (incoming.starkNavigator) {
+      const prevStark = cfg?.starkNavigator || {};
+      const incomingKey = String(incoming.starkNavigator.alphaVantageApiKey || '').trim();
+      if (!incomingKey || incomingKey === '••••••••') {
         if (incoming.starkNavigator.clearAlphaVantageApiKey === true) {
           incoming.starkNavigator.alphaVantageApiKey = '';
         } else {
-          incoming.starkNavigator.alphaVantageApiKey = cfg.starkNavigator.alphaVantageApiKey || '';
+          incoming.starkNavigator.alphaVantageApiKey = prevStark.alphaVantageApiKey || '';
         }
+      } else {
+        incoming.starkNavigator.alphaVantageApiKey = incomingKey;
       }
       delete incoming.starkNavigator.alphaVantageConfigured;
       delete incoming.starkNavigator.alphaVantageFromEnv;
