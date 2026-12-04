@@ -929,6 +929,66 @@ function graphBodyToPlain(body) {
   return text.replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').replace(/[ \t]{2,}/g, ' ').trim();
 }
 
+/** Map a raw Graph calendar event into the meeting-prep shape. */
+function mapGraphCalendarEvent(e) {
+  const bodyText = graphBodyToPlain(e.body);
+  const preview = (e.bodyPreview && String(e.bodyPreview).trim())
+    ? String(e.bodyPreview).trim()
+    : (bodyText ? bodyText.slice(0, 400) : null);
+  const org = e.organizer?.emailAddress || {};
+  return {
+    id: e.id || null,
+    subject: e.subject || '(No subject)',
+    start: e.start?.dateTime || e.start?.date,
+    end: e.end?.dateTime || e.end?.date,
+    location: e.location?.displayName || null,
+    organizer: {
+      name: org.name || null,
+      address: org.address || null,
+    },
+    attendees: (e.attendees || []).map((a) => ({
+      name: a.emailAddress?.name || null,
+      address: a.emailAddress?.address || null,
+      type: a.type || null, // required | optional | resource
+      response: a.status?.response || null,
+    })).filter((a) => a.name || a.address),
+    bodyPreview: preview,
+    bodyText: bodyText ? bodyText.slice(0, 4000) : null,
+    isOnlineMeeting: !!e.isOnlineMeeting,
+    joinUrl: e.onlineMeeting?.joinUrl || e.onlineMeetingUrl || null,
+    categories: Array.isArray(e.categories) ? e.categories : [],
+    importance: e.importance || null,
+    webLink: e.webLink || null,
+    isAllDay: !!e.isAllDay,
+  };
+}
+
+const CALENDAR_EVENT_SELECT = 'id,subject,start,end,location,organizer,attendees,bodyPreview,body,isOnlineMeeting,onlineMeeting,onlineMeetingUrl,categories,importance,webLink,isAllDay';
+
+/**
+ * Fetch a single calendar event by id (full body + attendees). Used when calendarView returns a thin event.
+ */
+export async function fetchCalendarEventById(tenantId, clientId, clientSecret, userPrincipalName, eventId, { outlookTimezone = 'Eastern Standard Time' } = {}) {
+  if (!eventId || !userPrincipalName) return null;
+  try {
+    const token = await getAccessToken(tenantId, clientId, clientSecret);
+    if (!token) return null;
+    const client = createGraphClient(token);
+    const userPath = `/users/${encodeURIComponent(userPrincipalName)}`;
+    const preferParts = ['outlook.body-content-type="text"'];
+    if (outlookTimezone) preferParts.unshift(`outlook.timezone="${outlookTimezone}"`);
+    const request = client
+      .api(`${userPath}/events/${encodeURIComponent(eventId)}`)
+      .select(CALENDAR_EVENT_SELECT)
+      .header('Prefer', preferParts.join(', '));
+    const raw = await request.get();
+    return raw ? mapGraphCalendarEvent(raw) : null;
+  } catch (err) {
+    console.warn('fetchCalendarEventById failed:', err?.message || err);
+    return null;
+  }
+}
+
 /**
  * Fetch upcoming calendar events (meetings) in a time range. Uses calendarView for reliable range queries.
  * Includes organizer, location, full body text, online join URL, and typed attendees for meeting prep.
@@ -956,49 +1016,45 @@ export async function fetchUpcomingCalendarEvents(tenantId, clientId, clientSecr
     const endIso = end.toISOString();
 
     // Explicit $select so body/organizer/onlineMeeting are present (default views often omit body).
+    // Prefer text body so invite agendas are readable without HTML stripping gaps.
+    const preferParts = ['outlook.body-content-type="text"'];
+    if (outlookTimezone) preferParts.unshift(`outlook.timezone="${outlookTimezone}"`);
     const request = client
       .api(`${userPath}/calendar/calendarView`)
       .query({ startDateTime: startIso, endDateTime: endIso })
-      .select('id,subject,start,end,location,organizer,attendees,bodyPreview,body,isOnlineMeeting,onlineMeeting,onlineMeetingUrl,categories,importance,webLink,isAllDay')
-      .top(Math.min(maxEvents, 100));
-    if (outlookTimezone) {
-      request.header('Prefer', `outlook.timezone="${outlookTimezone}"`);
-    }
+      .select(CALENDAR_EVENT_SELECT)
+      .top(Math.min(maxEvents, 100))
+      .header('Prefer', preferParts.join(', '));
     const eventsRes = await request.get();
     const raw = eventsRes?.value || [];
 
-    const mapped = raw.map((e) => {
-      const bodyText = graphBodyToPlain(e.body);
-      const preview = (e.bodyPreview && String(e.bodyPreview).trim())
-        ? String(e.bodyPreview).trim()
-        : (bodyText ? bodyText.slice(0, 400) : null);
-      const org = e.organizer?.emailAddress || {};
-      return {
-        id: e.id || null,
-        subject: e.subject || '(No subject)',
-        start: e.start?.dateTime || e.start?.date,
-        end: e.end?.dateTime || e.end?.date,
-        location: e.location?.displayName || null,
-        organizer: {
-          name: org.name || null,
-          address: org.address || null,
-        },
-        attendees: (e.attendees || []).map((a) => ({
-          name: a.emailAddress?.name || null,
-          address: a.emailAddress?.address || null,
-          type: a.type || null, // required | optional | resource
-          response: a.status?.response || null,
-        })).filter((a) => a.name || a.address),
-        bodyPreview: preview,
-        bodyText: bodyText ? bodyText.slice(0, 4000) : null,
-        isOnlineMeeting: !!e.isOnlineMeeting,
-        joinUrl: e.onlineMeeting?.joinUrl || e.onlineMeetingUrl || null,
-        categories: Array.isArray(e.categories) ? e.categories : [],
-        importance: e.importance || null,
-        webLink: e.webLink || null,
-        isAllDay: !!e.isAllDay,
-      };
-    });
+    let mapped = raw.map(mapGraphCalendarEvent);
+
+    // calendarView sometimes returns empty attendees/body for series instances — refill from /events/{id}.
+    const thin = mapped.filter((ev) => ev.id && (!(ev.attendees || []).length || !(ev.bodyText || ev.bodyPreview)));
+    if (thin.length > 0) {
+      const refreshed = await Promise.all(
+        thin.slice(0, 8).map((ev) =>
+          fetchCalendarEventById(tenantId, clientId, clientSecret, userPrincipalName, ev.id, { outlookTimezone })
+        )
+      );
+      const byId = new Map(refreshed.filter(Boolean).map((ev) => [ev.id, ev]));
+      mapped = mapped.map((ev) => {
+        const full = ev.id ? byId.get(ev.id) : null;
+        if (!full) return ev;
+        return {
+          ...ev,
+          attendees: (ev.attendees && ev.attendees.length) ? ev.attendees : full.attendees,
+          bodyText: ev.bodyText || full.bodyText,
+          bodyPreview: ev.bodyPreview || full.bodyPreview,
+          organizer: (ev.organizer?.name || ev.organizer?.address) ? ev.organizer : full.organizer,
+          location: ev.location || full.location,
+          joinUrl: ev.joinUrl || full.joinUrl,
+          isOnlineMeeting: ev.isOnlineMeeting || full.isOnlineMeeting,
+        };
+      });
+    }
+
     result.events = mapped.sort((a, b) => new Date(a.start).getTime() - new Date(b.start).getTime());
 
     return result;
