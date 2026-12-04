@@ -1706,12 +1706,23 @@ export const ConfigDashboard: React.FC = () => {
         actionType?: string;
         source?: string;
         status?: string;
+        replyCode?: string;
         proposedName?: string;
         audience?: string;
         problem?: string;
         differentiator?: string;
         goToMarket?: string;
         buildComplexity?: string;
+      }>;
+      builds?: Array<{
+        id: string;
+        name: string;
+        title?: string;
+        status?: string;
+        actionType?: string;
+        approvedAt?: string;
+        approvedVia?: string;
+        brief?: string;
       }>;
     } | null;
   } | null>(null);
@@ -1732,6 +1743,7 @@ export const ConfigDashboard: React.FC = () => {
       actionType?: string;
       source?: string;
       status?: string;
+      replyCode?: string;
       proposedName?: string;
       audience?: string;
       problem?: string;
@@ -1740,6 +1752,8 @@ export const ConfigDashboard: React.FC = () => {
       buildComplexity?: string;
     }>;
   } | null>(null);
+  const [cosApprovingId, setCosApprovingId] = useState<string | null>(null);
+  const [cosBuildBrief, setCosBuildBrief] = useState<{ name: string; brief: string } | null>(null);
   const [henryHasPaymentMethod, setHenryHasPaymentMethod] = useState(false);
   const [henryPmIdInput, setHenryPmIdInput] = useState('');
   const [henryPmSaving, setHenryPmSaving] = useState(false);
@@ -4026,7 +4040,7 @@ export const ConfigDashboard: React.FC = () => {
                     <label htmlFor="cosRemediate" className="text-sm">Auto-remediate when safe</label>
                   </div>
                 </div>
-                <p className="text-xs text-gray-500">WhatsApp: <code className="text-gray-300">cos</code> / <code className="text-gray-300">cos fix</code> for health; <code className="text-gray-300">cos improve</code> for upgrades + ideas; <code className="text-gray-300">cos invent</code> for new/market agents. Restart backend after changing intervals so cron updates.</p>
+                <p className="text-xs text-gray-500">WhatsApp: <code className="text-gray-300">cos</code> / <code className="text-gray-300">cos fix</code> for health; <code className="text-gray-300">cos improve</code> / <code className="text-gray-300">cos invent</code> for ideas; <code className="text-gray-300">BUILD B1</code> or <code className="text-gray-300">BUILD &lt;name&gt;</code> (or email reply) to green-light. Restart backend after changing intervals so cron updates.</p>
               </div>
             </section>
 
@@ -4359,6 +4373,7 @@ export const ConfigDashboard: React.FC = () => {
                     {(cosImproveResult?.proposals || cosStatus?.improvements?.proposals || []).slice(0, 16).map((p) => (
                       <li key={p.id} className="rounded-lg border border-white/10 bg-black/20 px-3 py-2 text-sm">
                         <div className="font-medium">
+                          {p.replyCode ? <span className="text-emerald-300 mr-1">{p.replyCode}</span> : null}
                           <span className={
                             p.actionType === 'market_agent' ? 'text-fuchsia-300' :
                             p.actionType === 'new_agent' ? 'text-sky-300' :
@@ -4376,7 +4391,53 @@ export const ConfigDashboard: React.FC = () => {
                         {p.differentiator ? <div className="text-xs text-gray-400 mt-1">Why unique: {p.differentiator}</div> : null}
                         {p.goToMarket ? <div className="text-xs text-gray-500 mt-1">GTM: {p.goToMarket}</div> : null}
                         {p.buildComplexity ? <div className="text-xs text-gray-500 mt-1">Build: {p.buildComplexity}</div> : null}
-                        <div className="mt-2">
+                        <div className="mt-2 flex flex-wrap gap-3">
+                          <button
+                            type="button"
+                            disabled={cosApprovingId === p.id}
+                            className="text-xs text-emerald-300 hover:text-white underline disabled:opacity-50"
+                            onClick={async () => {
+                              setCosApprovingId(p.id);
+                              try {
+                                const res = await fetch('/api/chief-of-staff/improvements/approve', {
+                                  method: 'POST',
+                                  headers: { 'Content-Type': 'application/json' },
+                                  body: JSON.stringify({ id: p.id }),
+                                });
+                                const data = await res.json();
+                                if (data?.success) {
+                                  setMessage({ type: 'success', text: data.message?.slice(0, 160) || 'Approved' });
+                                  if (data.brief) {
+                                    setCosBuildBrief({ name: data.proposal?.proposedName || data.proposal?.title || p.title, brief: data.brief });
+                                  }
+                                  setCosStatus((prev) => ({
+                                    ...(prev || {}),
+                                    improvements: {
+                                      ...(prev?.improvements || {}),
+                                      proposals: (prev?.improvements?.proposals || []).filter((x) => x.id !== p.id),
+                                      openCount: Math.max(0, ((prev?.improvements?.openCount) || 1) - 1),
+                                      builds: data.build
+                                        ? [data.build, ...(prev?.improvements?.builds || [])]
+                                        : prev?.improvements?.builds,
+                                    },
+                                  }));
+                                  setCosImproveResult((prev) =>
+                                    prev
+                                      ? { ...prev, proposals: (prev.proposals || []).filter((x) => x.id !== p.id), openCount: Math.max(0, (prev.openCount || 1) - 1) }
+                                      : prev
+                                  );
+                                } else {
+                                  setMessage({ type: 'error', text: data?.message || data?.error || 'Approve failed' });
+                                }
+                              } catch {
+                                setMessage({ type: 'error', text: 'Approve request failed' });
+                              } finally {
+                                setCosApprovingId(null);
+                              }
+                            }}
+                          >
+                            {cosApprovingId === p.id ? 'Approving…' : 'Approve & build'}
+                          </button>
                           <button
                             type="button"
                             className="text-xs text-gray-400 hover:text-white underline"
@@ -4418,6 +4479,34 @@ export const ConfigDashboard: React.FC = () => {
                       </li>
                     ))}
                   </ul>
+                  {cosBuildBrief && (
+                    <div className="mt-4 rounded-lg border border-emerald-500/30 bg-black/30 p-3">
+                      <div className="text-sm font-medium text-emerald-300 mb-2">Build brief — {cosBuildBrief.name}</div>
+                      <pre className="text-xs text-gray-300 whitespace-pre-wrap max-h-80 overflow-y-auto">{cosBuildBrief.brief}</pre>
+                    </div>
+                  )}
+                  {(cosStatus?.improvements?.builds || []).length > 0 && (
+                    <div className="mt-6">
+                      <p className="text-sm text-gray-300 mb-2">Approved builds</p>
+                      <ul className="space-y-2">
+                        {(cosStatus?.improvements?.builds || []).slice(0, 8).map((b) => (
+                          <li key={b.id} className="rounded-lg border border-white/10 bg-black/20 px-3 py-2 text-sm">
+                            <div className="font-medium">{b.name} <span className="text-xs text-gray-500">· {b.status} · {b.actionType}{b.approvedVia ? ` · via ${b.approvedVia}` : ''}</span></div>
+                            {b.approvedAt ? <div className="text-xs text-gray-500">{new Date(b.approvedAt).toLocaleString()}</div> : null}
+                            {b.brief ? (
+                              <button
+                                type="button"
+                                className="text-xs text-emerald-300 underline mt-1"
+                                onClick={() => setCosBuildBrief({ name: b.name, brief: b.brief || '' })}
+                              >
+                                View brief
+                              </button>
+                            ) : null}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
                 </div>
               )}
             </section>

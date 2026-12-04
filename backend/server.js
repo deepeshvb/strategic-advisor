@@ -1,5 +1,5 @@
 /** Version marker - bump to verify new code is deployed */
-const BACKEND_VERSION = '2026-12-04-cos-new-agent-ideation';
+const BACKEND_VERSION = '2026-12-04-cos-approve-build';
 
 /** Effective cloud briefing Graph caps (safe to expose on /health — not secrets). */
 function getCloudBriefingCaps() {
@@ -1329,6 +1329,38 @@ app.post('/webhook/email', upload.any(), async (req, res) => {
       console.warn('📧 Unsubscribe confirmation send failed:', e.message);
     }
     console.log('📧 CAN-SPAM unsubscribe via inbound email:', senderEmail);
+    return;
+  }
+
+  // Chief of Staff: approve / build via email reply
+  const cosEmailApprove =
+    chiefOfStaffImprove.parseApproveCommand(text) ||
+    chiefOfStaffImprove.parseApproveCommand(subject) ||
+    ((/chief of staff|improvements?\s*&?\s*new agents|capability improvement|build brief/i.test(subject) ||
+      /chief of staff|improvements?\s*&?\s*new agents/i.test(text.slice(0, 300))) &&
+      chiefOfStaffImprove.parseApproveCommand(text));
+  if (cosEmailApprove) {
+    (async () => {
+      try {
+        const result = await chiefOfStaffImprove.approveAndBuild(cosEmailApprove.target, { channel: 'email' });
+        const name = result.proposal?.proposedName || result.proposal?.title || cosEmailApprove.target;
+        const body = result.ok
+          ? `${result.message}\n\n---\nFull build brief\n---\n\n${result.brief || '(config applied — no brief)'}`
+          : result.message || 'Approve failed.';
+        await sendEmailReply(recipient, result.ok ? `Re: Chief of Staff — build brief: ${name}` : `Re: Chief of Staff — approve failed`, body);
+        if (result.ok && twilioClient) {
+          try {
+            await sendWhatsApp(chiefOfStaffImprove.formatApproveWhatsApp(result), false);
+          } catch (_) {}
+        }
+        console.log('👔 CoS approve via email:', cosEmailApprove.target, result.ok ? 'ok' : result.error);
+      } catch (e) {
+        console.error('👔 CoS email approve failed:', e.message);
+        try {
+          await sendEmailReply(recipient, 'Re: Chief of Staff — approve failed', `Approve/build failed: ${e.message}`);
+        } catch (_) {}
+      }
+    })();
     return;
   }
 
@@ -4845,6 +4877,31 @@ app.post('/webhook/whatsapp', async (req, res) => {
         }
       }
 
+      // Chief of Staff: approve / build an idea (WhatsApp)
+      const cosApproveCmd = chiefOfStaffImprove.parseApproveCommand(effectiveBody);
+      if (cosApproveCmd && isWhatsApp) {
+        try {
+          await sendWhatsApp(`👔 Approving "${cosApproveCmd.target}" — preparing build…`, false, From);
+          const result = await chiefOfStaffImprove.approveAndBuild(cosApproveCmd.target, { channel: 'whatsapp' });
+          await sendWhatsApp(chiefOfStaffImprove.formatApproveWhatsApp(result), false, From);
+          if (result.ok && result.brief && typeof sendEmailReply === 'function') {
+            const to = getAdminEmail();
+            if (to) {
+              const name = result.proposal?.proposedName || result.proposal?.title || cosApproveCmd.target;
+              await sendEmailReply(
+                to,
+                `Chief of Staff — build brief: ${name}`,
+                `${result.message}\n\n---\nFull build brief\n---\n\n${result.brief}`
+              ).catch((e) => console.warn('CoS build brief email failed:', e.message));
+            }
+          }
+        } catch (e) {
+          console.error('Chief of Staff approve WhatsApp failed:', e.message);
+          await sendWhatsApp(`👔 Approve/build failed: ${e.message}`, false, From);
+        }
+        return;
+      }
+
       // Chief of Staff: invent new / market agents
       const wantsCosInvent =
         lowerBody === 'cos invent' ||
@@ -5128,6 +5185,7 @@ app.post('/webhook/whatsapp', async (req, res) => {
 • "cos" / "chief of staff" - Agent health check (add "fix" to force remediations)
 • "cos improve" / "improve agents" - Capability review + new-agent ideas
 • "cos invent" / "new agents" - Invent efficiency + marketable agents
+• "BUILD B1" / "BUILD <name>" / "approve <name>" - Green-light an idea
 • "critical" - Show urgent items
 • "call" - Voice briefing call
 • "help" - Show this menu
@@ -5711,7 +5769,12 @@ app.get('/api/chief-of-staff/status', (req, res) => {
     const state = chiefOfStaff.loadState();
     const cosCfg = loadConfig()?.chiefOfStaff || {};
     const improveStore = chiefOfStaffImprove.loadStore();
-    const openProposals = (improveStore.proposals || []).filter((p) => p.status === 'open' || p.status === 'sent');
+    const openProposals = chiefOfStaffImprove.assignReplyCodes(
+      (improveStore.proposals || []).filter((p) => p.status === 'open' || p.status === 'sent')
+    );
+    try {
+      chiefOfStaffImprove.saveStore(improveStore);
+    } catch (_) {}
     res.json({
       success: true,
       lastRunAt: state.lastRunAt || null,
@@ -5726,6 +5789,7 @@ app.get('/api/chief-of-staff/status', (req, res) => {
         marketAgentCount: openProposals.filter((p) => p.actionType === 'market_agent').length,
         proposals: openProposals.slice(0, 30),
         appliedCount: (improveStore.appliedConfigPatches || []).length,
+        builds: (improveStore.builds || chiefOfStaffImprove.loadBuildsFile() || []).slice(0, 20),
       },
       config: {
         enabled: cosCfg.enabled !== false,
@@ -5818,6 +5882,74 @@ app.post('/api/chief-of-staff/improvements/dismiss', express.json(), async (req,
     if (!changed) return res.status(404).json({ success: false, error: 'proposal not found' });
     chiefOfStaffImprove.saveStore(store);
     res.json({ success: true, dismissed: changed });
+  } catch (e) {
+    res.status(500).json({ success: false, error: e.message });
+  }
+});
+
+app.post('/api/chief-of-staff/improvements/approve', express.json(), async (req, res) => {
+  try {
+    const id = String(req.body?.id || '').trim();
+    const target = String(req.body?.target || req.body?.name || req.body?.query || '').trim();
+    if (!id && !target) {
+      return res.status(400).json({ success: false, error: 'id or target required' });
+    }
+    const result = await chiefOfStaffImprove.approveAndBuild(target || id, {
+      id: id || undefined,
+      channel: req.body?.channel || 'console',
+    });
+    if (!result.ok) {
+      return res.status(404).json({ success: false, error: result.error || 'approve_failed', message: result.message });
+    }
+    if (result.brief && req.body?.emailBrief !== false && typeof sendEmailReply === 'function') {
+      const to = getAdminEmail();
+      if (to) {
+        const name = result.proposal?.proposedName || result.proposal?.title || target;
+        sendEmailReply(
+          to,
+          `Chief of Staff — build brief: ${name}`,
+          `${result.message}\n\n---\nFull build brief\n---\n\n${result.brief}`
+        ).catch((e) => console.warn('CoS approve email brief failed:', e.message));
+      }
+    }
+    res.json({
+      success: true,
+      mode: result.mode,
+      message: result.message,
+      proposal: result.proposal
+        ? {
+            id: result.proposal.id,
+            title: result.proposal.title,
+            proposedName: result.proposal.proposedName,
+            actionType: result.proposal.actionType,
+            status: result.proposal.status,
+            buildStatus: result.proposal.buildStatus,
+            replyCode: result.proposal.replyCode,
+          }
+        : null,
+      build: result.build
+        ? {
+            id: result.build.id,
+            name: result.build.name,
+            status: result.build.status,
+            actionType: result.build.actionType,
+            approvedAt: result.build.approvedAt,
+          }
+        : null,
+      brief: result.brief || null,
+      whatsapp: chiefOfStaffImprove.formatApproveWhatsApp(result),
+    });
+  } catch (e) {
+    console.error('Chief of Staff approve failed:', e.message);
+    res.status(500).json({ success: false, error: e.message });
+  }
+});
+
+app.get('/api/chief-of-staff/builds', (req, res) => {
+  try {
+    const store = chiefOfStaffImprove.loadStore();
+    const builds = store.builds || chiefOfStaffImprove.loadBuildsFile() || [];
+    res.json({ success: true, builds: builds.slice(0, 40) });
   } catch (e) {
     res.status(500).json({ success: false, error: e.message });
   }
