@@ -1,5 +1,5 @@
 /** Version marker - bump to verify new code is deployed */
-const BACKEND_VERSION = '2026-12-04-cos-recheck-remediate';
+const BACKEND_VERSION = '2026-12-04-stark-alpha-vantage';
 
 /** Effective cloud briefing Graph caps (safe to expose on /health — not secrets). */
 function getCloudBriefingCaps() {
@@ -2492,6 +2492,7 @@ const chiefOfStaff = createChiefOfStaff({
     const c = loadCompaniesConfig({ silent: true });
     return (c?.companies || []).some((x) => x.channels && Object.keys(x.channels).length > 0);
   },
+  starkStockApiReady: () => !!getStarkStockApiKey(),
   channelCacheMaxAgeMs: CHANNEL_CACHE_MAX_AGE_MS,
 });
 
@@ -3713,6 +3714,8 @@ app.get('/health', (req, res) => {
       twilio: !!twilioClient,
       claude: !!anthropicClient,
       email: !!(useSendGrid || emailTransporter),
+      /** True if Alpha Vantage key is present (env or Config → StarkNavigator). Never exposes the key. */
+      alphaVantage: !!getStarkStockApiKey(),
     },
     chiefOfStaff: (() => {
       try {
@@ -5064,6 +5067,9 @@ app.get('/api/config', (req, res) => {
       dailyScheduleEnabled: cfg?.starkNavigator?.dailyScheduleEnabled === true,
       dailyScheduleTime: cfg?.starkNavigator?.dailyScheduleTime ?? '08:00',
       hotAlertEnabled: cfg?.starkNavigator?.hotAlertEnabled === true,
+      alphaVantageApiKey: getStarkStockApiKey() ? '••••••••' : '',
+      alphaVantageConfigured: !!getStarkStockApiKey(),
+      alphaVantageFromEnv: !!(process.env.ALPHA_VANTAGE_API_KEY || process.env.STARK_STOCK_API_KEY || '').trim(),
     },
     kandidly: {
       enabled: cfg?.kandidly?.enabled === true,
@@ -5126,6 +5132,19 @@ app.post('/api/config', express.json(), (req, res) => {
     if (incoming.llm) {
       incoming.llm.cloudModel = resolveCloudModel(incoming.llm.cloudModel);
     }
+    if (cfg?.starkNavigator && incoming.starkNavigator) {
+      if (incoming.starkNavigator.alphaVantageApiKey === '••••••••' || incoming.starkNavigator.alphaVantageApiKey === '') {
+        // Keep previously saved key unless clearing explicitly via clearAlphaVantageApiKey
+        if (incoming.starkNavigator.clearAlphaVantageApiKey === true) {
+          incoming.starkNavigator.alphaVantageApiKey = '';
+        } else {
+          incoming.starkNavigator.alphaVantageApiKey = cfg.starkNavigator.alphaVantageApiKey || '';
+        }
+      }
+      delete incoming.starkNavigator.alphaVantageConfigured;
+      delete incoming.starkNavigator.alphaVantageFromEnv;
+      delete incoming.starkNavigator.clearAlphaVantageApiKey;
+    }
     fs.writeFileSync(CONFIG_PATH, JSON.stringify(incoming, null, 2), 'utf8');
     console.log('📝 Configuration saved to', CONFIG_PATH);
     res.json({ success: true, message: 'Configuration saved. Admin email will be used for briefings.' });
@@ -5162,6 +5181,20 @@ function getStarkSymbolsFromConfig(cfg) {
   return raw.split(/[\s,]+/).map((s) => s.trim().toUpperCase()).filter((s) => s.length >= 1 && s.length <= 6).slice(0, 5);
 }
 
+/** Alpha Vantage key from Render env or Config → StarkNavigator (trimmed; never log the value). */
+function getStarkStockApiKey() {
+  const fromEnv = String(process.env.ALPHA_VANTAGE_API_KEY || process.env.STARK_STOCK_API_KEY || '').trim();
+  if (fromEnv) return fromEnv;
+  try {
+    const cfg = loadConfig();
+    const fromCfg = String(cfg?.starkNavigator?.alphaVantageApiKey || '').trim();
+    if (fromCfg && fromCfg !== '••••••••') return fromCfg;
+  } catch (_) {
+    /* ignore */
+  }
+  return '';
+}
+
 // Stock scan: Alpha Vantage (5 calls/min free tier) or mock. Throttle to 1 request every 12s to stay under limit.
 function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -5169,7 +5202,7 @@ function delay(ms) {
 
 async function fetchStarkStockData(symbols) {
   const five = symbols.slice(0, 5);
-  const apiKey = process.env.ALPHA_VANTAGE_API_KEY || process.env.STARK_STOCK_API_KEY;
+  const apiKey = getStarkStockApiKey();
   if (!apiKey || typeof fetch !== 'function') {
     console.log('StarkNavigator: no ALPHA_VANTAGE_API_KEY, using mock data');
     return getMockStarkStockData(five);
