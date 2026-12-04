@@ -290,13 +290,24 @@ export async function fetchMailFromAllUsers(tenantId, clientId, clientSecret, ma
 
     const client = createGraphClient(token);
 
-    // List users (exclude guests). On cloud, don't pull the full 500-user directory into memory.
-    const usersTop = IS_CLOUD_GRAPH ? Math.min(500, Math.max(maxUsers * 3, 40)) : 500;
-    const usersRes = await client.api('/users').select('id,displayName,mail,userPrincipalName').top(usersTop).get();
-    let users = (usersRes?.value || []).filter((u) => {
-      const upn = (u.userPrincipalName || '').toLowerCase();
-      return !upn.includes('#ext#'); // Exclude guest accounts
-    });
+    // List users (exclude guests). Page the directory so briefing coverage is not stuck at the first ~100 AAD users.
+    const pageSize = 100;
+    const userCap = IS_CLOUD_GRAPH ? Math.min(999, Math.max(maxUsers * 4, 200)) : 999;
+    let users = [];
+    let usersReq = client.api('/users').select('id,displayName,mail,userPrincipalName').top(pageSize);
+    while (users.length < userCap) {
+      const usersRes = await usersReq.get();
+      const batch = (usersRes?.value || []).filter((u) => {
+        const upn = (u.userPrincipalName || '').toLowerCase();
+        return !upn.includes('#ext#'); // Exclude guest accounts
+      });
+      users.push(...batch);
+      const next = usersRes?.['@odata.nextLink'];
+      if (!next || batch.length === 0) break;
+      usersReq = client.api(next.replace('https://graph.microsoft.com/v1.0', ''));
+      if (users.length >= userCap) break;
+    }
+    if (users.length > userCap) users = users.slice(0, userCap);
 
     // Prioritize CEO and requested employee so they're fetched first (critical for employee insights)
     const prioSet = new Set(prioritizeUserEmails.map((e) => (e || '').toLowerCase()).filter(Boolean));

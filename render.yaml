@@ -45,7 +45,7 @@ services:
       - key: CLOUD_EMPLOYEE_MESSAGES
         value: "20"
       - key: CLOUD_PREVIEW_CHARS
-        value: "140"
+        value: "120"
       - key: CLOUD_RSS_SKIP_MB
         value: "380"
       - key: CLOUD_REPLY_BUDGET_MS
@@ -54,15 +54,16 @@ services:
         value: "10"
       - key: CLOUD_TARGETED_MSGS
         value: "12"
-      # Dedicated briefing pull (wider than lean background cache; still under starter RAM)
+      # Dedicated briefing pull: favor MORE mailboxes with leaner per-mailbox depth (starter ~512MB).
+      # For true full-tenant (200+ mailboxes), upgrade Render to Standard (2GB) and raise CLOUD_BRIEFING_MAX_USERS.
       - key: CLOUD_BRIEFING_MAX_USERS
-        value: "45"
+        value: "120"
       - key: CLOUD_BRIEFING_MESSAGES_PER_USER
-        value: "10"
+        value: "6"
       - key: CLOUD_BRIEFING_CEO_MSGS
-        value: "40"
+        value: "24"
       - key: CLOUD_BRIEFING_CTX_CHARS
-        value: "90000"
+        value: "100000"
       # Avoid WhatsApp spam / extra Twilio work during deploy restart loops
       - key: SKIP_STARTUP_WHATSAPP
         value: "1"

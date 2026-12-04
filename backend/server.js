@@ -576,20 +576,21 @@ async function generateLiveBriefingHtml(mode, opts = {}) {
       contextStr = `[Data fetch failed: ${reason}. Tell the user: We couldn't pull data from your channels.${timeoutHint} To see the exact error, open http://localhost:3000/api/briefing-health in your browser (backend must be running). Then fix Azure/M365 credentials in Config Dashboard and ensure monitorAllUserMailboxes is enabled for at least one company.]`;
     }
     const companyWideFocus = `CRITICAL: This is a COMPANY-WIDE briefing across employee mailboxes (monitorAllUserMailboxes), not a CEO-inbox-only digest.
-The JSON is already balanced: use employeeMailboxes AND ceoMailboxes. Messages have ceoCopied true/false — treat ceoCopied=false as "CEO not copied / not on to/cc".
-State mailbox scope up front (mailboxesIncluded, how many employee vs CEO mailboxes have messages in this prompt).
+The JSON is already balanced: use employeeMailboxes AND ceoMailboxes AND teams/calendar. Messages have ceoCopied true/false — treat ceoCopied=false as "CEO not copied / not on to/cc".
+State mailbox scope up front (mailboxesIncluded, how many employee vs CEO mailboxes have messages in this prompt). If mailboxesIncluded is less than the full tenant, say the cloud scan capped coverage and still report what is in the data.
 Include RECENT activity from employees whether messages are read or unread — do NOT limit the briefing to isRead:false only.
-Still call out:
+Prioritize what the CEO needs to be AWARE OF or CONCERNED ABOUT:
+- Threads with ceoCopied=false (not copied) — escalate risk, client issues, HR attrition, payroll, escalations, blocked work, negative/frustrated tone
+- Sentiment / tone: call out frustration, urgency, conflict, praise, or risk language when evident in subjects/previews (do not invent tone)
 - Unread items the CEO may have missed
-- Threads with ceoCopied=false (the main "not copied on" signal — these come from other employees' mailboxes)
-- Direct emails to the CEO that need attention
+- Direct emails to the CEO that need a decision
 - Important Teams/calendar items when present
-- Important recent sent/received items across the company that affect strategy, customers, hiring, ops, or risk
+- Cross-company or client-facing issues (Presidio, Amex GBT, vendors, hiring, ops)
 Do not give a generic "all good" summary when the JSON has real content. If employeeMailboxes is empty, say company-wide visibility failed; do not invent not-copied threads.`;
-    const noHallucination = `STRICT: Only mention people, email addresses, subjects, and message content that appear EXACTLY in the JSON data below. Do NOT invent, infer, or add any names, emails, or threads that are not present in the data. If the data is empty or has no items in a category, say so; do not fill with made-up examples.`;
+    const noHallucination = `STRICT: Only mention people, email addresses, subjects, and message content that appear EXACTLY in the JSON data below. Do NOT invent, infer, or add any names, emails, or threads that are not present in the data. Sentiment labels must be grounded in wording that appears in the data. If the data is empty or has no items in a category, say so; do not fill with made-up examples.`;
     const instruction = isMorning
-      ? `Using the live data below (recent emails and Teams across monitored employee mailboxes), produce a concise START-OF-DAY briefing for the CEO. ${noHallucination} ${companyWideFocus} Include: company-wide awareness, urgent items, key threads they are not copied on, and important direct emails. Output valid HTML only (no markdown): use <h3>, <ul>, <li>, <p>, <strong>. Keep it scannable and actionable.`
-      : `Using the live data below (emails and Teams across monitored employee mailboxes), produce a concise END-OF-DAY summary for the CEO. ${noHallucination} ${companyWideFocus} Include: what happened across the company today, follow-ups for tomorrow, and any unread or not-copied items to be aware of. Output valid HTML only (no markdown): use <h3>, <ul>, <li>, <p>, <strong>. Keep it scannable.`;
+      ? `Using the live data below (recent emails and Teams across monitored employee mailboxes), produce a concise START-OF-DAY briefing for the CEO. ${noHallucination} ${companyWideFocus} Lead with concerns and not-copied items, then decisions needed, then awareness. Output valid HTML only (no markdown): use <h3>, <ul>, <li>, <p>, <strong>. Keep it scannable and actionable.`
+      : `Using the live data below (emails and Teams across monitored employee mailboxes), produce a concise END-OF-DAY summary for the CEO. ${noHallucination} ${companyWideFocus} Lead with concerns and not-copied items, then follow-ups for tomorrow. Output valid HTML only (no markdown): use <h3>, <ul>, <li>, <p>, <strong>. Keep it scannable.`;
     let response = await askAI(instruction, contextStr);
     let raw = (response || '').trim();
     let html = raw.replace(/^```html?\s*/i, '').replace(/\s*```\s*$/i, '').trim();
@@ -1359,15 +1360,15 @@ async function fetchAllChannelDataForContext(employeeNameOrNames = null, options
   const employeeNames = Array.isArray(employeeNameOrNames) ? employeeNameOrNames : (employeeNameOrNames ? [employeeNameOrNames] : []);
   const { comprehensive = false, daysBack = 90, receivedSince: optionsReceivedSince, cacheMode = false, briefingMode = false } = options;
   const receivedSince = optionsReceivedSince != null ? optionsReceivedSince : (employeeNames.length ? getReceivedSinceISO(daysBack) : null);
-  // Render starter (~512MB): aggressive caps for ALL cloud Graph pulls. Full tenant scans OOM the instance.
-  // briefingMode is intentionally wider than the lean background cache so briefings cover the company, not 2 mailboxes.
+  // Render starter (~512MB): keep payloads lean. Briefings trade msgs/mailbox for MORE mailboxes.
+  // Raise CLOUD_BRIEFING_MAX_USERS (and ideally upgrade to Standard 2GB) for true full-tenant coverage.
   const cloudCaps = IS_CLOUD
     ? (briefingMode
       ? {
-          maxUsers: Math.min(60, Math.max(15, parseInt(process.env.CLOUD_BRIEFING_MAX_USERS, 10) || 40)),
-          messagesPerUser: Math.min(20, Math.max(5, parseInt(process.env.CLOUD_BRIEFING_MESSAGES_PER_USER, 10) || 10)),
-          ceoMsgs: Math.min(100, Math.max(20, parseInt(process.env.CLOUD_BRIEFING_CEO_MSGS, 10) || 50)),
-          imapPerFolder: Math.min(40, Math.max(10, parseInt(process.env.CLOUD_BRIEFING_IMAP_PER_FOLDER, 10) || 25)),
+          maxUsers: Math.min(250, Math.max(30, parseInt(process.env.CLOUD_BRIEFING_MAX_USERS, 10) || 120)),
+          messagesPerUser: Math.min(12, Math.max(3, parseInt(process.env.CLOUD_BRIEFING_MESSAGES_PER_USER, 10) || 6)),
+          ceoMsgs: Math.min(60, Math.max(12, parseInt(process.env.CLOUD_BRIEFING_CEO_MSGS, 10) || 24)),
+          imapPerFolder: Math.min(30, Math.max(8, parseInt(process.env.CLOUD_BRIEFING_IMAP_PER_FOLDER, 10) || 15)),
         }
       : {
         maxUsers: Math.min(
@@ -1571,11 +1572,22 @@ async function fetchAllChannelDataForContext(employeeNameOrNames = null, options
               ? fetchSharePointData(companyCreds.tenantId, companyCreds.azureAppId, companyCreds.clientSecret, ch.sharepoint?.sharePointUrl).catch((e) => ({ error: e.message }))
               : {},
           ]);
-          // For employee queries: skip extra Teams fetch (6 more API calls) to avoid timeout - CEO Teams only
-          if (employeeNames.length && ch.teams?.enabled && email?.byUser?.length > 1 && false) {
+          // Briefings: also pull a few other employees' Teams so channel chatter isn't CEO-only.
+          if (briefingMode && ch.teams?.enabled && email?.byUser?.length > 1) {
             const ceoKey = (ceoEmail || '').toLowerCase();
-            const others = email.byUser.filter((u) => (u.userPrincipalName || u.userEmail || '').toLowerCase() !== ceoKey).slice(0, 6);
-            const otherTeams = await Promise.all(others.map((u) => fetchTeamsData(creds.tenantId, creds.azureAppId, creds.clientSecret, u.userPrincipalName || u.userEmail).catch(() => ({}))));
+            const others = email.byUser
+              .filter((u) => (u.userPrincipalName || u.userEmail || '').toLowerCase() !== ceoKey)
+              .slice(0, IS_CLOUD ? 4 : 8);
+            const otherTeams = await Promise.all(
+              others.map((u) =>
+                fetchTeamsData(
+                  companyCreds.tenantId,
+                  companyCreds.azureAppId,
+                  companyCreds.clientSecret,
+                  u.userPrincipalName || u.userEmail
+                ).catch(() => ({}))
+              )
+            );
             const seen = new Set();
             for (const m of (teams.recentMessages || [])) seen.add(`${m.team}|${m.channel}|${m.from}|${m.created}`);
             for (const ot of otherTeams) {
