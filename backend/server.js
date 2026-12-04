@@ -1,5 +1,30 @@
 /** Version marker - bump to verify new code is deployed */
-const BACKEND_VERSION = '2026-12-03-render-oom-hardening';
+const BACKEND_VERSION = '2026-12-03-fix-silent-replies';
+
+/** Cloud caps for cross-mailbox sender search (was 80×100 and hung after WhatsApp ack). */
+function getTargetedSearchLimits(comprehensive, employeeCount = 1) {
+  if (!IS_CLOUD) {
+    return {
+      maxUsers: comprehensive ? 80 : (employeeCount ? 80 : 30),
+      msgsPerMailbox: comprehensive ? 100 : (employeeCount ? 100 : 50),
+    };
+  }
+  return {
+    maxUsers: Math.min(15, Math.max(1, parseInt(process.env.CLOUD_TARGETED_MAX_USERS, 10) || 10)),
+    msgsPerMailbox: Math.min(25, Math.max(1, parseInt(process.env.CLOUD_TARGETED_MSGS, 10) || 12)),
+  };
+}
+
+function getCloudDaysBack(comprehensive, hasEmployeeNames) {
+  let daysBack = comprehensive ? 365 : (hasEmployeeNames ? 180 : 90);
+  if (IS_CLOUD) daysBack = Math.min(daysBack, comprehensive ? 45 : 21);
+  return daysBack;
+}
+
+function getReplyBudgetMs() {
+  if (!IS_CLOUD) return parseInt(process.env.REPLY_BUDGET_MS, 10) || 600000;
+  return Math.max(30000, parseInt(process.env.CLOUD_REPLY_BUDGET_MS, 10) || 90000);
+}
 import express from 'express';
 import multer from 'multer';
 import dotenv from 'dotenv';
@@ -642,6 +667,17 @@ app.post('/webhook/email', upload.any(), async (req, res) => {
     // Arbitrary query - process like WhatsApp/SMS
     (async () => {
       try {
+        try {
+          await sendEmailReply(
+            recipient,
+            `Re: ${subject.slice(0, 50) || 'Strategic Advisor'} — working on it`,
+            'Got it. Looking this up now — you should get a full reply shortly. On the cloud backend this usually takes under 2 minutes.'
+          );
+        } catch (ackErr) {
+          console.warn('📧 Email ack failed (SendGrid may be paused):', ackErr.message);
+        }
+        const budgetMs = getReplyBudgetMs();
+        const runEmailAgent = async () => {
         // Henry: confirm buy (price monitor) – attempt to book pending flight with Amadeus
         if (parseHenryConfirmBuy(text) && (loadConfig()?.travelAgent?.enabled ?? process.env.TRAVEL_AGENT_ENABLED === 'true')) {
           const bookResult = await tryHenryPriceMonitorConfirmBuy();
@@ -679,8 +715,9 @@ app.post('/webhook/email', upload.any(), async (req, res) => {
           return;
         }
         const { employeeNames, comprehensive } = extractEmployeeNameFromQuery(text);
-        const daysBack = comprehensive ? 365 : (employeeNames.length ? 180 : 90);
+        const daysBack = getCloudDaysBack(comprehensive, employeeNames.length > 0);
         const receivedSince = getReceivedSinceISO(daysBack);
+        const targetedLimits = getTargetedSearchLimits(comprehensive, employeeNames.length);
         let channelData;
         if (employeeNames.length > 0) {
           const cached = getCachedChannelData();
@@ -726,8 +763,8 @@ app.post('/webhook/email', upload.any(), async (req, res) => {
                 if ((empEmail && empEmail.includes('@')) || (empDisplayName || employeeName)) {
                   const companiesCfg = loadCompaniesConfig();
                   const creds = companiesCfg?.companies?.[0]?.channels?.teams || companiesCfg?.companies?.[0]?.channels?.calendar;
-                  const targetedMaxUsers = comprehensive ? 80 : (employeeNames.length ? 80 : 30);
-                  const targetedMsgsPerMailbox = comprehensive ? 100 : (employeeNames.length ? 100 : 50);
+                  const targetedMaxUsers = targetedLimits.maxUsers;
+                  const targetedMsgsPerMailbox = targetedLimits.msgsPerMailbox;
                   if (creds?.azureAppId) {
                     const { fetchEmailsFromSenderAcrossMailboxes } = await import('./services/graph-service.js');
                     const senderEmails = (empAllEmails?.length ? empAllEmails : empEmail ? [empEmail] : null);
@@ -772,8 +809,8 @@ app.post('/webhook/email', upload.any(), async (req, res) => {
               } else {
                 const companiesCfg = loadCompaniesConfig();
                 const creds = companiesCfg?.companies?.[0]?.channels?.teams || companiesCfg?.companies?.[0]?.channels?.calendar;
-                const targetedMaxUsers = comprehensive ? 80 : (employeeNames.length ? 80 : 30);
-                const targetedMsgsPerMailbox = comprehensive ? 100 : (employeeNames.length ? 100 : 50);
+                const targetedMaxUsers = targetedLimits.maxUsers;
+                const targetedMsgsPerMailbox = targetedLimits.msgsPerMailbox;
                 if (creds?.azureAppId && channelData.companies?.length) {
                   const { fetchEmailsFromSenderAcrossMailboxes } = await import('./services/graph-service.js');
                   const ceoEmail = companiesCfg?.companies?.[0]?.channels?.email?.adminEmail || companiesCfg?.companies?.[0]?.channels?.teams?.userPrincipalName;
@@ -890,12 +927,32 @@ app.post('/webhook/email', upload.any(), async (req, res) => {
           contextStr = emailToReplyTo + contextStr + DRAFT_RESPONSE_INSTRUCTION + (toneHint || '');
           console.log('📧 Email: draft-reply requested — adding tone/style options to prompt');
         }
-        const response = await askAI(text, contextStr);
+        const response = await askAI(text, contextStr, {
+          timeoutMs: Math.min(budgetMs - 5000, IS_CLOUD ? 75000 : 600000),
+        });
         await sendEmailReply(recipient, `Re: ${subject.slice(0, 50)} - Strategic Advisor`, response);
         console.log('📧 Agent reply sent to', recipient, 'via email');
+        };
+
+        await Promise.race([
+          runEmailAgent(),
+          new Promise((_, reject) =>
+            setTimeout(() => reject(new Error(`Reply budget exceeded after ${Math.round(budgetMs / 1000)}s`)), budgetMs)
+          ),
+        ]);
       } catch (e) {
         console.error('Email agent query failed:', e.message);
-        await sendEmailReply(recipient, 'Re: Strategic Advisor - Error', `Sorry, I ran into an issue: ${e.message}. Please try again.`);
+        try {
+          await sendEmailReply(
+            recipient,
+            'Re: Strategic Advisor - Error',
+            e.message?.includes('Reply budget exceeded')
+              ? 'Sorry — that lookup took too long on the cloud backend. Try a narrower question (one person, shorter date range), or retry in a minute.'
+              : `Sorry, I ran into an issue: ${e.message}. Please try again.`
+          );
+        } catch (sendErr) {
+          console.error('📧 Error reply also failed:', sendErr.message);
+        }
       }
     })();
   }
@@ -2493,13 +2550,14 @@ Respond fully - do not end with "(truncated)" or "..." - provide complete action
 When the context contains email "byUser" data: The data includes ALL configured mailboxes (Outlook/company users and any Gmail/IMAP additional mailboxes). Never say you searched only one mailbox (e.g. only Gmail) unless the context truly contains just one. Say "company mailboxes" or "all monitored mailboxes (Outlook and any Gmail/IMAP configured)". If the CEO asked about a SPECIFIC PERSON, focus on that person and note scope: "Searched across all company mailboxes, calendar, and Teams." Only for general questions use: "Based on enterprise-wide email from [N] mailboxes across your companies:" so the CEO knows the scope.`;
 
 // Ask Claude AI (retries on 529 overload / 429 rate limit). systemPromptOverride: optional for briefing-style prompts.
-async function askClaude(query, context = '', retryCount = 0, systemPromptOverride = null) {
+async function askClaude(query, context = '', retryCount = 0, systemPromptOverride = null, opts = {}) {
   const maxRetries = 2;
   const retryDelayMs = 10000; // 10 sec
+  const timeoutMs = opts.timeoutMs ?? (IS_CLOUD ? 90000 : 600000);
 
   if (!anthropicClient) throw new Error('Claude AI not configured');
 
-  console.log('🤖 Asking Claude:', query.substring(0, 100));
+  console.log('🤖 Asking Claude:', query.substring(0, 100), `| timeout=${Math.round(timeoutMs / 1000)}s`);
 
   const systemPrompt = systemPromptOverride != null ? systemPromptOverride : CEO_SYSTEM_PROMPT;
   try {
@@ -2509,7 +2567,7 @@ async function askClaude(query, context = '', retryCount = 0, systemPromptOverri
     // Use between_tools so short agent replies aren't empty, and collect all text blocks.
     const response = await anthropicClient.messages.create({
       model,
-      max_tokens: 16384,
+      max_tokens: IS_CLOUD ? 8192 : 16384,
       thinking: { type: 'between_tools' },
       system: systemPrompt,
       messages: [
@@ -2520,7 +2578,7 @@ async function askClaude(query, context = '', retryCount = 0, systemPromptOverri
             : query,
         },
       ],
-    }, { timeout: 600000 }); // 10 min per request
+    }, { timeout: timeoutMs });
 
     const blocks = Array.isArray(response.content) ? response.content : [];
     const text = blocks
@@ -2545,7 +2603,7 @@ async function askClaude(query, context = '', retryCount = 0, systemPromptOverri
     if ((isOverload || isRateLimit) && retryCount < maxRetries) {
       console.warn(`⚠️ Claude ${isOverload ? 'overloaded' : 'rate limit'} (${status || 'n/a'}), retrying in ${retryDelayMs / 1000}s (${retryCount + 1}/${maxRetries})...`);
       await new Promise((r) => setTimeout(r, retryDelayMs));
-      return askClaude(query, context, retryCount + 1);
+      return askClaude(query, context, retryCount + 1, systemPromptOverride, opts);
     }
     throw err;
   }
@@ -2620,12 +2678,13 @@ async function askAI(query, context = '', options = {}) {
   const strategy = (cfg?.llm?.strategy ?? process.env.LLM_STRATEGY ?? 'cloud').toLowerCase();
   const localModel = cfg?.llm?.localModel ?? process.env.LOCAL_LLM_MODEL ?? 'llama3.1:8b';
   const systemPrompt = options.systemPrompt != null ? options.systemPrompt : CEO_SYSTEM_PROMPT;
+  const claudeOpts = options.timeoutMs != null ? { timeoutMs: options.timeoutMs } : {};
 
   const tryOllama = async () => {
     return askOllama(query, context, systemPrompt, localModel);
   };
 
-  const tryClaude = () => askClaude(query, context, 0, systemPrompt);
+  const tryClaude = () => askClaude(query, context, 0, systemPrompt, claudeOpts);
 
   if (strategy === 'local') {
     try {
@@ -2941,12 +3000,19 @@ app.post('/webhook/whatsapp', async (req, res) => {
 
       // Immediate ack so user knows we received (helps diagnose if webhook/delivery works)
       const isInstantCommand = ['help','commands','critical','urgent'].includes(lowerBody);
+      const replyBudgetMs = getReplyBudgetMs();
       if (!isInstantCommand) {
         try {
           if (isWhatsApp) {
-            await sendWhatsApp('Got it, processing your request. Enterprise-wide review may take 2–3 minutes...', false, From);
+            await sendWhatsApp(
+              IS_CLOUD
+                ? `Got it — working on it now (usually under ${Math.round(replyBudgetMs / 60000) || 1}–2 min on cloud).`
+                : 'Got it, processing your request. Enterprise-wide review may take 2–3 minutes...',
+              false,
+              From
+            );
           } else {
-            await sendSMS('Got it, processing. May take 2-3 min...', false, From);
+            await sendSMS('Got it, processing. May take 1-2 min...', false, From);
           }
         } catch (ackErr) {
           console.error('❌ Failed to send ack:', ackErr.message);
@@ -2997,10 +3063,12 @@ Or ask me anything! You can also send a voice note. Examples:
         // Fetch + Claude - wrap so we ALWAYS return a response (never throw to user)
         try {
           let contextStr = '';
+          const runWhatsAppAgent = async () => {
           try {
             const { employeeNames, comprehensive } = extractEmployeeNameFromQuery(effectiveBody);
-            const daysBack = comprehensive ? 365 : (employeeNames.length ? 180 : 90);
+            const daysBack = getCloudDaysBack(comprehensive, employeeNames.length > 0);
             const receivedSince = getReceivedSinceISO(daysBack);
+            const targetedLimits = getTargetedSearchLimits(comprehensive, employeeNames.length);
             console.log(`📌 Extracted employeeNames: ${employeeNames.length ? JSON.stringify(employeeNames) : '(none)'} | comprehensive: ${comprehensive} | daysBack: ${daysBack}`);
             if (employeeNames.length) console.log(`📌 Person/contact-specific request: ${employeeNames.length} name(s) (${comprehensive ? 'comprehensive' : 'standard'}, ${daysBack}d): ${employeeNames.join(', ')}`);
             let channelData;
@@ -3047,8 +3115,8 @@ Or ask me anything! You can also send a voice note. Examples:
                 }
                 if ((empEmail && empEmail.includes('@')) || (empDisplayName || employeeName)) {
                   const companiesCfg = loadCompaniesConfig();
-                  const targetedMaxUsers = comprehensive ? 80 : (employeeNames.length ? 80 : 30);
-                  const targetedMsgsPerMailbox = comprehensive ? 100 : (employeeNames.length ? 100 : 50);
+                  const targetedMaxUsers = targetedLimits.maxUsers;
+                  const targetedMsgsPerMailbox = targetedLimits.msgsPerMailbox;
                   const { fetchEmailsFromSenderAcrossMailboxes } = await import('./services/graph-service.js');
                   const senderEmails = (empAllEmails?.length ? empAllEmails : empEmail ? [empEmail] : null);
                   for (const comp of companiesCfg?.companies || []) {
@@ -3098,8 +3166,8 @@ Or ask me anything! You can also send a voice note. Examples:
                 }
               } else {
                 const companiesCfg = loadCompaniesConfig();
-                const targetedMaxUsers = comprehensive ? 80 : (employeeNames.length ? 80 : 30);
-                const targetedMsgsPerMailbox = comprehensive ? 100 : (employeeNames.length ? 100 : 50);
+                const targetedMaxUsers = targetedLimits.maxUsers;
+                const targetedMsgsPerMailbox = targetedLimits.msgsPerMailbox;
                 if (channelData.companies?.length) {
                   const { fetchEmailsFromSenderAcrossMailboxes } = await import('./services/graph-service.js');
                   for (const comp of companiesCfg?.companies || []) {
@@ -3188,7 +3256,8 @@ Or ask me anything! You can also send a voice note. Examples:
                     }
                   }
                 }
-                const totalMsgs = (channelData.companies?.[0]?.channels?.email?.byUser || []).reduce((s, u) => s + (u.messages?.length || 0), 0);
+                const firstByUser = channelData.companies?.[0]?.channels?.email?.byUser || [];
+                const totalMsgs = firstByUser.reduce((s, u) => s + (u.messages?.length || 0), 0);
                 const namesLabel = employeeNames.length === 1 ? `person/contact "${employeeNames[0]}"` : `people/contacts: ${employeeNames.map((n) => `"${n}"`).join(', ')}`;
                 const personScope = ' This person may be an employee, client, vendor, or any other contact. Match on DISPLAY NAME (fromName, toRecipientsNames, ccRecipientsNames) as well as email; they may use client/external addresses.';
                 console.log(`📌 ${namesLabel}: ${totalMsgs} msgs total, FOUND ${found.length} matching (searchTerms: ${searchTerms.slice(0, 5).join(', ')}${searchTerms.length > 5 ? '...' : ''})`);
@@ -3210,7 +3279,6 @@ Or ask me anything! You can also send a voice note. Examples:
                 const noShortchange = ' Give a full summary per person from the data below. Do NOT say "limited information" or "not much on X" when the context contains their emails/Teams - the data is in the JSON.';
                 const searchHint = found.length === 0 ? ` CRITICAL: Pre-scan found 0 automatic hits for "${employeeNames.join(', ')}". You MUST manually search the JSON: every "byUser" entry, every message's "from", "fromName", "toRecipients", "toRecipientsNames", "ccRecipientsNames", "preview". Match full name or name parts (e.g. "Manpreet", "Kaur"). If you find ANY such message, list them; do NOT say "no communications found". If the JSON is empty or you truly find none, then say "No references in the current dataset" and state the scope (mailboxes and message count below).` : '';
                 const clientEmailHint = ' Contacts often use client or external addresses. Match on sender/recipient DISPLAY NAME (fromName, toRecipientsNames, ccRecipientsNames); ignore email domain.';
-                const firstByUser = channelData.companies?.[0]?.channels?.email?.byUser || [];
                 const totalMailboxes = firstByUser.length;
                 const totalMessages = firstByUser.reduce((s, u) => s + (u.messages?.length || 0), 0);
                 const scopeLine = ` SCOPE: ${totalMailboxes} mailboxes, ${totalMessages} total messages (Outlook company mailboxes + any Gmail/IMAP). You MUST search every mailbox in "byUser"; do NOT say you only searched one address (e.g. Gmail).`;
@@ -3220,7 +3288,9 @@ Or ask me anything! You can also send a voice note. Examples:
               } else if (multiSubjectHint) {
                 jsonStr = `[${multiSubjectHint.trim()}]${jsonStr}`;
               }
-              const ctxLimit = employeeNames.length ? 120000 : 60000;
+              const ctxLimit = IS_CLOUD
+                ? (employeeNames.length ? 45000 : 30000)
+                : (employeeNames.length ? 120000 : 60000);
               contextStr = jsonStr.length > ctxLimit ? jsonStr.slice(0, ctxLimit) + '\n...[truncated]' : jsonStr;
               // Store summary for /api/debug/enterprise-preview
               const users = [];
@@ -3258,13 +3328,26 @@ Or ask me anything! You can also send a voice note. Examples:
             contextStr = contextStr + DRAFT_RESPONSE_INSTRUCTION + (toneHint || '');
             console.log('📌 Chat/WhatsApp: draft-reply requested — adding tone/style options to prompt');
           }
-          response = await askAI(effectiveBody, contextStr);
+          return await askAI(effectiveBody, contextStr, {
+            timeoutMs: Math.min(replyBudgetMs - 5000, IS_CLOUD ? 75000 : 600000),
+          });
+          };
+
+          response = await Promise.race([
+            runWhatsAppAgent(),
+            new Promise((_, reject) =>
+              setTimeout(() => reject(new Error(`Reply budget exceeded after ${Math.round(replyBudgetMs / 1000)}s`)), replyBudgetMs)
+            ),
+          ]);
         } catch (innerErr) {
           console.error('❌ Claude/inner error:', innerErr.message);
           const errStr = String(innerErr?.message || JSON.stringify(innerErr || '')).toLowerCase();
           const isOverload = errStr.includes('529') || errStr.includes('overload');
+          const isBudget = errStr.includes('reply budget exceeded') || errStr.includes('timeout') || errStr.includes('timed out');
           if (isOverload) {
             response = 'The AI service is temporarily overloaded. Please try again in a minute or two.';
+          } else if (isBudget) {
+            response = 'That lookup took too long on the cloud backend. Try asking about one person with a shorter time window, or retry in a minute.';
           } else {
             response = `I couldn't complete that request. Try again in a moment, or use Config Dashboard → Test All Companies for full reviews.`;
           }

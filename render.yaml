@@ -48,6 +48,12 @@ services:
         value: "140"
       - key: CLOUD_RSS_SKIP_MB
         value: "380"
+      - key: CLOUD_REPLY_BUDGET_MS
+        value: "90000"
+      - key: CLOUD_TARGETED_MAX_USERS
+        value: "10"
+      - key: CLOUD_TARGETED_MSGS
+        value: "12"
       # Avoid WhatsApp spam / extra Twilio work during deploy restart loops
       - key: SKIP_STARTUP_WHATSAPP
         value: "1"
