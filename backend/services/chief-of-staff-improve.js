@@ -1,11 +1,21 @@
 /**
- * Chief of Staff — capability improvement loop.
+ * Chief of Staff — capability improvement + new-agent ideation loop.
  * Audits agent functionality, reviews org signals + public best practices,
- * proposes ranked improvements, and applies safe config upgrades.
+ * proposes ranked improvements, applies safe config upgrades, and invents
+ * new internal efficiency agents plus groundbreaking marketable agents.
  */
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
+
+/** Public research queries for white-space / novel agent product ideas. */
+const NEW_AGENT_RESEARCH_QUERIES = [
+  'new AI agent products for CEOs founders 2025 2026',
+  'underserved AI agent use cases enterprise WhatsApp',
+  'multi company holding company AI assistant opportunities',
+  'groundbreaking AI agents nobody has built yet',
+  'AI agent marketplace ideas personal chief of staff fleet',
+];
 
 const AGENT_CAPABILITY_CATALOG = [
   {
@@ -93,6 +103,7 @@ const AGENT_CAPABILITY_CATALOG = [
       'Safe remediations (e.g. cache refresh)',
       'WhatsApp status reports',
       'Capability improvement suggestions (this module)',
+      'New-agent ideation: internal efficiency bots + marketable groundbreaking agents',
     ],
     researchQueries: [
       'multi agent orchestration supervisor agent best practices',
@@ -100,6 +111,8 @@ const AGENT_CAPABILITY_CATALOG = [
     ],
   },
 ];
+
+const ACTION_TYPES = new Set(['config', 'process', 'feature', 'new_agent', 'market_agent']);
 
 function fingerprint(agentId, title) {
   return crypto
@@ -325,13 +338,19 @@ export function createChiefOfStaffImprove(deps) {
     }
   }
 
-  async function gatherWebResearch(inventory, enabled) {
+  async function gatherWebResearch(inventory, enabled, includeIdeation = true) {
     if (!enabled) return [];
     const out = [];
     for (const agent of inventory.filter((a) => a.enabled).slice(0, 5)) {
       for (const q of (agent.researchQueries || []).slice(0, 1)) {
         const hits = await fetchWebSnippets(q, 3);
         out.push({ agentId: agent.id, query: q, hits });
+      }
+    }
+    if (includeIdeation) {
+      for (const q of NEW_AGENT_RESEARCH_QUERIES.slice(0, 3)) {
+        const hits = await fetchWebSnippets(q, 3);
+        out.push({ agentId: 'new-agent-ideation', query: q, hits });
       }
     }
     return out;
@@ -349,16 +368,47 @@ export function createChiefOfStaffImprove(deps) {
     return out;
   }
 
+  function normalizeProposal(p, defaults = {}) {
+    const actionType = ACTION_TYPES.has(p.actionType) ? p.actionType : defaults.actionType || 'feature';
+    const agentId = String(p.agentId || defaults.agentId || (actionType === 'market_agent' ? 'market' : actionType === 'new_agent' ? 'new-agent' : 'fleet')).slice(0, 64);
+    const title = String(p.title || p.name || '').slice(0, 160);
+    if (!title) return null;
+    return {
+      agentId,
+      title,
+      rationale: String(p.rationale || p.why || '').slice(0, 900),
+      priority: ['high', 'medium', 'low'].includes(p.priority) ? p.priority : 'medium',
+      actionType,
+      configPatch: p.configPatch && typeof p.configPatch === 'object' ? p.configPatch : null,
+      evidence: Array.isArray(p.evidence) ? p.evidence.map((e) => String(e).slice(0, 200)).slice(0, 8) : [],
+      source: defaults.source || p.source || 'llm',
+      // New-agent ideation fields
+      proposedName: p.proposedName ? String(p.proposedName).slice(0, 80) : (actionType === 'new_agent' || actionType === 'market_agent' ? title.split(/[:—-]/)[0].trim().slice(0, 80) : null),
+      audience: p.audience ? String(p.audience).slice(0, 200) : null,
+      problem: p.problem ? String(p.problem).slice(0, 400) : null,
+      differentiator: p.differentiator ? String(p.differentiator).slice(0, 400) : null,
+      goToMarket: p.goToMarket ? String(p.goToMarket).slice(0, 400) : null,
+      buildComplexity: ['low', 'medium', 'high'].includes(p.buildComplexity) ? p.buildComplexity : null,
+      fingerprint: fingerprint(agentId, title),
+    };
+  }
+
   function upsertProposals(store, incoming) {
     const byFp = new Map((store.proposals || []).map((p) => [p.fingerprint, p]));
-    for (const p of incoming) {
+    for (const raw of incoming) {
+      const p = normalizeProposal(raw, { source: raw.source || 'llm' }) || raw;
+      if (!p?.title || !p?.agentId) continue;
       const fp = p.fingerprint || fingerprint(p.agentId, p.title);
       const existing = byFp.get(fp);
       if (existing) {
         existing.updatedAt = new Date().toISOString();
         existing.rationale = p.rationale || existing.rationale;
         existing.priority = p.priority || existing.priority;
+        existing.actionType = p.actionType || existing.actionType;
         existing.evidence = [...new Set([...(existing.evidence || []), ...(p.evidence || [])])].slice(-12);
+        for (const k of ['proposedName', 'audience', 'problem', 'differentiator', 'goToMarket', 'buildComplexity', 'configPatch']) {
+          if (p[k] != null) existing[k] = p[k];
+        }
         if (existing.status === 'sent') existing.status = 'open';
       } else {
         byFp.set(fp, {
@@ -373,6 +423,12 @@ export function createChiefOfStaffImprove(deps) {
           source: p.source || 'llm',
           status: 'open',
           evidence: p.evidence || [],
+          proposedName: p.proposedName || null,
+          audience: p.audience || null,
+          problem: p.problem || null,
+          differentiator: p.differentiator || null,
+          goToMarket: p.goToMarket || null,
+          buildComplexity: p.buildComplexity || null,
           createdAt: new Date().toISOString(),
           updatedAt: new Date().toISOString(),
         });
@@ -381,19 +437,37 @@ export function createChiefOfStaffImprove(deps) {
     store.proposals = [...byFp.values()]
       .sort((a, b) => {
         const rank = { high: 0, medium: 1, low: 2 };
-        return (rank[a.priority] ?? 9) - (rank[b.priority] ?? 9) || String(b.updatedAt).localeCompare(String(a.updatedAt));
+        const typeBoost = { market_agent: -0.2, new_agent: -0.1 };
+        const aScore = (rank[a.priority] ?? 9) + (typeBoost[a.actionType] || 0);
+        const bScore = (rank[b.priority] ?? 9) + (typeBoost[b.actionType] || 0);
+        return aScore - bScore || String(b.updatedAt).localeCompare(String(a.updatedAt));
       })
-      .slice(0, 80);
+      .slice(0, 100);
     return store;
+  }
+
+  function parseProposalJson(raw, defaults = {}) {
+    const text = String(raw || '').trim();
+    const jsonMatch = text.match(/\{[\s\S]*\}/);
+    if (!jsonMatch) return [];
+    try {
+      const parsed = JSON.parse(jsonMatch[0]);
+      const list = Array.isArray(parsed.proposals) ? parsed.proposals : [];
+      return list.map((p) => normalizeProposal(p, defaults)).filter(Boolean);
+    } catch (e) {
+      console.warn('CoS improve LLM JSON parse failed:', e.message);
+      return [];
+    }
   }
 
   async function proposeWithLlm(inventory, orgSignals, webResearch) {
     if (typeof askAI !== 'function') return [];
     const systemPrompt = `You are the Chief of Staff for a CEO's multi-agent assistant fleet (Lobster Console).
-Your job: compare what the fleet already does vs how high-quality executive agents are used in industry, plus org signals, and propose CONCRETE improvements.
+Your job: compare what the fleet already does vs how high-quality executive agents are used in industry, plus org signals, and propose CONCRETE improvements to EXISTING agents.
 
 Rules:
-- Prefer improvements that deepen existing agents (Chanakya, Henry, StarkNavigator, Beer Mule, Kandidly, Chief of Staff) — not random new products.
+- Prefer improvements that deepen existing agents (Chanakya, Henry, StarkNavigator, Beer Mule, Kandidly, Chief of Staff).
+- Do NOT propose brand-new agents here (that is a separate ideation pass).
 - Each proposal must be actionable and specific.
 - actionType must be one of: "config" (toggle/settings already in product), "process" (ops habit / prompt / cadence), "feature" (new capability that would need engineering).
 - For actionType=config, include configPatch as a partial JSON object matching Lobster config keys when possible (briefings.*, travelAgent.*, starkNavigator.*, kandidly.*, chiefOfStaff.*, notion.*).
@@ -410,6 +484,46 @@ Rules:
         sampleSubjects: orgSignals.cache?.sampleSubjects || [],
         knownGaps: orgSignals.gaps,
       },
+      webResearch: (webResearch || [])
+        .filter((w) => w.agentId !== 'new-agent-ideation')
+        .map((w) => ({
+          agentId: w.agentId,
+          query: w.query,
+          hits: (w.hits || []).slice(0, 3),
+        })),
+    };
+
+    const raw = await askAI(
+      `Propose improvements for this agent fleet:\n${JSON.stringify(payload, null, 2)}`,
+      '',
+      { systemPrompt, maxTokens: 4096, effort: 'medium', timeoutMs: 120000 }
+    );
+    return parseProposalJson(raw, { source: 'llm' });
+  }
+
+  async function proposeNewAgentsWithLlm(inventory, orgSignals, webResearch) {
+    if (typeof askAI !== 'function') return [];
+    const existing = (inventory || []).map((a) => `${a.name} (${a.id}): ${a.role}`).join('\n');
+    const systemPrompt = `You are the Chief of Staff and product strategist for a CEO who runs multiple companies and already owns a private agent fleet (Lobster Console).
+
+Your job has TWO lanes:
+1) new_agent — NEW bots/agents the CEO should CREATE for personal + company efficiency (internal use). Fit multi-company holding / Microsoft 365 / WhatsApp / email workflows. Must NOT duplicate: Chanakya, Henry, StarkNavigator, Beer Mule, Kandidly, Chief of Staff.
+2) market_agent — GROUNDBREAKING agents almost nobody ships yet that this CEO could BUILD and RELEASE to market (product opportunity). Be bold but plausible with today's APIs (LLM, Graph, Twilio, calendars, CRM, finance tools). Prefer white space over "another chatbot wrapper".
+
+Rules:
+- Propose 3–5 new_agent ideas and 2–4 market_agent ideas.
+- actionType must be exactly "new_agent" or "market_agent".
+- agentId: use a short kebab slug for the idea (e.g. "deal-radar", "board-pack").
+- Include: title, proposedName, audience, problem, rationale, differentiator, goToMarket (for market_agent; for new_agent say how it plugs into Lobster), buildComplexity ("low"|"medium"|"high"), priority, evidence.
+- Use org signals (companies, channels, email subjects) and web research when present — invent less when evidence exists.
+- Do NOT invent fake company secrets; keep proposals high-level.
+- Output JSON only: { "proposals": [ { "agentId", "title", "proposedName", "actionType", "audience", "problem", "rationale", "differentiator", "goToMarket", "buildComplexity", "priority", "evidence":[string] } ] }`;
+
+    const payload = {
+      existingFleet: existing,
+      companies: orgSignals.companies || [],
+      sampleSubjects: orgSignals.cache?.sampleSubjects || [],
+      briefing: orgSignals.briefing,
       webResearch: (webResearch || []).map((w) => ({
         agentId: w.agentId,
         query: w.query,
@@ -418,33 +532,11 @@ Rules:
     };
 
     const raw = await askAI(
-      `Propose improvements for this agent fleet:\n${JSON.stringify(payload, null, 2)}`,
+      `Invent new agents for this CEO/org (efficiency + market):\n${JSON.stringify(payload, null, 2)}`,
       '',
-      { systemPrompt, maxTokens: 4096, effort: 'medium', timeoutMs: 120000 }
+      { systemPrompt, maxTokens: 5096, effort: 'high', timeoutMs: 150000 }
     );
-    const text = String(raw || '').trim();
-    const jsonMatch = text.match(/\{[\s\S]*\}/);
-    if (!jsonMatch) return [];
-    try {
-      const parsed = JSON.parse(jsonMatch[0]);
-      const list = Array.isArray(parsed.proposals) ? parsed.proposals : [];
-      return list
-        .filter((p) => p && p.title && p.agentId)
-        .map((p) => ({
-          agentId: String(p.agentId),
-          title: String(p.title).slice(0, 160),
-          rationale: String(p.rationale || '').slice(0, 600),
-          priority: ['high', 'medium', 'low'].includes(p.priority) ? p.priority : 'medium',
-          actionType: ['config', 'process', 'feature'].includes(p.actionType) ? p.actionType : 'feature',
-          configPatch: p.configPatch && typeof p.configPatch === 'object' ? p.configPatch : null,
-          evidence: Array.isArray(p.evidence) ? p.evidence.map((e) => String(e).slice(0, 200)).slice(0, 6) : [],
-          source: 'llm',
-          fingerprint: fingerprint(p.agentId, p.title),
-        }));
-    } catch (e) {
-      console.warn('CoS improve LLM JSON parse failed:', e.message);
-      return [];
-    }
+    return parseProposalJson(raw, { source: 'ideation' });
   }
 
   function applySafeConfigPatches(cfg, proposals, autoApply) {
@@ -468,36 +560,52 @@ Rules:
   }
 
   function formatImproveWhatsApp(result) {
-    const open = (result.proposals || []).filter((p) => p.status === 'open').slice(0, 6);
+    const openAll = (result.proposals || []).filter((p) => p.status === 'open' || p.status === 'sent');
+    const upgrades = openAll.filter((p) => !['new_agent', 'market_agent'].includes(p.actionType)).slice(0, 4);
+    const newAgents = openAll.filter((p) => p.actionType === 'new_agent').slice(0, 3);
+    const marketAgents = openAll.filter((p) => p.actionType === 'market_agent').slice(0, 3);
     const lines = [
-      '👔 Chief of Staff — Capability improvements',
+      '👔 Chief of Staff — Improvements & new agents',
       '',
-      `Reviewed agents + ${result.usedWeb ? 'web research' : 'catalog'} + org signals.`,
+      `Reviewed fleet + ${result.usedWeb ? 'web' : 'catalog'} + org${result.ideation ? ' + ideation' : ''}.`,
     ];
     if (result.applied?.length) {
       lines.push('', 'Applied safe config upgrades:');
-      for (const a of result.applied.slice(0, 5)) lines.push(` • ${a.title}`);
+      for (const a of result.applied.slice(0, 4)) lines.push(` • ${a.title}`);
     }
-    if (!open.length) {
-      lines.push('', 'No new open recommendations right now.');
-    } else {
-      lines.push('', 'Top recommendations:');
-      for (const p of open) {
-        lines.push(`• [${p.priority}/${p.actionType}] ${p.agentId}: ${p.title}`);
+    if (upgrades.length) {
+      lines.push('', 'Fleet upgrades:');
+      for (const p of upgrades) lines.push(`• [${p.priority}] ${p.agentId}: ${p.title}`);
+    }
+    if (newAgents.length) {
+      lines.push('', 'New agents to build (you/company):');
+      for (const p of newAgents) {
+        const name = p.proposedName || p.title;
+        lines.push(`• ${name} — ${(p.problem || p.rationale || '').slice(0, 90)}`);
       }
     }
-    lines.push('', 'Reply "cos improve" to re-run. "cos" for health. Console → Chief of Staff for details.');
+    if (marketAgents.length) {
+      lines.push('', 'Market / groundbreaking ideas:');
+      for (const p of marketAgents) {
+        const name = p.proposedName || p.title;
+        lines.push(`• ${name} — ${(p.differentiator || p.rationale || '').slice(0, 90)}`);
+      }
+    }
+    if (!upgrades.length && !newAgents.length && !marketAgents.length && !result.applied?.length) {
+      lines.push('', 'No new open recommendations right now.');
+    }
+    lines.push('', 'Reply "cos invent" for new-agent ideas, "cos improve" to re-run, "cos" for health.');
     let msg = lines.join('\n');
-    if (msg.length > 1400) msg = msg.slice(0, 1380) + '\n…';
+    if (msg.length > 1500) msg = msg.slice(0, 1480) + '\n…';
     return msg;
   }
 
   function formatImproveEmail(result) {
-    const open = (result.proposals || []).filter((p) => p.status === 'open');
+    const open = (result.proposals || []).filter((p) => p.status === 'open' || p.status === 'sent');
     const lines = [
-      'Chief of Staff — Capability improvement report',
+      'Chief of Staff — Capability improvement & new-agent ideation',
       `At: ${result.at}`,
-      `Web research: ${result.usedWeb ? 'yes' : 'no'}`,
+      `Web research: ${result.usedWeb ? 'yes' : 'no'} | Ideation: ${result.ideation ? 'yes' : 'no'}`,
       '',
     ];
     if (result.applied?.length) {
@@ -505,14 +613,28 @@ Rules:
       for (const a of result.applied) lines.push(`- ${a.title}`);
       lines.push('');
     }
-    lines.push('Open recommendations:');
-    for (const p of open) {
-      lines.push(`## ${p.title}`);
-      lines.push(`Agent: ${p.agentId} | Priority: ${p.priority} | Type: ${p.actionType} | Source: ${p.source}`);
-      lines.push(p.rationale || '');
-      if (p.evidence?.length) lines.push(`Evidence: ${p.evidence.join(' | ')}`);
-      if (p.configPatch) lines.push(`Suggested config patch: ${JSON.stringify(p.configPatch)}`);
-      lines.push('');
+    const sections = [
+      { label: 'Fleet upgrades', types: ['config', 'process', 'feature'] },
+      { label: 'New agents for you / your companies', types: ['new_agent'] },
+      { label: 'Groundbreaking market agents to create & release', types: ['market_agent'] },
+    ];
+    for (const sec of sections) {
+      const items = open.filter((p) => sec.types.includes(p.actionType));
+      if (!items.length) continue;
+      lines.push(`# ${sec.label}`);
+      for (const p of items) {
+        lines.push(`## ${p.proposedName || p.title}`);
+        lines.push(`Id: ${p.agentId} | Priority: ${p.priority} | Type: ${p.actionType} | Source: ${p.source}`);
+        if (p.audience) lines.push(`Audience: ${p.audience}`);
+        if (p.problem) lines.push(`Problem: ${p.problem}`);
+        lines.push(p.rationale || '');
+        if (p.differentiator) lines.push(`Differentiator: ${p.differentiator}`);
+        if (p.goToMarket) lines.push(`Go-to-market: ${p.goToMarket}`);
+        if (p.buildComplexity) lines.push(`Build complexity: ${p.buildComplexity}`);
+        if (p.evidence?.length) lines.push(`Evidence: ${p.evidence.join(' | ')}`);
+        if (p.configPatch) lines.push(`Suggested config patch: ${JSON.stringify(p.configPatch)}`);
+        lines.push('');
+      }
     }
     return lines.join('\n');
   }
@@ -525,45 +647,68 @@ Rules:
     const autoApply = opts.autoApplyConfig === true || cos.improvementAutoApplyConfig === true;
     const notifyWa = opts.notifyWhatsApp !== false && cos.improvementAlertWhatsApp !== false;
     const notifyEmail = opts.notifyEmail === true || cos.improvementAlertEmail === true;
+    const ideationOnly = opts.ideationOnly === true;
+    const runFleetImprove = !ideationOnly && opts.fleetImprove !== false;
+    const runIdeation =
+      opts.ideation === true ||
+      (opts.ideation !== false && cos.ideationEnabled !== false);
 
     const inventory = buildCapabilityInventory(cfg0);
     const orgSignals = useOrg ? collectOrgSignals(cfg0) : { gaps: [], companies: [], briefing: null, cache: null };
-    const webResearch = await gatherWebResearch(inventory, useWeb);
+    const webResearch = await gatherWebResearch(inventory, useWeb, runIdeation);
 
-    const gapProposals = (orgSignals.gaps || []).map((g) => ({
-      ...g,
-      fingerprint: fingerprint(g.agentId, g.title),
-      evidence: g.evidence || ['Detected from org configuration vs capability catalog'],
-    }));
+    const gapProposals =
+      !ideationOnly && runFleetImprove
+        ? (orgSignals.gaps || []).map((g) => ({
+            ...g,
+            fingerprint: fingerprint(g.agentId, g.title),
+            evidence: g.evidence || ['Detected from org configuration vs capability catalog'],
+          }))
+        : [];
 
     let llmProposals = [];
-    try {
-      llmProposals = await proposeWithLlm(inventory, orgSignals, webResearch);
-    } catch (e) {
-      console.warn('CoS improve LLM failed:', e.message);
+    if (!ideationOnly && runFleetImprove) {
+      try {
+        llmProposals = await proposeWithLlm(inventory, orgSignals, webResearch);
+      } catch (e) {
+        console.warn('CoS improve LLM failed:', e.message);
+      }
+    }
+
+    let ideationProposals = [];
+    if (runIdeation) {
+      try {
+        ideationProposals = await proposeNewAgentsWithLlm(inventory, orgSignals, webResearch);
+      } catch (e) {
+        console.warn('CoS new-agent ideation failed:', e.message);
+      }
     }
 
     let store = loadStore();
-    store = upsertProposals(store, [...gapProposals, ...llmProposals]);
+    store = upsertProposals(store, [...gapProposals, ...llmProposals, ...ideationProposals]);
 
-    const { cfg: cfg1, applied } = applySafeConfigPatches(
-      cfg0,
-      store.proposals,
-      autoApply
-    );
+    const { applied } = applySafeConfigPatches(cfg0, store.proposals, !ideationOnly && autoApply);
     if (applied.length) {
-      store.appliedConfigPatches = [...(store.appliedConfigPatches || []), ...applied.map((a) => ({ ...a, at: new Date().toISOString() }))].slice(-40);
+      store.appliedConfigPatches = [
+        ...(store.appliedConfigPatches || []),
+        ...applied.map((a) => ({ ...a, at: new Date().toISOString() })),
+      ].slice(-40);
     }
 
     store.lastRunAt = new Date().toISOString();
+    if (ideationProposals.length) store.lastIdeationAt = store.lastRunAt;
     saveStore(store);
 
+    const openLike = (p) => p.status === 'open' || p.status === 'sent';
     const result = {
       at: store.lastRunAt,
       usedWeb: !!(webResearch || []).some((w) => (w.hits || []).length),
       usedOrg: useOrg,
+      ideation: runIdeation,
       proposals: store.proposals,
       openCount: store.proposals.filter((p) => p.status === 'open').length,
+      newAgentCount: store.proposals.filter((p) => openLike(p) && p.actionType === 'new_agent').length,
+      marketAgentCount: store.proposals.filter((p) => openLike(p) && p.actionType === 'market_agent').length,
       applied,
       inventory,
       webResearchSummary: (webResearch || []).map((w) => ({ agentId: w.agentId, hits: (w.hits || []).length })),
@@ -574,7 +719,7 @@ Rules:
       !store.lastDigestAt ||
       Date.now() - Date.parse(store.lastDigestAt) > 20 * 60 * 60 * 1000;
 
-    if (shouldDigest && (result.openCount > 0 || applied.length)) {
+    if (shouldDigest && (result.openCount > 0 || applied.length || result.newAgentCount || result.marketAgentCount)) {
       if (notifyWa && twilioReady?.() && typeof sendWhatsApp === 'function') {
         try {
           await sendWhatsApp(formatImproveWhatsApp(result), false);
@@ -586,14 +731,13 @@ Rules:
         const to = getAdminEmail();
         if (to) {
           try {
-            await sendEmailReply(to, 'Chief of Staff — capability improvements', formatImproveEmail(result));
+            await sendEmailReply(to, 'Chief of Staff — improvements & new agents', formatImproveEmail(result));
           } catch (e) {
             console.warn('CoS improve email failed:', e.message);
           }
         }
       }
       store.lastDigestAt = new Date().toISOString();
-      // Mark notified open items as sent (still open for re-review)
       for (const p of store.proposals) {
         if (p.status === 'open') p.status = 'sent';
       }
@@ -612,5 +756,6 @@ Rules:
     saveStore,
     buildCapabilityInventory,
     AGENT_CAPABILITY_CATALOG,
+    NEW_AGENT_RESEARCH_QUERIES,
   };
 }

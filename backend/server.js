@@ -1,5 +1,5 @@
 /** Version marker - bump to verify new code is deployed */
-const BACKEND_VERSION = '2026-12-04-cos-capability-improve';
+const BACKEND_VERSION = '2026-12-04-cos-new-agent-ideation';
 
 /** Effective cloud briefing Graph caps (safe to expose on /health — not secrets). */
 function getCloudBriefingCaps() {
@@ -2618,7 +2618,11 @@ async function runChiefOfStaffImproveCycle(opts = {}) {
     console.log('👔 CoS improve: capability improvement disabled — skipping');
     return null;
   }
-  console.log('👔 CoS improve: auditing agent capabilities…');
+  console.log(
+    opts.ideationOnly
+      ? '👔 CoS invent: ideating new / market agents…'
+      : '👔 CoS improve: auditing agent capabilities + ideation…'
+  );
   const result = await chiefOfStaffImprove.runImprovementCycle({
     forceNotify: opts.forceNotify === true,
     notifyWhatsApp: opts.notifyWhatsApp,
@@ -2626,9 +2630,12 @@ async function runChiefOfStaffImproveCycle(opts = {}) {
     autoApplyConfig: opts.autoApplyConfig,
     useWebResearch: opts.useWebResearch,
     useOrgData: opts.useOrgData,
+    ideation: opts.ideation,
+    ideationOnly: opts.ideationOnly === true,
+    fleetImprove: opts.fleetImprove,
   });
   console.log(
-    `👔 CoS improve: open=${result?.openCount ?? 0} applied=${result?.applied?.length || 0} web=${result?.usedWeb ? 'yes' : 'no'}`
+    `👔 CoS improve: open=${result?.openCount ?? 0} new=${result?.newAgentCount ?? 0} market=${result?.marketAgentCount ?? 0} applied=${result?.applied?.length || 0} web=${result?.usedWeb ? 'yes' : 'no'}`
   );
   return result;
 }
@@ -4838,7 +4845,40 @@ app.post('/webhook/whatsapp', async (req, res) => {
         }
       }
 
-      // Chief of Staff: capability improvement cycle
+      // Chief of Staff: invent new / market agents
+      const wantsCosInvent =
+        lowerBody === 'cos invent' ||
+        lowerBody === 'cos new agents' ||
+        lowerBody === 'new agents' ||
+        lowerBody === 'invent agents' ||
+        lowerBody === 'agent ideas' ||
+        /^cos\s+(invent|ideate)\b/.test(lowerBody) ||
+        /^chief\s+of\s+staff\s+(invent|ideate)\b/.test(lowerBody);
+      if (wantsCosInvent && isWhatsApp) {
+        try {
+          await sendWhatsApp('👔 Chief of Staff inventing new efficiency + market agents…', false, From);
+          const result = await runChiefOfStaffImproveCycle({
+            force: true,
+            forceNotify: false,
+            notifyWhatsApp: false,
+            notifyEmail: false,
+            ideationOnly: true,
+            fleetImprove: false,
+            ideation: true,
+          });
+          if (!result) {
+            await sendWhatsApp('👔 Ideation is disabled. Enable improvement/ideation in Console → Chief of Staff.', false, From);
+          } else {
+            await sendWhatsApp(chiefOfStaffImprove.formatImproveWhatsApp(result), false, From);
+          }
+        } catch (e) {
+          console.error('Chief of Staff invent WhatsApp failed:', e.message);
+          await sendWhatsApp(`👔 Agent ideation failed: ${e.message}`, false, From);
+        }
+        return;
+      }
+
+      // Chief of Staff: capability improvement cycle (+ ideation)
       const wantsCosImprove =
         lowerBody === 'cos improve' ||
         lowerBody === 'cos ideas' ||
@@ -4848,7 +4888,7 @@ app.post('/webhook/whatsapp', async (req, res) => {
         /^chief\s+of\s+staff\s+improve\b/.test(lowerBody);
       if (wantsCosImprove && isWhatsApp) {
         try {
-          await sendWhatsApp('👔 Chief of Staff reviewing agent capabilities (org + web)…', false, From);
+          await sendWhatsApp('👔 Chief of Staff reviewing capabilities + inventing new agents…', false, From);
           const result = await runChiefOfStaffImproveCycle({
             force: true,
             forceNotify: false,
@@ -5086,7 +5126,8 @@ app.post('/webhook/whatsapp', async (req, res) => {
 • "brief" / "briefing" - Company-wide briefing
 • "meeting prep" / "prep" - Upcoming meeting reminders with attendees, purpose, prep notes
 • "cos" / "chief of staff" - Agent health check (add "fix" to force remediations)
-• "cos improve" / "improve agents" - Capability review + improvement ideas
+• "cos improve" / "improve agents" - Capability review + new-agent ideas
+• "cos invent" / "new agents" - Invent efficiency + marketable agents
 • "critical" - Show urgent items
 • "call" - Voice briefing call
 • "help" - Show this menu
@@ -5648,6 +5689,7 @@ app.get('/api/config', (req, res) => {
       improvementAutoApplyConfig: cfg?.chiefOfStaff?.improvementAutoApplyConfig === true,
       improvementAlertWhatsApp: cfg?.chiefOfStaff?.improvementAlertWhatsApp !== false,
       improvementAlertEmail: cfg?.chiefOfStaff?.improvementAlertEmail === true,
+      ideationEnabled: cfg?.chiefOfStaff?.ideationEnabled !== false,
     },
     notion: (() => {
       const token = String(cfg?.notion?.apiKey || process.env.NOTION_API_KEY || '').trim();
@@ -5677,9 +5719,12 @@ app.get('/api/chief-of-staff/status', (req, res) => {
       lastReport: state.lastReport || null,
       improvements: {
         lastRunAt: improveStore.lastRunAt || null,
+        lastIdeationAt: improveStore.lastIdeationAt || null,
         lastDigestAt: improveStore.lastDigestAt || null,
         openCount: openProposals.length,
-        proposals: openProposals.slice(0, 20),
+        newAgentCount: openProposals.filter((p) => p.actionType === 'new_agent').length,
+        marketAgentCount: openProposals.filter((p) => p.actionType === 'market_agent').length,
+        proposals: openProposals.slice(0, 30),
         appliedCount: (improveStore.appliedConfigPatches || []).length,
       },
       config: {
@@ -5694,6 +5739,7 @@ app.get('/api/chief-of-staff/status', (req, res) => {
         improvementAutoApplyConfig: cosCfg.improvementAutoApplyConfig === true,
         improvementAlertWhatsApp: cosCfg.improvementAlertWhatsApp !== false,
         improvementAlertEmail: cosCfg.improvementAlertEmail === true,
+        ideationEnabled: cosCfg.ideationEnabled !== false,
       },
     });
   } catch (e) {
@@ -5714,6 +5760,7 @@ app.post('/api/chief-of-staff/run', express.json(), async (req, res) => {
 
 app.post('/api/chief-of-staff/improve', express.json(), async (req, res) => {
   try {
+    const ideationOnly = req.body?.ideationOnly === true;
     const result = await runChiefOfStaffImproveCycle({
       force: true,
       forceNotify: req.body?.notify === true,
@@ -5722,6 +5769,9 @@ app.post('/api/chief-of-staff/improve', express.json(), async (req, res) => {
       autoApplyConfig: req.body?.autoApplyConfig,
       useWebResearch: req.body?.useWebResearch,
       useOrgData: req.body?.useOrgData,
+      ideation: req.body?.ideation,
+      ideationOnly,
+      fleetImprove: ideationOnly ? false : req.body?.fleetImprove,
     });
     if (!result) {
       return res.status(400).json({ success: false, error: 'Capability improvement is disabled' });
@@ -5732,9 +5782,12 @@ app.post('/api/chief-of-staff/improve', express.json(), async (req, res) => {
         at: result.at,
         usedWeb: result.usedWeb,
         usedOrg: result.usedOrg,
+        ideation: result.ideation,
         openCount: result.openCount,
+        newAgentCount: result.newAgentCount,
+        marketAgentCount: result.marketAgentCount,
         applied: result.applied,
-        proposals: (result.proposals || []).filter((p) => p.status === 'open' || p.status === 'sent' || p.status === 'applied').slice(0, 30),
+        proposals: (result.proposals || []).filter((p) => p.status === 'open' || p.status === 'sent' || p.status === 'applied').slice(0, 40),
         inventory: result.inventory,
         webResearchSummary: result.webResearchSummary,
       },

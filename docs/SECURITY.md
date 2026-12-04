@@ -54,4 +54,4 @@ Without `DASHBOARD_ACCESS_TOKEN`, the Config API is reachable on the public webh
 
 ## Chief of Staff — capability improvement
 
-CoS can periodically research public web snippets (DuckDuckGo HTML) and compare them to your agent catalog + org config/cache subjects. It **proposes** ranked improvements and may auto-apply **safe config toggles only** when you enable that option. It does **not** pull untrusted code from the internet or auto-deploy new agent features. Org signals use subjects/metadata already in the briefing cache — not full mail bodies sent to third-party search engines.
+CoS can periodically research public web snippets (DuckDuckGo HTML) and compare them to your agent catalog + org config/cache subjects. It **proposes** ranked improvements, invents **new internal agents** and **marketable agent product ideas**, and may auto-apply **safe config toggles only** when you enable that option. It does **not** pull untrusted code from the internet or auto-deploy new agent features. Org signals use subjects/metadata already in the briefing cache — not full mail bodies sent to third-party search engines.

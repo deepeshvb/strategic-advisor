@@ -144,7 +144,7 @@ def main():
         "✅ StarkNavigator: Enabled; morning digest configured\n"
         "💤 Beer Mule: No enabled hunts\n"
         "✅ Kandidly: Hiring screener enabled\n\n"
-        "Reply \"cos\" for health · \"cos improve\" for capability ideas.",
+        "Reply \"cos\" for health · \"cos improve\" / \"cos invent\" for upgrades & new agents.",
         "Delivered to: WhatsApp (CEO contact)",
         "sample-cos-whatsapp.png",
         accent=(59, 130, 246),

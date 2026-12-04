@@ -130,6 +130,7 @@ interface Config {
     improvementAutoApplyConfig?: boolean;
     improvementAlertWhatsApp?: boolean;
     improvementAlertEmail?: boolean;
+    ideationEnabled?: boolean;
   };
   notion?: {
     enabled?: boolean;
@@ -1679,6 +1680,7 @@ export const ConfigDashboard: React.FC = () => {
   const [weeklyReviewResult, setWeeklyReviewResult] = useState<{ success?: boolean; message?: string; email?: boolean; whatsapp?: boolean; error?: string } | null>(null);
   const [cosRunning, setCosRunning] = useState(false);
   const [cosImproveRunning, setCosImproveRunning] = useState(false);
+  const [cosInventRunning, setCosInventRunning] = useState(false);
   const [cosReport, setCosReport] = useState<{
     overall?: string;
     at?: string;
@@ -1691,7 +1693,10 @@ export const ConfigDashboard: React.FC = () => {
     lastReport?: { overall?: string; issueCount?: number } | null;
     improvements?: {
       lastRunAt?: string | null;
+      lastIdeationAt?: string | null;
       openCount?: number;
+      newAgentCount?: number;
+      marketAgentCount?: number;
       proposals?: Array<{
         id: string;
         agentId: string;
@@ -1701,13 +1706,22 @@ export const ConfigDashboard: React.FC = () => {
         actionType?: string;
         source?: string;
         status?: string;
+        proposedName?: string;
+        audience?: string;
+        problem?: string;
+        differentiator?: string;
+        goToMarket?: string;
+        buildComplexity?: string;
       }>;
     } | null;
   } | null>(null);
   const [cosImproveResult, setCosImproveResult] = useState<{
     at?: string;
     openCount?: number;
+    newAgentCount?: number;
+    marketAgentCount?: number;
     usedWeb?: boolean;
+    ideation?: boolean;
     applied?: Array<{ title: string }>;
     proposals?: Array<{
       id: string;
@@ -1718,6 +1732,12 @@ export const ConfigDashboard: React.FC = () => {
       actionType?: string;
       source?: string;
       status?: string;
+      proposedName?: string;
+      audience?: string;
+      problem?: string;
+      differentiator?: string;
+      goToMarket?: string;
+      buildComplexity?: string;
     }>;
   } | null>(null);
   const [henryHasPaymentMethod, setHenryHasPaymentMethod] = useState(false);
@@ -1857,6 +1877,7 @@ export const ConfigDashboard: React.FC = () => {
         improvementAutoApplyConfig: false,
         improvementAlertWhatsApp: true,
         improvementAlertEmail: false,
+        ideationEnabled: true,
       },
     };
     const defaultNumbers: AuthorizedNumber[] = [];
@@ -2379,7 +2400,7 @@ export const ConfigDashboard: React.FC = () => {
           <div className="flex gap-1.5 overflow-x-auto rounded-xl bg-white/[0.03] p-1.5 border border-white/[0.06] flex-1 min-w-0">
             {[
               { id: 'general', label: 'General', icon: Settings, desc: 'Contact, companies, users' },
-              { id: 'chief-of-staff', label: 'Chief of Staff', icon: Shield, desc: 'Health, remediations, and continuous capability improvements' },
+              { id: 'chief-of-staff', label: 'Chief of Staff', icon: Shield, desc: 'Health, upgrades, and invents new / marketable agents' },
               { id: 'strategic-advisor', label: 'Chanakya', icon: Sparkles, desc: 'Monitoring, briefings, LLM' },
               { id: 'travel-agent', label: 'Henry', icon: Plane, desc: 'Travel — trip plans, booking, payment' },
               { id: 'beer-mule', label: 'Beer Mule', icon: Beer, desc: 'Track & auto-buy limited beer releases' },
@@ -4005,17 +4026,17 @@ export const ConfigDashboard: React.FC = () => {
                     <label htmlFor="cosRemediate" className="text-sm">Auto-remediate when safe</label>
                   </div>
                 </div>
-                <p className="text-xs text-gray-500">WhatsApp: <code className="text-gray-300">cos</code> / <code className="text-gray-300">cos fix</code> for health; <code className="text-gray-300">cos improve</code> for capability review. Restart backend after changing intervals so cron updates.</p>
+                <p className="text-xs text-gray-500">WhatsApp: <code className="text-gray-300">cos</code> / <code className="text-gray-300">cos fix</code> for health; <code className="text-gray-300">cos improve</code> for upgrades + ideas; <code className="text-gray-300">cos invent</code> for new/market agents. Restart backend after changing intervals so cron updates.</p>
               </div>
             </section>
 
             <section className="config-card">
               <h2 className="config-heading">
                 <LayoutDashboard className="config-heading-icon" />
-                Capability improvement
+                Capability improvement &amp; new-agent ideation
               </h2>
               <p className="text-sm text-gray-400 mb-4">
-                Periodically inventories what each agent can do, reviews org data (companies, channels, briefing memory, cache subjects), researches how similar agents are used publicly, and proposes ranked upgrades. Safe config gaps can be auto-applied; feature ideas stay as recommendations (no blind auto-coding from the web).
+                Inventories what each agent can do, reviews org data and public usage patterns, proposes fleet upgrades, and invents <em>new</em> bots for your efficiency plus groundbreaking agents you could build and release to market. Safe config gaps can be auto-applied; new agents stay as recommendations (no blind auto-coding from the web).
               </p>
               <div className="space-y-4">
                 <div className="flex items-center gap-3">
@@ -4130,6 +4151,21 @@ export const ConfigDashboard: React.FC = () => {
                     />
                     <label htmlFor="cosImproveAlertEmail" className="text-sm">Email improvement digests</label>
                   </div>
+                  <div className="flex items-end gap-3 pb-2">
+                    <input
+                      type="checkbox"
+                      id="cosIdeationEnabled"
+                      checked={config.chiefOfStaff?.ideationEnabled !== false}
+                      onChange={(e) =>
+                        setConfig({
+                          ...config,
+                          chiefOfStaff: { ...(config.chiefOfStaff || {}), ideationEnabled: e.target.checked },
+                        })
+                      }
+                      className="rounded border-gray-600"
+                    />
+                    <label htmlFor="cosIdeationEnabled" className="text-sm">Invent new + marketable agents</label>
+                  </div>
                 </div>
               </div>
             </section>
@@ -4149,7 +4185,9 @@ export const ConfigDashboard: React.FC = () => {
               {cosStatus?.improvements?.lastRunAt && !cosImproveResult && (
                 <p className="text-sm text-gray-400 mb-3">
                   Last improve run: {new Date(cosStatus.improvements.lastRunAt).toLocaleString()}
-                  {cosStatus.improvements.openCount != null ? ` · ${cosStatus.improvements.openCount} open recommendation(s)` : ''}
+                  {cosStatus.improvements.openCount != null ? ` · ${cosStatus.improvements.openCount} open` : ''}
+                  {cosStatus.improvements.newAgentCount ? ` · ${cosStatus.improvements.newAgentCount} new-agent` : ''}
+                  {cosStatus.improvements.marketAgentCount ? ` · ${cosStatus.improvements.marketAgentCount} market` : ''}
                 </p>
               )}
               <div className="flex flex-wrap gap-3 mb-4">
@@ -4203,12 +4241,14 @@ export const ConfigDashboard: React.FC = () => {
                           improvements: {
                             lastRunAt: data.result.at,
                             openCount: data.result.openCount,
+                            newAgentCount: data.result.newAgentCount,
+                            marketAgentCount: data.result.marketAgentCount,
                             proposals: data.result.proposals,
                           },
                         }));
                         setMessage({
                           type: 'success',
-                          text: `Capability review: ${data.result.openCount ?? 0} open · ${data.result.applied?.length || 0} applied`,
+                          text: `Review: ${data.result.openCount ?? 0} open · ${data.result.newAgentCount || 0} new · ${data.result.marketAgentCount || 0} market · ${data.result.applied?.length || 0} applied`,
                         });
                       } else {
                         setMessage({ type: 'error', text: data?.error || 'Capability review failed' });
@@ -4221,6 +4261,50 @@ export const ConfigDashboard: React.FC = () => {
                   }}
                 >
                   {cosImproveRunning ? 'Reviewing…' : 'Run capability review'}
+                </button>
+                <button
+                  type="button"
+                  disabled={cosInventRunning}
+                  className="btn-secondary"
+                  onClick={async () => {
+                    setCosInventRunning(true);
+                    setCosImproveResult(null);
+                    try {
+                      const res = await fetch('/api/chief-of-staff/improve', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ ideationOnly: true }),
+                      });
+                      const data = await res.json();
+                      if (data?.success && data.result) {
+                        setCosImproveResult(data.result);
+                        setCosStatus((prev) => ({
+                          ...(prev || {}),
+                          improvements: {
+                            ...(prev?.improvements || {}),
+                            lastRunAt: data.result.at,
+                            lastIdeationAt: data.result.at,
+                            openCount: data.result.openCount,
+                            newAgentCount: data.result.newAgentCount,
+                            marketAgentCount: data.result.marketAgentCount,
+                            proposals: data.result.proposals,
+                          },
+                        }));
+                        setMessage({
+                          type: 'success',
+                          text: `Ideation: ${data.result.newAgentCount || 0} internal · ${data.result.marketAgentCount || 0} market`,
+                        });
+                      } else {
+                        setMessage({ type: 'error', text: data?.error || 'Agent ideation failed' });
+                      }
+                    } catch {
+                      setMessage({ type: 'error', text: 'Agent ideation request failed. Is the backend running?' });
+                    } finally {
+                      setCosInventRunning(false);
+                    }
+                  }}
+                >
+                  {cosInventRunning ? 'Inventing…' : 'Invent new agents'}
                 </button>
               </div>
               {cosReport && (
@@ -4267,18 +4351,31 @@ export const ConfigDashboard: React.FC = () => {
                 <div className="space-y-3">
                   <p className="text-sm text-gray-300">
                     Recommendations
-                    {cosImproveResult?.usedWeb != null ? ` · web research ${cosImproveResult.usedWeb ? 'used' : 'skipped'}` : ''}
-                    {cosImproveResult?.applied?.length ? ` · applied ${cosImproveResult.applied.length} config upgrade(s)` : ''}
+                    {cosImproveResult?.usedWeb != null ? ` · web ${cosImproveResult.usedWeb ? 'used' : 'skipped'}` : ''}
+                    {cosImproveResult?.ideation ? ' · ideation on' : ''}
+                    {cosImproveResult?.applied?.length ? ` · applied ${cosImproveResult.applied.length}` : ''}
                   </p>
                   <ul className="space-y-2">
-                    {(cosImproveResult?.proposals || cosStatus?.improvements?.proposals || []).slice(0, 12).map((p) => (
+                    {(cosImproveResult?.proposals || cosStatus?.improvements?.proposals || []).slice(0, 16).map((p) => (
                       <li key={p.id} className="rounded-lg border border-white/10 bg-black/20 px-3 py-2 text-sm">
                         <div className="font-medium">
-                          <span className="text-amber-300">[{p.priority || 'medium'}/{p.actionType || 'feature'}]</span>{' '}
-                          {p.agentId}: {p.title}
+                          <span className={
+                            p.actionType === 'market_agent' ? 'text-fuchsia-300' :
+                            p.actionType === 'new_agent' ? 'text-sky-300' :
+                            'text-amber-300'
+                          }>
+                            [{p.priority || 'medium'}/{p.actionType || 'feature'}]
+                          </span>{' '}
+                          {p.proposedName || p.title}
+                          {p.proposedName && p.proposedName !== p.title ? <span className="text-gray-400"> — {p.title}</span> : null}
                           {p.status ? <span className="text-xs text-gray-500"> · {p.status}</span> : null}
                         </div>
-                        {p.rationale ? <div className="text-xs text-gray-400 mt-1">{p.rationale}</div> : null}
+                        {p.audience ? <div className="text-xs text-gray-500 mt-1">Audience: {p.audience}</div> : null}
+                        {p.problem ? <div className="text-xs text-gray-400 mt-1">{p.problem}</div> : null}
+                        {p.rationale && !p.problem ? <div className="text-xs text-gray-400 mt-1">{p.rationale}</div> : null}
+                        {p.differentiator ? <div className="text-xs text-gray-400 mt-1">Why unique: {p.differentiator}</div> : null}
+                        {p.goToMarket ? <div className="text-xs text-gray-500 mt-1">GTM: {p.goToMarket}</div> : null}
+                        {p.buildComplexity ? <div className="text-xs text-gray-500 mt-1">Build: {p.buildComplexity}</div> : null}
                         <div className="mt-2">
                           <button
                             type="button"
