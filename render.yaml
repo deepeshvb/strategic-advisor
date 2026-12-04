@@ -56,13 +56,13 @@ services:
         value: "12"
       # Dedicated briefing pull (wider than lean background cache; still under starter RAM)
       - key: CLOUD_BRIEFING_MAX_USERS
-        value: "40"
+        value: "45"
       - key: CLOUD_BRIEFING_MESSAGES_PER_USER
         value: "10"
       - key: CLOUD_BRIEFING_CEO_MSGS
-        value: "50"
+        value: "40"
       - key: CLOUD_BRIEFING_CTX_CHARS
-        value: "70000"
+        value: "90000"
       # Avoid WhatsApp spam / extra Twilio work during deploy restart loops
       - key: SKIP_STARTUP_WHATSAPP
         value: "1"
