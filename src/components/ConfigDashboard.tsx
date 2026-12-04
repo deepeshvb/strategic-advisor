@@ -64,6 +64,8 @@ interface Config {
     meetingPrepTimezone?: string;
     meetingTranscriptionEnabled?: boolean;
     meetingTranscriptionHoursLookback?: number;
+    meetingMinutesAcceptedOnly?: boolean;
+    meetingMinutesWhatsApp?: boolean;
     weeklyReviewEnabled?: boolean;
     weeklyReviewDay?: number;
     weeklyReviewTime?: string;
@@ -121,6 +123,14 @@ interface Config {
     intervalMinutes: number;
     alertWhatsApp: boolean;
     autoRemediate: boolean;
+  };
+  notion?: {
+    enabled?: boolean;
+    apiKey?: string;
+    apiKeyConfigured?: boolean;
+    apiKeyFromEnv?: boolean;
+    parentPageId?: string;
+    parentDatabaseId?: string;
   };
 }
 
@@ -1655,7 +1665,9 @@ export const ConfigDashboard: React.FC = () => {
   const [sendingMeetingPrep, setSendingMeetingPrep] = useState(false);
   const [meetingPrepResult, setMeetingPrepResult] = useState<{ success?: boolean; message?: string; meetingsCount?: number; email?: boolean; whatsapp?: boolean; whatsappError?: string | null; error?: string } | null>(null);
   const [sendingTranscription, setSendingTranscription] = useState(false);
-  const [transcriptionResult, setTranscriptionResult] = useState<{ success?: boolean; message?: string; processed?: number; sent?: number; error?: string } | null>(null);
+  const [transcriptionResult, setTranscriptionResult] = useState<{ success?: boolean; message?: string; processed?: number; emailed?: number; notion?: number; whatsapp?: number; sent?: number; error?: string } | null>(null);
+  const [testingNotion, setTestingNotion] = useState(false);
+  const [notionTestResult, setNotionTestResult] = useState<{ success?: boolean; error?: string; note?: string } | null>(null);
   const [sendingWeeklyReview, setSendingWeeklyReview] = useState(false);
   const [weeklyReviewResult, setWeeklyReviewResult] = useState<{ success?: boolean; message?: string; email?: boolean; whatsapp?: boolean; error?: string } | null>(null);
   const [cosRunning, setCosRunning] = useState(false);
@@ -1760,7 +1772,8 @@ export const ConfigDashboard: React.FC = () => {
       senderPhysicalAddress: '',
       ceo: { phoneNumber: '', whatsappNumber: '', email: '' },
       monitoring: { intervalMinutes: 30, alertOnlyUrgent: true, quietHoursEnabled: true, quietHoursStart: '22:00', quietHoursEnd: '05:00' },
-      briefings: { morningTime: '08:00', eveningTime: '18:00', voiceMorning: false, voiceEvening: false, emailMorning: true, emailEvening: true, frequency: 'daily', meetingPrepEnabled: true, meetingPrepTimezone: 'Eastern Standard Time', meetingTranscriptionEnabled: false, meetingTranscriptionHoursLookback: 4, weeklyReviewEnabled: false, weeklyReviewDay: 0, weeklyReviewTime: '18:00' },
+      briefings: { morningTime: '08:00', eveningTime: '18:00', voiceMorning: false, voiceEvening: false, emailMorning: true, emailEvening: true, frequency: 'daily', meetingPrepEnabled: true, meetingPrepTimezone: 'Eastern Standard Time', meetingTranscriptionEnabled: false, meetingTranscriptionHoursLookback: 4, meetingMinutesAcceptedOnly: true, meetingMinutesWhatsApp: true, weeklyReviewEnabled: false, weeklyReviewDay: 0, weeklyReviewTime: '18:00' },
+      notion: { enabled: false, apiKey: '', parentPageId: '', parentDatabaseId: '' },
       twilio: { phoneNumber: '', whatsappEnabled: false },
       llm: { strategy: 'cloud', cloudModel: 'claude-sonnet-5-5', localModel: 'llama3.1:8b' },
       travelAgent: {
@@ -2904,8 +2917,12 @@ export const ConfigDashboard: React.FC = () => {
                 </div>
               </div>
               <div className="mt-4 pt-4 border-t border-gray-700">
-                <h3 className="text-sm font-medium text-gray-300 mb-3">Meeting transcription &amp; summary</h3>
-                <p className="text-xs text-gray-500 mb-2">For calendar meetings that have ended (with Teams transcription enabled), Chanakya fetches the transcript, generates a summary with items discussed and action items, and sends it to your Contact email and WhatsApp. Works for meetings you attend or don’t. Requires Azure Calendar/Teams and permission OnlineMeetingTranscript.Read.All (and application access policy for the user).</p>
+                <h3 className="text-sm font-medium text-gray-300 mb-3">Meeting minutes (Teams transcript → Claude → email / Notion)</h3>
+                <p className="text-xs text-gray-500 mb-2">
+                  After accepted calendar meetings end, Chanakya pulls the Teams transcript from Microsoft Graph — you do <span className="text-gray-400">not</span> dial in or join.
+                  Claude formats minutes (Purpose, Attendees, Items discussed, Action items) and emails them to your Contact address.
+                  Optionally write the same minutes into Notion. Requires: Teams transcription enabled on the meeting, Azure permission <code className="text-gray-400">OnlineMeetingTranscript.Read.All</code>, and Claude via <code className="text-gray-400">ANTHROPIC_API_KEY</code> (API — not a browser login to claude.ai).
+                </p>
                 <div className="flex flex-col gap-3">
                   <div className="flex items-center gap-4 flex-wrap">
                     <label className="flex items-center gap-2 cursor-pointer">
@@ -2915,7 +2932,27 @@ export const ConfigDashboard: React.FC = () => {
                         onChange={(e) => setConfig({ ...config, briefings: { ...config.briefings, meetingTranscriptionEnabled: e.target.checked }})}
                         className="rounded border-gray-500 bg-gray-600 text-lobster-500 focus:ring-lobster-500"
                       />
-                      <span className="text-sm text-gray-400">Process meeting transcripts automatically (every 30 min)</span>
+                      <span className="text-sm text-gray-400">Process meeting minutes automatically (every 30 min)</span>
+                    </label>
+                  </div>
+                  <div className="flex items-center gap-4 flex-wrap">
+                    <label className="flex items-center gap-2 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={config.briefings.meetingMinutesAcceptedOnly !== false}
+                        onChange={(e) => setConfig({ ...config, briefings: { ...config.briefings, meetingMinutesAcceptedOnly: e.target.checked }})}
+                        className="rounded border-gray-500 bg-gray-600 text-lobster-500 focus:ring-lobster-500"
+                      />
+                      <span className="text-sm text-gray-400">Only meetings I organized or accepted (skip declined)</span>
+                    </label>
+                    <label className="flex items-center gap-2 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={config.briefings.meetingMinutesWhatsApp !== false}
+                        onChange={(e) => setConfig({ ...config, briefings: { ...config.briefings, meetingMinutesWhatsApp: e.target.checked }})}
+                        className="rounded border-gray-500 bg-gray-600 text-lobster-500 focus:ring-lobster-500"
+                      />
+                      <span className="text-sm text-gray-400">Also send a short WhatsApp notice (full minutes stay in email)</span>
                     </label>
                   </div>
                   <div className="flex items-center gap-4 flex-wrap">
@@ -2930,8 +2967,96 @@ export const ConfigDashboard: React.FC = () => {
                         className="config-input w-20"
                       />
                     </div>
-                    <span className="text-xs text-gray-500">Check meetings that ended in the last N hours for transcripts.</span>
+                    <span className="text-xs text-gray-500">Check meetings that ended in the last N hours for Teams transcripts.</span>
                   </div>
+
+                  <div className="rounded-lg border border-gray-700 bg-gray-900/40 p-3 space-y-3">
+                    <h4 className="text-sm font-medium text-gray-300">Notion (optional — store minutes)</h4>
+                    <p className="text-xs text-gray-500">
+                      Create an internal integration at notion.so/my-integrations, share your Meeting Minutes page or database with it, then paste the token and parent ID.
+                      Notion does not join Teams calls; it only receives the finished minutes.
+                    </p>
+                    <label className="flex items-center gap-2 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={config.notion?.enabled === true}
+                        onChange={(e) => setConfig({ ...config, notion: { ...(config.notion || {}), enabled: e.target.checked }})}
+                        className="rounded border-gray-500 bg-gray-600 text-lobster-500 focus:ring-lobster-500"
+                      />
+                      <span className="text-sm text-gray-400">Write minutes to Notion when processing transcripts</span>
+                    </label>
+                    <div>
+                      <label className="config-label">Notion integration token</label>
+                      <input
+                        type="password"
+                        autoComplete="off"
+                        placeholder={config.notion?.apiKeyConfigured ? '•••••••• (saved)' : 'secret_… or ntn_…'}
+                        value={config.notion?.apiKey && config.notion.apiKey !== '••••••••' ? config.notion.apiKey : ''}
+                        onChange={(e) => setConfig({ ...config, notion: { ...(config.notion || {}), apiKey: e.target.value }})}
+                        className="config-input w-full max-w-md"
+                      />
+                      {config.notion?.apiKeyFromEnv && (
+                        <p className="text-xs text-gray-500 mt-1">Token also present as Render env NOTION_API_KEY.</p>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap gap-3">
+                      <div className="flex-1 min-w-[200px]">
+                        <label className="config-label">Parent page ID (or leave blank if using a database)</label>
+                        <input
+                          type="text"
+                          value={config.notion?.parentPageId ?? ''}
+                          onChange={(e) => setConfig({ ...config, notion: { ...(config.notion || {}), parentPageId: e.target.value }})}
+                          placeholder="32-char page id from Notion URL"
+                          className="config-input w-full"
+                        />
+                      </div>
+                      <div className="flex-1 min-w-[200px]">
+                        <label className="config-label">Parent database ID (optional)</label>
+                        <input
+                          type="text"
+                          value={config.notion?.parentDatabaseId ?? ''}
+                          onChange={(e) => setConfig({ ...config, notion: { ...(config.notion || {}), parentDatabaseId: e.target.value }})}
+                          placeholder="Database id — uses Name/Title property"
+                          className="config-input w-full"
+                        />
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-3 flex-wrap">
+                      <button
+                        type="button"
+                        disabled={testingNotion}
+                        onClick={async () => {
+                          setTestingNotion(true);
+                          setNotionTestResult(null);
+                          try {
+                            const res = await fetch('/api/notion/test', {
+                              method: 'POST',
+                              headers: { 'Content-Type': 'application/json' },
+                              body: JSON.stringify({
+                                apiKey: config.notion?.apiKey && config.notion.apiKey !== '••••••••' ? config.notion.apiKey : undefined,
+                                parentPageId: config.notion?.parentPageId,
+                                parentDatabaseId: config.notion?.parentDatabaseId,
+                              }),
+                            });
+                            const data = await res.json();
+                            setNotionTestResult({ success: !!data.success, error: data.error, note: data.note });
+                          } catch {
+                            setNotionTestResult({ success: false, error: 'Request failed. Is the backend running?' });
+                          }
+                          setTestingNotion(false);
+                        }}
+                        className="btn-secondary text-sm py-2 px-3"
+                      >
+                        {testingNotion ? 'Testing…' : 'Test Notion connection'}
+                      </button>
+                      {notionTestResult && (
+                        <span className={`text-sm ${notionTestResult.success ? 'text-green-400' : 'text-amber-400'}`}>
+                          {notionTestResult.success ? (notionTestResult.note || 'Notion OK') : (notionTestResult.error || 'Failed')}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+
                   <div className="flex items-center gap-3 flex-wrap">
                     <button
                       type="button"
@@ -2948,6 +3073,9 @@ export const ConfigDashboard: React.FC = () => {
                             success: ok,
                             message: data.message,
                             processed: data.processed,
+                            emailed: data.emailed,
+                            notion: data.notion,
+                            whatsapp: data.whatsapp,
                             sent: data.sent,
                             error: data.error,
                           });
@@ -2962,11 +3090,11 @@ export const ConfigDashboard: React.FC = () => {
                       }}
                       className="btn-primary text-sm py-2 px-4"
                     >
-                      {sendingTranscription ? 'Running…' : 'Run meeting transcription now'}
+                      {sendingTranscription ? 'Running…' : 'Run meeting minutes now'}
                     </button>
                     {transcriptionResult && (
                       <span className={`text-sm ${transcriptionResult.success ? 'text-green-400' : 'text-amber-400'}`}>
-                        {transcriptionResult.success ? (transcriptionResult.message ?? `Processed ${transcriptionResult.processed ?? 0}, sent ${transcriptionResult.sent ?? 0}.`) : (transcriptionResult.error || transcriptionResult.message)}
+                        {transcriptionResult.success ? (transcriptionResult.message ?? `Processed ${transcriptionResult.processed ?? 0}.`) : (transcriptionResult.error || transcriptionResult.message)}
                       </span>
                     )}
                   </div>
