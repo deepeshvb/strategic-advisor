@@ -1733,8 +1733,8 @@ export const ConfigDashboard: React.FC = () => {
       senderLegalName: '',
       senderPhysicalAddress: '',
       ceo: { phoneNumber: '', whatsappNumber: '', email: '' },
-      monitoring: { intervalMinutes: 15, alertOnlyUrgent: false, quietHoursEnabled: true, quietHoursStart: '22:00', quietHoursEnd: '05:00' },
-      briefings: { morningTime: '08:00', eveningTime: '18:00', voiceMorning: true, voiceEvening: true, emailMorning: true, emailEvening: true, frequency: 'daily', meetingPrepEnabled: false, meetingPrepTimezone: 'Eastern Standard Time', meetingTranscriptionEnabled: false, meetingTranscriptionHoursLookback: 4, weeklyReviewEnabled: false, weeklyReviewDay: 0, weeklyReviewTime: '18:00' },
+      monitoring: { intervalMinutes: 30, alertOnlyUrgent: true, quietHoursEnabled: true, quietHoursStart: '22:00', quietHoursEnd: '05:00' },
+      briefings: { morningTime: '08:00', eveningTime: '18:00', voiceMorning: false, voiceEvening: false, emailMorning: true, emailEvening: true, frequency: 'daily', meetingPrepEnabled: true, meetingPrepTimezone: 'Eastern Standard Time', meetingTranscriptionEnabled: false, meetingTranscriptionHoursLookback: 4, weeklyReviewEnabled: false, weeklyReviewDay: 0, weeklyReviewTime: '18:00' },
       twilio: { phoneNumber: '', whatsappEnabled: false },
       llm: { strategy: 'cloud', cloudModel: 'claude-sonnet-5-5', localModel: 'llama3.1:8b' },
       travelAgent: {
@@ -1757,7 +1757,7 @@ export const ConfigDashboard: React.FC = () => {
         resyEmail: '',
         resyPassword: '',
       },
-      starkNavigator: { enabled: false, criteria: '', symbolsToMonitor: '', dailyScheduleEnabled: false, dailyScheduleTime: '08:00', hotAlertEnabled: true },
+      starkNavigator: { enabled: false, criteria: '', symbolsToMonitor: '', dailyScheduleEnabled: false, dailyScheduleTime: '08:00', hotAlertEnabled: false },
       kandidly: { enabled: false },
     };
     const defaultNumbers: AuthorizedNumber[] = [];

@@ -1,5 +1,5 @@
 /** Version marker - bump to verify new code is deployed */
-const BACKEND_VERSION = '2026-12-04-whatsapp-meeting-prep';
+const BACKEND_VERSION = '2026-12-04-chanakya-schedule-security';
 
 /** Effective cloud briefing Graph caps (safe to expose on /health — not secrets). */
 function getCloudBriefingCaps() {
@@ -372,18 +372,80 @@ try {
 }
 
 // Middleware
-app.use(express.json());
+app.use(express.json({ limit: '2mb' }));
 app.use(express.urlencoded({ extended: true }));
 
-// CORS middleware for frontend
+const DASHBOARD_ACCESS_TOKEN = (process.env.DASHBOARD_ACCESS_TOKEN || '').trim();
+const FRONTEND_ORIGIN = (process.env.FRONTEND_URL || process.env.CORS_ORIGIN || '').replace(/\/$/, '');
+
+// CORS — prefer the known Vercel UI origin when set (still allow browser tools with no Origin).
 app.use((req, res, next) => {
-  res.header('Access-Control-Allow-Origin', '*');
-  res.header('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
-  res.header('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+  const origin = req.headers.origin;
+  if (FRONTEND_ORIGIN && origin === FRONTEND_ORIGIN) {
+    res.header('Access-Control-Allow-Origin', FRONTEND_ORIGIN);
+    res.header('Vary', 'Origin');
+  } else if (!FRONTEND_ORIGIN) {
+    res.header('Access-Control-Allow-Origin', '*');
+  } else if (origin && /localhost|127\.0\.0\.1/.test(origin)) {
+    res.header('Access-Control-Allow-Origin', origin);
+    res.header('Vary', 'Origin');
+  }
+  res.header('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+  res.header('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Dashboard-Token');
   if (req.method === 'OPTIONS') {
     return res.sendStatus(200);
   }
   next();
+});
+
+function isPublicAgentPath(req) {
+  const p = (req.path || req.url || '').split('?')[0];
+  return (
+    p === '/health' ||
+    p === '/api/ping' ||
+    p === '/api/auth/status' ||
+    p === '/api/debug/version' ||
+    p.startsWith('/webhook/') ||
+    p === '/api/email/unsubscribe' ||
+    p.startsWith('/api/email/unsubscribe') ||
+    p.startsWith('/api/auth/google') ||
+    p.startsWith('/api/beermule/webhook')
+  );
+}
+
+function extractDashboardToken(req) {
+  const hdr = String(req.headers.authorization || '');
+  if (hdr.toLowerCase().startsWith('bearer ')) return hdr.slice(7).trim();
+  if (req.headers['x-dashboard-token']) return String(req.headers['x-dashboard-token']).trim();
+  if (typeof req.query?.access_token === 'string') return req.query.access_token.trim();
+  return '';
+}
+
+// Lock Config/API surface when DASHBOARD_ACCESS_TOKEN is set (Twilio webhooks stay public).
+app.use((req, res, next) => {
+  if (!DASHBOARD_ACCESS_TOKEN) {
+    if (IS_CLOUD && !extractDashboardToken(req) && !isPublicAgentPath(req) && req.path?.startsWith('/api/config')) {
+      // Soft warning only when token unset — still open for migrate
+    }
+    return next();
+  }
+  if (isPublicAgentPath(req)) return next();
+  const token = extractDashboardToken(req);
+  if (token && token === DASHBOARD_ACCESS_TOKEN) return next();
+  return res.status(401).json({
+    error: 'Unauthorized',
+    message: 'Dashboard access token required. Set DASHBOARD_ACCESS_TOKEN on Render and unlock the UI.',
+  });
+});
+
+app.get('/api/auth/status', (req, res) => {
+  res.json({
+    required: !!DASHBOARD_ACCESS_TOKEN,
+    configured: !!DASHBOARD_ACCESS_TOKEN,
+    hint: DASHBOARD_ACCESS_TOKEN
+      ? 'Enter the DASHBOARD_ACCESS_TOKEN from Render env vars.'
+      : 'DASHBOARD_ACCESS_TOKEN is not set — API/UI are open. Set it on Render immediately.',
+  });
 });
 
 // Build company status HTML for briefing (from companies-config, no live fetch)
@@ -1025,24 +1087,34 @@ async function generateLiveBriefingHtml(mode, opts = {}) {
         : '';
       contextStr = `[Data fetch failed: ${reason}. Tell the user: We couldn't pull a full company-wide dataset (and no recent full briefing snapshot was available).${timeoutHint} Reply "brief" again in a few minutes, or check https://webhook.lobstermoltys.com/health for briefingCaps / briefingSnapshot. Ensure monitorAllUserMailboxes is enabled.]`;
     }
-    const companyWideFocus = `CRITICAL: This is a COMPANY-WIDE briefing across employee mailboxes (monitorAllUserMailboxes), Teams channels, and employee calendars — not a CEO-inbox-only digest.
+    const companyWideFocus = `CRITICAL: This is a COMPANY-WIDE Chanakya briefing across employee mailboxes (monitorAllUserMailboxes), Teams channels, and employee calendars — not a CEO-inbox-only digest.
 JSON fields:
 - mailboxesScanned = FULL Graph coverage every run (deduped across companies — same person must NOT be listed under multiple companies)
 - notCopiedHighlights[] have status: new | stillOpen | repeat
 - employeeDigests[] / ceoMailboxes[] / teams[] / calendar[] = supporting detail
-DELTA BRIEF structure (required sections):
-1) NEW — status=new (not in prior brief)
-2) STILL OPEN / UNADDRESSED — status=stillOpen (flagged before, still present in data; need follow-up)
-3) Meetings / decisions / awareness as needed
-Teams[] includes channel posts AND 1:1/group chats (kind=channel|chat1to1|chatGroup). Call out notable 1:1 chats the CEO is not on when present.
-Do NOT rewrite the entire previous brief. Skip status=repeat noise. If there are no new items, say so and focus on still-open unaddressed items.
+Always include a short **Sentiment pulse** grounded in wording in the data (tone across teams/threads: calm / tense / urgent / mixed) with 1–3 evidence bullets.
+Do NOT rewrite the entire previous brief. Skip status=repeat noise.
 State scope as mailboxesScanned. Messages include BOTH read and unread.
 If notCopiedHighlights is empty AND employeeDigests is empty, say company-wide visibility failed; do not invent threads.
 Never invent Jersey Technology Partners / OthainSoft employee lists that are not in employeeDigests.`;
     const noHallucination = `STRICT: Only mention people, email addresses, subjects, and message content that appear EXACTLY in the JSON data below. Field shortcuts: s=subject, f=from, p=preview, mb=mailbox, nc=notCopiedCount, status=new|stillOpen|repeat. Do NOT invent names/emails/threads. Sentiment must be grounded in wording in the data.`;
     const instruction = isMorning
-      ? `Using the live data below (recent emails, Teams, and employee calendars across monitored mailboxes), produce a concise START-OF-DAY briefing for the CEO. ${noHallucination} ${companyWideFocus} Lead with NEW, then STILL OPEN/unaddressed, then meetings/decisions. Output valid HTML only (no markdown): use <h3>, <ul>, <li>, <p>, <strong>. Keep it scannable and actionable.`
-      : `Using the live data below (emails, Teams, and employee calendars across monitored mailboxes), produce a concise END-OF-DAY summary for the CEO. ${noHallucination} ${companyWideFocus} Lead with NEW, then STILL OPEN/unaddressed, then follow-ups. Output valid HTML only (no markdown): use <h3>, <ul>, <li>, <p>, <strong>. Keep it scannable.`;
+      ? `Using the live data below, produce a concise START-OF-DAY Chanakya briefing for the CEO. ${noHallucination} ${companyWideFocus}
+Required HTML sections (use <h3>):
+1) Sentiment pulse
+2) Take care of today — prioritized actions / decisions the CEO should handle today
+3) NEW items (status=new)
+4) STILL OPEN / unaddressed (status=stillOpen)
+5) Today's meetings / awareness
+Output valid HTML only (no markdown): <h3>, <ul>, <li>, <p>, <strong>. Scannable and actionable.`
+      : `Using the live data below, produce a concise END-OF-DAY Chanakya briefing for the CEO. ${noHallucination} ${companyWideFocus}
+Required HTML sections (use <h3>):
+1) Sentiment pulse
+2) Review & address tomorrow — what to follow up, decide, or unblock the next day
+3) NEW today (status=new)
+4) STILL OPEN / carried into tomorrow (status=stillOpen)
+5) Meetings / handoffs to note overnight
+Output valid HTML only (no markdown): <h3>, <ul>, <li>, <p>, <strong>. Scannable and actionable.`;
     let response = await askAI(instruction, contextStr);
     let raw = (response || '').trim();
     let html = raw.replace(/^```html?\s*/i, '').replace(/\s*```\s*$/i, '').trim();
@@ -3529,6 +3601,7 @@ app.get('/health', (req, res) => {
     service: 'Strategic AI Advisor - Backend',
     version: BACKEND_VERSION,
     cloud: IS_CLOUD,
+    dashboardAuthRequired: !!DASHBOARD_ACCESS_TOKEN,
     dataDir: DATA_DIR,
     uptime: process.uptime(),
     timestamp: new Date().toISOString(),
@@ -4730,6 +4803,49 @@ function loadConfig() {
   return null;
 }
 
+/**
+ * One-time ops profile: 8am / 6pm Chanakya briefs, morning-only stock digest,
+ * urgent-only monitoring alerts, meeting prep on, scheduled voice off.
+ * (Evening time is 18:00 — "6pm"; "6am evening" is treated as a typo.)
+ */
+function ensureChanakyaOperatingDefaults() {
+  try {
+    const cfg = loadConfig() || {};
+    if (Number(cfg.chanakyaOpsVersion) >= 1) return;
+    cfg.briefings = {
+      ...(cfg.briefings || {}),
+      morningTime: '08:00',
+      eveningTime: '18:00',
+      voiceMorning: false,
+      voiceEvening: false,
+      emailMorning: true,
+      emailEvening: true,
+      frequency: 'daily',
+      meetingPrepEnabled: true,
+    };
+    cfg.monitoring = {
+      ...(cfg.monitoring || {}),
+      alertOnlyUrgent: true,
+      quietHoursEnabled: true,
+      quietHoursStart: cfg.monitoring?.quietHoursStart || '22:00',
+      quietHoursEnd: cfg.monitoring?.quietHoursEnd === '07:00' ? '05:00' : (cfg.monitoring?.quietHoursEnd || '05:00'),
+    };
+    cfg.starkNavigator = {
+      ...(cfg.starkNavigator || {}),
+      hotAlertEnabled: false,
+      dailyScheduleTime: '08:00',
+      dailyScheduleEnabled: cfg.starkNavigator?.enabled === true
+        ? true
+        : (cfg.starkNavigator?.dailyScheduleEnabled === true),
+    };
+    cfg.chanakyaOpsVersion = 1;
+    fs.writeFileSync(CONFIG_PATH, JSON.stringify(cfg, null, 2), 'utf8');
+    console.log('📅 Applied Chanakya ops defaults v1: briefs 08:00/18:00 ET, stocks morning-only, urgent alerts only, meeting prep on, scheduled voice off');
+  } catch (e) {
+    console.warn('Chanakya ops defaults failed:', e.message);
+  }
+}
+
 // Retired Anthropic model IDs → current Sonnet (keeps saved config.json from breaking chat/email)
 const DEFAULT_CLOUD_MODEL = 'claude-sonnet-5-5';
 const RETIRED_CLOUD_MODELS = new Set([
@@ -4776,7 +4892,7 @@ app.get('/api/config', (req, res) => {
     },
     monitoring: {
       intervalMinutes: parseInt(String(intervalVal), 10),
-      alertOnlyUrgent: cfg?.monitoring?.alertOnlyUrgent ?? process.env.ALERT_ONLY_URGENT === 'true',
+      alertOnlyUrgent: cfg?.monitoring?.alertOnlyUrgent !== false,
       // Voice quiet hours default ON 22:00–05:00 ET (agent will not place outbound calls overnight).
       quietHoursEnabled: cfg?.monitoring?.quietHoursEnabled !== false && process.env.QUIET_HOURS_ENABLED !== 'false',
       quietHoursStart: cfg?.monitoring?.quietHoursStart ?? process.env.QUIET_HOURS_START ?? '22:00',
@@ -4785,12 +4901,13 @@ app.get('/api/config', (req, res) => {
     briefings: {
       morningTime: cfg?.briefings?.morningTime ?? process.env.MORNING_BRIEFING_TIME ?? '08:00',
       eveningTime: cfg?.briefings?.eveningTime ?? process.env.EVENING_SUMMARY_TIME ?? '18:00',
-      voiceMorning: cfg?.briefings?.voiceMorning === undefined ? process.env.VOICE_MORNING_BRIEFING !== 'false' : Boolean(cfg.briefings.voiceMorning),
-      voiceEvening: cfg?.briefings?.voiceEvening === undefined ? process.env.VOICE_EVENING_BRIEFING !== 'false' : Boolean(cfg.briefings.voiceEvening),
+      // Scheduled voice off by default — WhatsApp/email briefs + meeting prep + urgent only.
+      voiceMorning: cfg?.briefings?.voiceMorning === undefined ? false : Boolean(cfg.briefings.voiceMorning),
+      voiceEvening: cfg?.briefings?.voiceEvening === undefined ? false : Boolean(cfg.briefings.voiceEvening),
       emailMorning: cfg?.briefings?.emailMorning === undefined ? true : Boolean(cfg.briefings.emailMorning),
       emailEvening: cfg?.briefings?.emailEvening === undefined ? true : Boolean(cfg.briefings.emailEvening),
       frequency: cfg?.briefings?.frequency ?? process.env.BRIEFING_FREQUENCY ?? 'daily',
-      meetingPrepEnabled: cfg?.briefings?.meetingPrepEnabled === true,
+      meetingPrepEnabled: cfg?.briefings?.meetingPrepEnabled !== false,
       meetingPrepTimezone: cfg?.briefings?.meetingPrepTimezone || process.env.MEETING_PREP_TIMEZONE || 'Eastern Standard Time',
       meetingTranscriptionEnabled: cfg?.briefings?.meetingTranscriptionEnabled === true,
       meetingTranscriptionHoursLookback: Math.min(24, Math.max(1, parseInt(cfg?.briefings?.meetingTranscriptionHoursLookback, 10) || MEETING_TRANSCRIPTION_HOURS_LOOKBACK_DEFAULT)),
@@ -4838,7 +4955,7 @@ app.get('/api/config', (req, res) => {
       symbolsToMonitor: cfg?.starkNavigator?.symbolsToMonitor ?? '',
       dailyScheduleEnabled: cfg?.starkNavigator?.dailyScheduleEnabled === true,
       dailyScheduleTime: cfg?.starkNavigator?.dailyScheduleTime ?? '08:00',
-      hotAlertEnabled: cfg?.starkNavigator?.hotAlertEnabled !== false,
+      hotAlertEnabled: cfg?.starkNavigator?.hotAlertEnabled === true,
     },
     kandidly: {
       enabled: cfg?.kandidly?.enabled === true,
@@ -5008,7 +5125,8 @@ async function runStarkRecommendations(opts = {}) {
   const hot = recommendations.filter((r) => r.hot === true);
   const adminEmail = getAdminEmail();
   const adminWhatsApp = getAdminWhatsAppNumber();
-  const hotAlertEnabled = opts.sendHotAlerts !== false && cfg?.starkNavigator?.hotAlertEnabled !== false;
+  // Stock buy pings: morning digest only. Immediate "hot" alerts are off unless explicitly opted in.
+  const hotAlertEnabled = opts.sendHotAlerts === true && cfg?.starkNavigator?.hotAlertEnabled === true;
   const buys = (recommendations || []).filter((r) => r.action === 'buy');
   const sendAlert = hotAlertEnabled && buys.length > 0 && (adminEmail || adminWhatsApp);
   if (sendAlert) {
@@ -5042,7 +5160,7 @@ async function runStarkRecommendations(opts = {}) {
 
 app.post('/api/stark-navigator/recommendations', express.json(), async (req, res) => {
   try {
-    const result = await runStarkRecommendations({ sendHotAlerts: true });
+    const result = await runStarkRecommendations({ sendHotAlerts: false });
     res.json({ success: true, recommendations: result.recommendations || [], hot: result.hot || [], bestBet: result.bestBet || null, bestBetSummary: result.bestBetSummary || null, error: result.error || null });
   } catch (e) {
     console.error('StarkNavigator recommendations error:', e.message);
@@ -5081,7 +5199,8 @@ app.post('/api/stark-navigator/evaluate-purchase', express.json(), async (req, r
     }
     const adminEmail = getAdminEmail();
     const adminWhatsApp = getAdminWhatsAppNumber();
-    const hotAlertEnabled = cfg?.starkNavigator?.hotAlertEnabled !== false;
+    // On-demand evaluate still returns hot=true in JSON; push alerts only if explicitly enabled.
+    const hotAlertEnabled = cfg?.starkNavigator?.hotAlertEnabled === true;
     if (hot && hotAlertEnabled && (adminEmail || adminWhatsApp)) {
       const msg = `🔥 StarkNavigator – Hot deal alert\n\n${description.slice(0, 200)}${description.length > 200 ? '…' : ''}\n\nRecommendation: ${action}\n${reason}`;
       if (adminEmail && (useSendGrid || emailTransporter)) {
@@ -5107,7 +5226,7 @@ app.post('/api/stark-navigator/evaluate-purchase', express.json(), async (req, r
 
 app.post('/api/stark-navigator/daily-send', express.json(), async (req, res) => {
   try {
-    const result = await runStarkRecommendations({ sendHotAlerts: true });
+    const result = await runStarkRecommendations({ sendHotAlerts: false });
     const adminEmail = getAdminEmail();
     const adminWhatsApp = getAdminWhatsAppNumber();
     const bestBetLine = result.bestBet && result.bestBetSummary ? `⭐ Best bet: ${result.bestBet} – ${result.bestBetSummary}\n\n` : '';
@@ -8564,7 +8683,7 @@ function startMonitoring(boundPort) {
     console.log('☀️ Sending morning briefing...');
     const adminEmail = getAdminEmail();
     const emailEnabled = c?.briefings?.emailMorning !== false;
-    const voiceEnabled = (c?.briefings?.voiceMorning ?? process.env.VOICE_MORNING_BRIEFING) !== 'false';
+    const voiceEnabled = c?.briefings?.voiceMorning === true;
     const wantVoice = voiceEnabled && !!(twilioClient && process.env.CEO_PHONE_NUMBER);
     let voiceSummary = null;
     let briefingHtml = null;
@@ -8604,38 +8723,56 @@ function startMonitoring(boundPort) {
     } catch (_) {}
   });
 
-  // Evening summary (configurable time; email/voice toggles) — uses live data: unread emails, Teams, not-copied threads
+  // Evening summary (default 18:00) — review & address tomorrow; WhatsApp + email (voice off by default)
   cron.schedule(`${evening.minute} ${evening.hour} * * ${cronDow}`, async () => {
     const c = loadConfig();
     console.log('🌙 Sending evening summary...');
     const adminEmail = getAdminEmail();
     const emailEnabled = c?.briefings?.emailEvening !== false;
-    const voiceEnabled = (c?.briefings?.voiceEvening ?? process.env.VOICE_EVENING_BRIEFING) !== 'false';
+    const voiceEnabled = c?.briefings?.voiceEvening === true;
     const wantVoice = voiceEnabled && !!(twilioClient && process.env.CEO_PHONE_NUMBER);
     let voiceSummary = null;
+    let briefingHtml = null;
+    let emailSent = false;
+    try {
+      const out = await generateLiveBriefingHtml('evening', { includeVoiceSummary: wantVoice });
+      briefingHtml = out && (typeof out === 'string' ? out : out.html);
+      if (out && typeof out === 'object' && out.voiceSummary) voiceSummary = out.voiceSummary;
+    } catch (e) {
+      console.error('Evening briefing generation failed:', e.message);
+    }
+    const fallback = getBriefingUnavailableHtml('Live data fetch or AI summary failed.');
+    const eveningHtml = briefingHtml
+      ? `<h2>End of day summary</h2>${briefingHtml}<p>Have a great evening!</p>`
+      : `<h2>End of day summary</h2>${fallback}<p>Have a great evening!</p>`;
     if (adminEmail && emailEnabled && (useSendGrid || emailTransporter)) {
       try {
-        const out = await generateLiveBriefingHtml('evening', { includeVoiceSummary: wantVoice });
-        const liveHtml = out && (typeof out === 'string' ? out : out.html);
-        if (out && typeof out === 'object' && out.voiceSummary) voiceSummary = out.voiceSummary;
-        const fallback = getBriefingUnavailableHtml('Live data fetch or AI summary failed.');
-        const eveningHtml = liveHtml
-          ? `<h2>End of day summary</h2>${liveHtml}<p>Have a great evening!</p>`
-          : `<h2>End of day summary</h2>${fallback}<p>Have a great evening!</p>`;
-        await sendEmailBriefing(adminEmail, '(Evening)', eveningHtml);
+        const emailResult = await sendEmailBriefing(adminEmail, '(Evening)', eveningHtml);
+        emailSent = !!emailResult?.sent;
       } catch (e) {
         console.error('Evening summary email failed:', e.message);
       }
     }
     if (voiceEnabled && twilioClient && process.env.CEO_PHONE_NUMBER) {
       try {
-        const script = voiceSummary || 'Your end of day summary has been sent to your email. Have a great evening.';
+        const script = voiceSummary || 'Your end of day summary is ready on WhatsApp.';
         await makeVoiceCall(`Good evening. This is your Strategic AI Advisor. ${script}`);
       } catch (e) {
         console.error('Evening voice briefing failed:', e.message);
       }
     }
+    try {
+      const plain = htmlBriefingToPlainText(eveningHtml) || 'Evening briefing is ready.';
+      const waMax = IS_CLOUD ? 3500 : 6000;
+      const waBrief = plain.length > waMax ? `${plain.slice(0, waMax).trim()}\n\n…(truncated on WhatsApp)` : plain;
+      const emailLine = emailSent
+        ? `\n\n📧 Also emailed to ${adminEmail}.`
+        : (adminEmail && emailEnabled ? '\n\n📧 Email was not delivered — briefing is above on WhatsApp.' : '');
+      await sendWhatsApp(`🌙 Evening briefing\n\n${waBrief}${emailLine}`, false);
+    } catch (_) {}
   });
+
+  console.log(`📅 Chanakya schedule: morning ${String(morning.hour).padStart(2, '0')}:${String(morning.minute).padStart(2, '0')}, evening ${String(evening.hour).padStart(2, '0')}:${String(evening.minute).padStart(2, '0')} (${frequency}); outside that → meeting prep + urgent only`);
 
   // Chanakya meeting prep (automatic): send prep 15 minutes before each meeting (email + WhatsApp)
   const meetingPrepEnabled = cfg?.briefings?.meetingPrepEnabled === true;
@@ -8796,7 +8933,7 @@ function startMonitoring(boundPort) {
     const [starkHour, starkMin] = starkTime.split(':').map((n) => parseInt(n, 10) || 0);
     cron.schedule(`${starkMin} ${starkHour} * * *`, async () => {
       try {
-        const result = await runStarkRecommendations({ sendHotAlerts: true });
+        const result = await runStarkRecommendations({ sendHotAlerts: false });
         const adminEmail = getAdminEmail();
         const adminWhatsApp = getAdminWhatsAppNumber();
         const bestBetLine = result.bestBet && result.bestBetSummary ? `⭐ Best bet: ${result.bestBet} – ${result.bestBetSummary}\n\n` : '';
@@ -8819,7 +8956,7 @@ function startMonitoring(boundPort) {
         console.warn('StarkNavigator daily cron error:', e.message);
       }
     });
-    console.log(`📊 StarkNavigator: daily digest at ${starkTime}; hot buys trigger immediate WhatsApp + email.`);
+    console.log(`📊 StarkNavigator: daily digest at ${starkTime} (morning-only; mid-day hot buy alerts off unless hotAlertEnabled=true).`);
   }
 }
 
@@ -8895,6 +9032,12 @@ function startServer() {
     });
   }
 
+  ensureChanakyaOperatingDefaults();
+  if (IS_CLOUD && !DASHBOARD_ACCESS_TOKEN) {
+    console.warn('🔐 SECURITY: DASHBOARD_ACCESS_TOKEN is not set — Config API/UI are open to the internet. Set a long random token on Render and unlock the Vercel UI.');
+  } else if (DASHBOARD_ACCESS_TOKEN) {
+    console.log('🔐 Dashboard API lock enabled (DASHBOARD_ACCESS_TOKEN). Webhooks remain public for Twilio.');
+  }
   tryListen(PORT);
 }
 
