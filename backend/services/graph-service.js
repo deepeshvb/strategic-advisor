@@ -1069,10 +1069,12 @@ export async function fetchUpcomingCalendarEvents(tenantId, clientId, clientSecr
 /**
  * Fetch calendar events that ended in the last N hours and have a Teams join URL (for transcript fetch).
  * Requires OnlineMeetingTranscript.Read.All for transcript APIs; calendarView uses existing Calendar.Read.
+ * Includes organizer + attendees (with response status) so minutes can filter accepted meetings.
  * @param {number} [hoursAgo=4] - look back window
- * @returns {Promise<{ events: Array<{ id, subject, start, end, joinWebUrl }>, error?: string }>}
+ * @param {boolean} [acceptedOnly=true] - only meetings the calendar owner organized or accepted/tentative
+ * @returns {Promise<{ events: Array<{ id, subject, start, end, joinWebUrl, organizer, attendees, responseStatus }>, error?: string }>}
  */
-export async function fetchPastCalendarEventsWithOnlineMeeting(tenantId, clientId, clientSecret, userPrincipalName, { hoursAgo = 4 } = {}) {
+export async function fetchPastCalendarEventsWithOnlineMeeting(tenantId, clientId, clientSecret, userPrincipalName, { hoursAgo = 4, acceptedOnly = true } = {}) {
   const result = { events: [], error: null };
   try {
     const token = await getAccessToken(tenantId, clientId, clientSecret);
@@ -1085,9 +1087,11 @@ export async function fetchPastCalendarEventsWithOnlineMeeting(tenantId, clientI
     const userPath = `/users/${encodeURIComponent(userPrincipalName)}`;
     const now = new Date();
     const start = new Date(now.getTime() - hoursAgo * 60 * 60 * 1000);
+    const ceo = String(userPrincipalName || '').toLowerCase();
     const request = client
       .api(`${userPath}/calendar/calendarView`)
       .query({ startDateTime: start.toISOString(), endDateTime: now.toISOString() })
+      .select('id,subject,start,end,organizer,attendees,isOnlineMeeting,onlineMeeting,onlineMeetingUrl,bodyPreview,responseStatus')
       .top(50);
     const eventsRes = await request.get();
     const raw = eventsRes?.value || [];
@@ -1097,12 +1101,38 @@ export async function fetchPastCalendarEventsWithOnlineMeeting(tenantId, clientI
       if (!endStr || new Date(endStr).getTime() > nowMs) continue;
       const joinUrl = e.onlineMeeting?.joinUrl || e.onlineMeetingUrl;
       if (!joinUrl || typeof joinUrl !== 'string') continue;
+
+      const org = e.organizer?.emailAddress || {};
+      const attendees = (e.attendees || []).map((a) => ({
+        name: a.emailAddress?.name || null,
+        address: a.emailAddress?.address || null,
+        type: a.type || null,
+        response: a.status?.response || null,
+      })).filter((a) => a.name || a.address);
+
+      const selfResponse = String(e.responseStatus?.response || '').toLowerCase();
+      const orgAddr = String(org.address || '').toLowerCase();
+      const selfAttendee = attendees.find((a) => String(a.address || '').toLowerCase() === ceo);
+      const selfAttendeeResponse = String(selfAttendee?.response || '').toLowerCase();
+      const isOrganizer = orgAddr === ceo || selfResponse === 'organizer' || selfAttendeeResponse === 'organizer';
+      const accepted =
+        isOrganizer ||
+        ['accepted', 'tentativelyaccepted'].includes(selfResponse) ||
+        ['accepted', 'tentativelyaccepted'].includes(selfAttendeeResponse);
+
+      if (acceptedOnly && !accepted) continue;
+
       result.events.push({
         id: e.id,
         subject: e.subject || '(No subject)',
         start: e.start?.dateTime || e.start?.date,
         end: endStr,
         joinWebUrl: joinUrl.trim(),
+        organizer: { name: org.name || null, address: org.address || null },
+        attendees,
+        responseStatus: e.responseStatus?.response || selfAttendeeResponse || (isOrganizer ? 'organizer' : null),
+        bodyPreview: e.bodyPreview ? String(e.bodyPreview).trim().slice(0, 500) : null,
+        accepted: !!accepted,
       });
     }
     return result;

@@ -47,6 +47,7 @@ Without `DASHBOARD_ACCESS_TOKEN`, the Config API is reachable on the public webh
 | **08:00 ET** | Morning briefing (sentiment + take care of today) via WhatsApp + email |
 | **18:00 ET** | Evening briefing (review & address tomorrow) via WhatsApp + email |
 | **~15 min before meetings** | Meeting prep with topic, attendees, and prepare points (email + WhatsApp only; no phone call) |
+| **After accepted Teams meetings** | Meeting minutes from Graph transcript → Claude (purpose / attendees / discussed / actions) → email (+ optional Notion); no dial-in |
 | **Urgent only** | Monitoring alerts (non-urgent suppressed) |
 | **Morning once** | StarkNavigator stock recommendations (no mid-day buy spam) |
 | **22:00–05:00 ET** | No agent-initiated voice calls |

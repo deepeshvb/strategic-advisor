@@ -3574,12 +3574,18 @@ app.post('/api/chanakya/weekly-review', express.json(), async (req, res) => {
   }
 });
 
-// ----- Meeting transcription: fetch Teams transcripts for past calendar meetings, summarize + action items, send via email/WhatsApp -----
-const MEETING_TRANSCRIPTION_SYSTEM_PROMPT = `You are Chanakya, a meeting assistant. Given a raw meeting transcript (possibly in VTT or plain text with speaker labels), produce a concise report in markdown with:
-1. **Summary** – 2–4 sentences on what the meeting was about and key outcomes.
-2. **Items discussed** – Bullet list of main topics or decisions.
-3. **Action items** – Bullet list of tasks, owners if mentioned, and deadlines if mentioned. Use "Owner: [name]" or "By: [date]" when the transcript states them.
-Keep the report scannable. Use only information from the transcript; do not invent.`;
+// ----- Meeting minutes: Teams Graph transcripts (no dial-in) → Claude minutes → email (+ optional Notion / WhatsApp) -----
+const MEETING_MINUTES_SYSTEM_PROMPT = `You are Chanakya, producing formal meeting minutes from a raw Teams transcript (VTT or plain text with speaker labels) plus calendar facts.
+
+Output markdown with ALL of these sections (never skip):
+1. **Purpose** – 2–4 sentences: why this meeting happened and the intended outcome, grounded in the invite/transcript. If unclear, say what is known vs unknown.
+2. **Attendees** – List people who spoke or are named as present. Prefer calendar attendees when provided; note absences only if the transcript clearly says someone was missing.
+3. **Items discussed** – Bullet list of topics, decisions, and key points (specific, not generic).
+4. **Action items** – Bullet list of follow-ups. When the transcript names an owner or date, write "Owner: Name" and/or "Due: date". If none, write "None explicitly stated."
+
+Rules:
+- Use only facts from the transcript and provided calendar context. Do not invent decisions or owners.
+- Keep it scannable and CEO-ready. Markdown only.`;
 
 function parseVttToPlainText(vtt) {
   if (!vtt || typeof vtt !== 'string') return '';
@@ -3612,8 +3618,48 @@ function writeMeetingTranscriptionsSent(keys) {
   fs.writeFileSync(MEETING_TRANSCRIPTIONS_SENT_PATH, JSON.stringify({ keys: trimmed, updatedAt: new Date().toISOString() }, null, 2), 'utf8');
 }
 
+function getNotionConfig(cfg = loadConfig()) {
+  const notion = cfg?.notion || {};
+  const token = String(notion.apiKey || process.env.NOTION_API_KEY || '').trim();
+  const parentPageId = String(notion.parentPageId || process.env.NOTION_PARENT_PAGE_ID || '').trim();
+  const parentDatabaseId = String(notion.parentDatabaseId || process.env.NOTION_PARENT_DATABASE_ID || '').trim();
+  const enabled = notion.enabled === true || process.env.NOTION_MINUTES_ENABLED === 'true';
+  return { token, parentPageId, parentDatabaseId, enabled: enabled && !!token && !!(parentPageId || parentDatabaseId) };
+}
+
+function formatMeetingAttendeesForMinutes(ev) {
+  const org = ev.organizer
+    ? (ev.organizer.name ? `${ev.organizer.name}${ev.organizer.address ? ` <${ev.organizer.address}>` : ''}` : (ev.organizer.address || '—'))
+    : '—';
+  const lines = (ev.attendees || []).map((a) => {
+    const who = a.name ? `${a.name}${a.address ? ` <${a.address}>` : ''}` : (a.address || 'Unknown');
+    const bits = [];
+    if (a.type) bits.push(a.type);
+    if (a.response && a.response !== 'none') bits.push(a.response);
+    return bits.length ? `- ${who} (${bits.join(', ')})` : `- ${who}`;
+  });
+  return [`Organizer: ${org}`, ...(lines.length ? lines : ['- (no attendee list on calendar)'])].join('\n');
+}
+
+function wrapMeetingMinutesEmailHtml(title, markdownBody) {
+  const analysis = typeof meetingPrepMarkdownToHtml === 'function'
+    ? meetingPrepMarkdownToHtml(markdownBody)
+    : `<pre>${String(markdownBody || '').replace(/&/g, '&amp;').replace(/</g, '&lt;')}</pre>`;
+  return `<div style="font-family:'Segoe UI',Aptos,Arial,sans-serif;font-size:13px;color:#1a1a1a;max-width:720px;line-height:1.45">
+  <h2 style="margin:0 0 0.4em;font-size:18px">${String(title || 'Meeting minutes').replace(/&/g, '&amp;').replace(/</g, '&lt;')}</h2>
+  <p style="margin:0 0 1em;color:#555">Minutes generated from the Teams transcript (no dial-in). Purpose, attendees, discussion, and action items below.</p>
+  ${analysis}
+</div>`;
+}
+
+/**
+ * After accepted Teams meetings end, pull Graph transcripts (no join required), ask Claude for minutes,
+ * email the CEO, optionally write a Notion page, and optionally ping WhatsApp.
+ */
 async function runMeetingTranscriptions(options = {}) {
+  const cfg = loadConfig();
   const { hoursLookback = MEETING_TRANSCRIPTION_HOURS_LOOKBACK_DEFAULT } = options;
+  const acceptedOnly = options.acceptedOnly !== false && cfg?.briefings?.meetingMinutesAcceptedOnly !== false;
   const companiesCfg = loadCompaniesConfig({ silent: true });
   const creds = companiesCfg?.companies?.[0]?.channels?.teams || companiesCfg?.companies?.[0]?.channels?.calendar;
   const userPrincipalName = creds?.userPrincipalName || companiesCfg?.companies?.[0]?.channels?.email?.adminEmail || getAdminEmail();
@@ -3622,7 +3668,16 @@ async function runMeetingTranscriptions(options = {}) {
   }
   const toEmail = getAdminEmail();
   const toWhatsApp = getAdminWhatsAppNumber();
-  if (!toEmail && !toWhatsApp) throw new Error('Set your email and/or WhatsApp in Config → General.');
+  const notionCfg = getNotionConfig(cfg);
+  if (!toEmail && !toWhatsApp && !notionCfg.enabled) {
+    throw new Error('Set Contact email (required for minutes), and/or WhatsApp, and/or Notion.');
+  }
+  if (!toEmail && (useSendGrid || emailTransporter)) {
+    // Email is the primary delivery channel the CEO asked for.
+  }
+  if (!toEmail) {
+    console.warn('📋 Meeting minutes: Contact email not set — Notion/WhatsApp only if configured');
+  }
 
   const {
     fetchPastCalendarEventsWithOnlineMeeting,
@@ -3630,20 +3685,24 @@ async function runMeetingTranscriptions(options = {}) {
     listMeetingTranscripts,
     getTranscriptContent,
   } = await import('./services/graph-service.js');
+  const { createMeetingMinutesPage } = await import('./services/notion-service.js');
 
   const { events, error: fetchError } = await fetchPastCalendarEventsWithOnlineMeeting(
     creds.tenantId,
     creds.azureAppId,
     creds.clientSecret,
     userPrincipalName,
-    { hoursAgo: hoursLookback }
+    { hoursAgo: hoursLookback, acceptedOnly }
   );
   if (fetchError) throw new Error(`Calendar fetch failed: ${fetchError}`);
-  if (!events?.length) return { processed: 0, sent: 0 };
+  if (!events?.length) return { processed: 0, emailed: 0, whatsapp: 0, notion: 0, skippedNoTranscript: 0 };
 
   let sentKeys = readMeetingTranscriptionsSent();
   let processed = 0;
-  let sent = 0;
+  let emailed = 0;
+  let whatsapp = 0;
+  let notion = 0;
+  let skippedNoTranscript = 0;
   const meetingKey = (ev, onlineMeetingId) => ev.id || onlineMeetingId || ev.joinWebUrl;
 
   for (const ev of events) {
@@ -3657,7 +3716,11 @@ async function runMeetingTranscriptions(options = {}) {
     if (sentKeys.includes(meetingSentKey)) continue;
 
     const { transcripts, error: listErr } = await listMeetingTranscripts(creds.tenantId, creds.azureAppId, creds.clientSecret, userPrincipalName, onlineMeetingId);
-    if (listErr || !transcripts?.length) continue;
+    if (listErr || !transcripts?.length) {
+      // Transcripts often appear a few minutes after the meeting ends — do not mark sent yet.
+      skippedNoTranscript++;
+      continue;
+    }
 
     let usedTranscript = false;
     for (const tr of transcripts) {
@@ -3667,29 +3730,71 @@ async function runMeetingTranscriptions(options = {}) {
       const plainText = parseVttToPlainText(vtt);
       if (plainText.length < 30) continue;
 
-      const query = `Meeting: ${ev.subject}\nDate: ${ev.start} – ${ev.end}\n\nTranscript:\n${plainText.slice(0, 28000)}`;
+      const attendeeBlock = formatMeetingAttendeesForMinutes(ev);
+      const query = [
+        `Meeting title: ${ev.subject}`,
+        `When: ${ev.start} – ${ev.end}`,
+        `Your RSVP / role: ${ev.responseStatus || 'unknown'}`,
+        ev.bodyPreview ? `Invite preview: ${ev.bodyPreview}` : null,
+        `Calendar attendees:\n${attendeeBlock}`,
+        '',
+        'Transcript:',
+        plainText.slice(0, 28000),
+      ].filter(Boolean).join('\n');
+
       let report = '';
       try {
-        report = await askAI(query, '', { systemPrompt: MEETING_TRANSCRIPTION_SYSTEM_PROMPT });
+        report = await askAI(query, '', {
+          systemPrompt: MEETING_MINUTES_SYSTEM_PROMPT,
+          maxTokens: IS_CLOUD ? 8192 : 12288,
+          effort: 'medium',
+          timeoutMs: IS_CLOUD ? 120000 : 600000,
+        });
       } catch (e) {
-        console.warn('Meeting transcription LLM failed:', e.message);
+        console.warn('Meeting minutes LLM failed:', e.message);
         continue;
       }
+      if (!report || report.length < 40) continue;
 
-      const subject = `Chanakya – Meeting summary: ${ev.subject}`;
-      const body = `Meeting: ${ev.subject}\nDate: ${ev.start} – ${ev.end}\n\n${report}`;
+      const subject = `Chanakya – Meeting minutes: ${ev.subject}`;
+      const plainBody = `Meeting: ${ev.subject}\nWhen: ${ev.start} – ${ev.end}\n\n${report}`;
+      const htmlBody = wrapMeetingMinutesEmailHtml(subject, `### ${ev.subject}\n**When:** ${ev.start} – ${ev.end}\n\n${report}`);
 
       if (toEmail && (useSendGrid || emailTransporter)) {
-        await sendEmailReply(toEmail, subject, body);
-        console.log('📧 Chanakya: meeting transcript summary sent by email for', ev.subject);
-        sent++;
+        await sendEmailReply(toEmail, subject, plainBody, { html: htmlBody });
+        console.log('📧 Chanakya: meeting minutes emailed for', ev.subject);
+        emailed++;
       }
-      if (toWhatsApp && twilioClient) {
-        const msg = body.length > 1400 ? body.slice(0, 1380) + '\n\n… Full summary in email.' : body;
+
+      let notionUrl = null;
+      if (notionCfg.enabled) {
+        const notionResult = await createMeetingMinutesPage({
+          token: notionCfg.token,
+          parentPageId: notionCfg.parentPageId,
+          parentDatabaseId: notionCfg.parentDatabaseId,
+          title: `Minutes — ${ev.subject}`.slice(0, 180),
+          markdown: `**When:** ${ev.start} – ${ev.end}\n\n${report}`,
+          dateIso: ev.end || ev.start,
+        });
+        if (notionResult.ok) {
+          notion++;
+          notionUrl = notionResult.url;
+          console.log('📓 Chanakya: meeting minutes written to Notion for', ev.subject, notionUrl || '');
+        } else {
+          console.warn('📓 Notion minutes failed:', notionResult.error);
+        }
+      }
+
+      if (toWhatsApp && twilioClient && cfg?.briefings?.meetingMinutesWhatsApp !== false) {
+        const head = `📋 Meeting minutes: ${ev.subject}\nWhen: ${ev.start} – ${ev.end}`;
+        const notionLine = notionUrl ? `\nNotion: ${notionUrl}` : '';
+        const emailLine = toEmail ? `\nFull minutes emailed to ${toEmail}.` : '';
+        // Keep WhatsApp short — full minutes are in email/Notion.
+        const msg = `${head}${emailLine}${notionLine}`;
         try {
           await sendWhatsApp(msg, false, `whatsapp:${String(toWhatsApp).replace(/^\+/, '').replace(/^whatsapp:/i, '')}`);
-          console.log('📱 Chanakya: meeting transcript summary sent by WhatsApp for', ev.subject);
-          sent++;
+          console.log('📱 Chanakya: meeting minutes WhatsApp notice for', ev.subject);
+          whatsapp++;
         } catch (_) {}
       }
 
@@ -3700,21 +3805,49 @@ async function runMeetingTranscriptions(options = {}) {
       break;
     }
     if (!usedTranscript) {
+      // Had transcript entries but none usable — avoid infinite retries.
       sentKeys = [...sentKeys, meetingSentKey];
       writeMeetingTranscriptionsSent(sentKeys);
+      skippedNoTranscript++;
     }
   }
 
-  return { processed, sent };
+  return { processed, emailed, whatsapp, notion, skippedNoTranscript, sent: emailed + whatsapp };
 }
 
 app.post('/api/meeting-transcription/run', express.json(), async (req, res) => {
   try {
     const hoursLookback = Math.min(24, Math.max(1, parseInt(req.body?.hoursLookback, 10) || MEETING_TRANSCRIPTION_HOURS_LOOKBACK_DEFAULT));
     const result = await runMeetingTranscriptions({ hoursLookback });
-    res.json({ success: true, processed: result.processed, sent: result.sent, message: `Processed ${result.processed} transcript(s), sent ${result.sent} summary (email/WhatsApp).` });
+    const parts = [
+      `Processed ${result.processed} meeting(s)`,
+      result.emailed ? `emailed ${result.emailed}` : null,
+      result.notion ? `Notion ${result.notion}` : null,
+      result.whatsapp ? `WhatsApp ${result.whatsapp}` : null,
+      result.skippedNoTranscript ? `${result.skippedNoTranscript} waiting for Teams transcript` : null,
+    ].filter(Boolean);
+    res.json({
+      success: true,
+      ...result,
+      message: parts.join(' · ') + '.',
+    });
   } catch (e) {
-    console.error('Meeting transcription error:', e.message);
+    console.error('Meeting minutes error:', e.message);
+    res.status(500).json({ success: false, error: e.message });
+  }
+});
+
+app.post('/api/notion/test', express.json(), async (req, res) => {
+  try {
+    const cfg = loadConfig();
+    const body = req.body || {};
+    const token = String(body.apiKey || cfg?.notion?.apiKey || process.env.NOTION_API_KEY || '').trim();
+    const parentPageId = String(body.parentPageId || cfg?.notion?.parentPageId || process.env.NOTION_PARENT_PAGE_ID || '').trim();
+    const parentDatabaseId = String(body.parentDatabaseId || cfg?.notion?.parentDatabaseId || process.env.NOTION_PARENT_DATABASE_ID || '').trim();
+    const { probeNotionAccess } = await import('./services/notion-service.js');
+    const result = await probeNotionAccess(token, parentPageId, parentDatabaseId);
+    res.json({ success: !!result.ok, ...result });
+  } catch (e) {
     res.status(500).json({ success: false, error: e.message });
   }
 });
@@ -5298,6 +5431,8 @@ app.get('/api/config', (req, res) => {
       meetingPrepTimezone: cfg?.briefings?.meetingPrepTimezone || process.env.MEETING_PREP_TIMEZONE || 'Eastern Standard Time',
       meetingTranscriptionEnabled: cfg?.briefings?.meetingTranscriptionEnabled === true,
       meetingTranscriptionHoursLookback: Math.min(24, Math.max(1, parseInt(cfg?.briefings?.meetingTranscriptionHoursLookback, 10) || MEETING_TRANSCRIPTION_HOURS_LOOKBACK_DEFAULT)),
+      meetingMinutesAcceptedOnly: cfg?.briefings?.meetingMinutesAcceptedOnly !== false,
+      meetingMinutesWhatsApp: cfg?.briefings?.meetingMinutesWhatsApp !== false,
       weeklyReviewEnabled: cfg?.briefings?.weeklyReviewEnabled === true,
       weeklyReviewDay: typeof cfg?.briefings?.weeklyReviewDay === 'number' ? cfg.briefings.weeklyReviewDay : (cfg?.briefings?.weeklyReviewDay != null ? parseInt(cfg.briefings.weeklyReviewDay, 10) : 0),
       weeklyReviewTime: cfg?.briefings?.weeklyReviewTime ?? '18:00',
@@ -5357,6 +5492,18 @@ app.get('/api/config', (req, res) => {
       alertWhatsApp: cfg?.chiefOfStaff?.alertWhatsApp !== false,
       autoRemediate: cfg?.chiefOfStaff?.autoRemediate !== false,
     },
+    notion: (() => {
+      const token = String(cfg?.notion?.apiKey || process.env.NOTION_API_KEY || '').trim();
+      const fromEnv = !!String(process.env.NOTION_API_KEY || '').trim();
+      return {
+        enabled: cfg?.notion?.enabled === true,
+        apiKey: token ? '••••••••' : '',
+        apiKeyConfigured: !!token,
+        apiKeyFromEnv: fromEnv && !String(cfg?.notion?.apiKey || '').trim(),
+        parentPageId: cfg?.notion?.parentPageId || process.env.NOTION_PARENT_PAGE_ID || '',
+        parentDatabaseId: cfg?.notion?.parentDatabaseId || process.env.NOTION_PARENT_DATABASE_ID || '',
+      };
+    })(),
   });
 });
 
@@ -5424,6 +5571,22 @@ app.post('/api/config', express.json(), (req, res) => {
       delete incoming.starkNavigator.alphaVantageConfigured;
       delete incoming.starkNavigator.alphaVantageFromEnv;
       delete incoming.starkNavigator.clearAlphaVantageApiKey;
+    }
+    if (incoming.notion) {
+      const prevNotion = cfg?.notion || {};
+      const incomingKey = String(incoming.notion.apiKey || '').trim();
+      if (!incomingKey || incomingKey === '••••••••') {
+        if (incoming.notion.clearApiKey === true) {
+          incoming.notion.apiKey = '';
+        } else {
+          incoming.notion.apiKey = prevNotion.apiKey || '';
+        }
+      } else {
+        incoming.notion.apiKey = incomingKey;
+      }
+      delete incoming.notion.apiKeyConfigured;
+      delete incoming.notion.apiKeyFromEnv;
+      delete incoming.notion.clearApiKey;
     }
     fs.writeFileSync(CONFIG_PATH, JSON.stringify(incoming, null, 2), 'utf8');
     console.log('📝 Configuration saved to', CONFIG_PATH);
@@ -9332,7 +9495,7 @@ function startMonitoring(boundPort) {
         console.warn('Meeting transcription cron error:', e.message);
       }
     });
-    console.log('📋 Meeting transcription: will process transcripts every 30 min (lookback', hoursLookback, 'h)');
+    console.log('📋 Meeting minutes: Teams transcripts → Claude minutes → email (+ Notion if configured); every 30 min; lookback', hoursLookback, 'h');
   }
 
   // Henry hard-to-get restaurant alerts: every minute, at open time ET send alert so user can book immediately
