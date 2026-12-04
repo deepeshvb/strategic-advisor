@@ -1,5 +1,5 @@
 /** Version marker - bump to verify new code is deployed */
-const BACKEND_VERSION = '2026-12-04-briefing-stable-roster';
+const BACKEND_VERSION = '2026-12-04-briefing-delta-not-roster';
 
 /** Effective cloud briefing Graph caps (safe to expose on /health — not secrets). */
 function getCloudBriefingCaps() {
@@ -103,51 +103,59 @@ try {
 }
 const CONFIG_PATH = path.join(DATA_DIR, 'config.json');
 const COMPANIES_CONFIG_PATH = path.join(DATA_DIR, 'companies-config.json');
-const BRIEFING_ROSTER_PATH = path.join(DATA_DIR, 'briefing-roster.json');
+const BRIEFING_MEMORY_PATH = path.join(DATA_DIR, 'briefing-memory.json');
 const HENRY_ITEMS_PATH = path.join(DATA_DIR, 'henry-items.json');
 const HENRY_PRICE_MONITOR_PATH = path.join(DATA_DIR, 'henry-price-monitor.json');
 const HENRY_RESTAURANT_ALERTS_PATH = path.join(DATA_DIR, 'henry-restaurant-alerts.json');
 const BEER_MULE_STATE_PATH = path.join(DATA_DIR, 'beer-mule-state.json');
 
-/** Persisted set of mailboxes/Teams/calendar users from the last successful full briefing scan. */
-function loadBriefingRoster() {
+/** What the last brief already covered — used so the next brief leads with NEW items only. Full mailbox scan still runs every time. */
+function briefingItemKey(item = {}) {
+  const type = String(item.type || 'mail').toLowerCase();
+  const subject = String(item.s || item.subject || '').toLowerCase().replace(/\s+/g, ' ').trim().slice(0, 120);
+  const from = String(item.f || item.from || item.org || '').toLowerCase().trim().slice(0, 80);
+  const mb = String(item.mb || item.mailbox || '').toLowerCase().trim().slice(0, 80);
+  return `${type}|${subject}|${from}|${mb}`;
+}
+
+function loadBriefingMemory() {
   try {
-    if (!fs.existsSync(BRIEFING_ROSTER_PATH)) return null;
-    const raw = JSON.parse(fs.readFileSync(BRIEFING_ROSTER_PATH, 'utf8'));
-    const mailboxes = [...new Set((raw?.mailboxes || []).map((e) => String(e || '').toLowerCase().trim()).filter((e) => e.includes('@')))];
-    if (mailboxes.length < 5) return null;
+    if (!fs.existsSync(BRIEFING_MEMORY_PATH)) return null;
+    const raw = JSON.parse(fs.readFileSync(BRIEFING_MEMORY_PATH, 'utf8'));
+    const coveredKeys = [...new Set((raw?.coveredKeys || []).map((k) => String(k || '').toLowerCase().trim()).filter(Boolean))];
     return {
-      mailboxes,
-      teamsUsers: [...new Set((raw?.teamsUsers || []).map((e) => String(e || '').toLowerCase().trim()).filter((e) => e.includes('@')))],
-      calendarUsers: [...new Set((raw?.calendarUsers || []).map((e) => String(e || '').toLowerCase().trim()).filter((e) => e.includes('@')))],
       lastBriefingAt: raw?.lastBriefingAt || null,
       updatedAt: raw?.updatedAt || null,
-      mailboxCount: mailboxes.length,
+      coveredKeys,
+      coveredCount: coveredKeys.length,
+      lastScope: raw?.lastScope || null,
     };
   } catch (e) {
-    console.warn('Briefing roster load failed:', e.message);
+    console.warn('Briefing memory load failed:', e.message);
     return null;
   }
 }
 
-function saveBriefingRoster(partial) {
+function saveBriefingMemory({ coveredKeys = [], lastScope = null, lastBriefingAt = null } = {}) {
   try {
-    const prev = loadBriefingRoster() || {};
-    const mailboxes = [...new Set((partial.mailboxes || prev.mailboxes || []).map((e) => String(e || '').toLowerCase().trim()).filter((e) => e.includes('@')))];
-    if (mailboxes.length < 5) return null;
+    const prev = loadBriefingMemory();
+    const merged = [...new Set([
+      ...coveredKeys.map((k) => String(k || '').toLowerCase().trim()).filter(Boolean),
+      // Keep a rolling window of prior keys so multi-day repeats stay suppressed
+      ...((prev?.coveredKeys || []).slice(0, 400)),
+    ])].slice(0, 800);
     const payload = {
-      version: 1,
+      version: 2,
       updatedAt: new Date().toISOString(),
-      lastBriefingAt: partial.lastBriefingAt || new Date().toISOString(),
-      mailboxes,
-      teamsUsers: [...new Set((partial.teamsUsers || prev.teamsUsers || []).map((e) => String(e || '').toLowerCase().trim()).filter((e) => e.includes('@')))],
-      calendarUsers: [...new Set((partial.calendarUsers || prev.calendarUsers || []).map((e) => String(e || '').toLowerCase().trim()).filter((e) => e.includes('@')))],
+      lastBriefingAt: lastBriefingAt || new Date().toISOString(),
+      coveredKeys: merged,
+      lastScope: lastScope || prev?.lastScope || null,
     };
-    fs.writeFileSync(BRIEFING_ROSTER_PATH, JSON.stringify(payload, null, 2), 'utf8');
-    console.log(`💾 Briefing roster saved: ${payload.mailboxes.length} mailboxes, ${payload.teamsUsers.length} Teams users, ${payload.calendarUsers.length} calendar users`);
+    fs.writeFileSync(BRIEFING_MEMORY_PATH, JSON.stringify(payload, null, 2), 'utf8');
+    console.log(`💾 Briefing memory saved: ${merged.length} covered keys (delta briefs will skip repeats)`);
     return payload;
   } catch (e) {
-    console.warn('Briefing roster save failed:', e.message);
+    console.warn('Briefing memory save failed:', e.message);
     return null;
   }
 }
@@ -447,6 +455,10 @@ function packJsonWithinBudget(items, budget, limit = 9999) {
  */
 function buildBalancedBriefingContext(channelData, opts = {}) {
   const ctxLimit = opts.ctxLimit || 70000;
+  const previousCovered = new Set(
+    (opts.previousCoveredKeys || []).map((k) => String(k || '').toLowerCase().trim()).filter(Boolean)
+  );
+  const lastBriefingAt = opts.lastBriefingAt || null;
   const ceoEmailsLower = (opts.ceoEmails || [])
     .map((e) => String(e || '').toLowerCase().trim())
     .filter(Boolean);
@@ -579,23 +591,53 @@ function buildBalancedBriefingContext(channelData, opts = {}) {
   }
   notCopiedHighlights.sort((a, b) => new Date(b.r || 0) - new Date(a.r || 0));
 
+  // Delta vs prior brief: still SCAN everything; mark what was already covered so the model leads with NEW.
+  const annotateDelta = (item, type) => {
+    const key = briefingItemKey({ ...item, type });
+    const alreadyBriefed = previousCovered.has(key);
+    return { ...item, alreadyBriefed, _key: key };
+  };
+  const notCopiedAnnotated = notCopiedHighlights.map((h) => annotateDelta(h, 'mail'));
+  const notCopiedNew = notCopiedAnnotated.filter((h) => !h.alreadyBriefed);
+  const notCopiedOld = notCopiedAnnotated.filter((h) => h.alreadyBriefed);
+  const notCopiedOrdered = [...notCopiedNew, ...notCopiedOld];
+
+  const teamsAnnotated = teamsMsgs.map((t) => annotateDelta({ ...t, s: t.p, f: t.from }, 'teams'));
+  const teamsOrdered = [
+    ...teamsAnnotated.filter((t) => !t.alreadyBriefed),
+    ...teamsAnnotated.filter((t) => t.alreadyBriefed),
+  ];
+  const calAnnotated = calendarEvents.map((e) => annotateDelta({ ...e, s: e.s, f: e.org }, 'cal'));
+  const calOrdered = [
+    ...calAnnotated.filter((e) => e.when === 'today' && !e.alreadyBriefed),
+    ...calAnnotated.filter((e) => e.when === 'today' && e.alreadyBriefed),
+    ...calAnnotated.filter((e) => e.when !== 'today' && !e.alreadyBriefed),
+    ...calAnnotated.filter((e) => e.when !== 'today' && e.alreadyBriefed),
+  ];
+
   const rosterLine = `[BRIEFING SCOPE]
-mailboxesScanned=${uniqueMailboxes.length} (Graph pull). employeeMailboxes=${otherBuckets.length}.
-notCopiedInScan=${notCopiedHighlights.length}. teamsInScan=${teamsMsgs.length}. calendarInScan=${calendarEvents.length}${calendarUsersScanned ? ` (from ~${calendarUsersScanned} employee calendars)` : ''}.
-IMPORTANT: mailboxesScanned is the real coverage. If employeeDigests has fewer rows, that is prompt packing — still use notCopiedHighlights (drawn from the FULL scan) and do NOT say the Graph scan stopped early.
-Cover the WHOLE company — not-copied employee mail, Teams, and meetings employees attend. Lead with concerns/sentiment on ceoCopied=false items.`;
+mailboxesScanned=${uniqueMailboxes.length} (FULL Graph pull every run). employeeMailboxes=${otherBuckets.length}.
+notCopiedInScan=${notCopiedHighlights.length} (newSinceLastBrief=${notCopiedNew.length}, alreadyBriefed=${notCopiedOld.length}).
+teamsInScan=${teamsMsgs.length}. calendarInScan=${calendarEvents.length}${calendarUsersScanned ? ` (from ~${calendarUsersScanned} employee calendars)` : ''}.
+lastBriefingAt=${lastBriefingAt || 'none'}.
+DELTA RULE: Lead with items where alreadyBriefed=false (not covered in the previous brief). Do NOT rehash alreadyBriefed=true items unless status clearly changed. Still scan/consider the full company — this is content delta, not a smaller mailbox set.
+IMPORTANT: mailboxesScanned is the real coverage. If employeeDigests has fewer rows, that is prompt packing — still use notCopiedHighlights (drawn from the FULL scan).`;
 
   let remaining = Math.max(12000, ctxLimit - rosterLine.length - 600);
 
   // Separate Teams vs calendar budgets so calendar is never starved by Teams.
   const teamsBudget = Math.min(28000, Math.floor(remaining * 0.18));
   const calBudget = Math.min(32000, Math.floor(remaining * 0.22));
-  const teamsPack = packJsonWithinBudget(teamsMsgs, teamsBudget, 100);
-  const calOrdered = [
-    ...calendarEvents.filter((e) => e.when === 'today'),
-    ...calendarEvents.filter((e) => e.when !== 'today'),
-  ];
-  const calPack = packJsonWithinBudget(calOrdered, calBudget, 80);
+  const teamsPack = packJsonWithinBudget(
+    teamsOrdered.map(({ _key, ...rest }) => rest),
+    teamsBudget,
+    100
+  );
+  const calPack = packJsonWithinBudget(
+    calOrdered.map(({ _key, ...rest }) => rest),
+    calBudget,
+    80
+  );
   remaining -= teamsPack.used + calPack.used;
 
   const ceoBudget = Math.min(Math.floor(remaining * 0.15), 18000);
@@ -625,7 +667,11 @@ Cover the WHOLE company — not-copied employee mail, Teams, and meetings employ
     ceoUsed += piece.length + 1;
   }
 
-  const highlightPack = packJsonWithinBudget(notCopiedHighlights, highlightBudget, 220);
+  const highlightPack = packJsonWithinBudget(
+    notCopiedOrdered.map(({ _key, ...rest }) => rest),
+    highlightBudget,
+    220
+  );
 
   // Thin digest for EVERY employee mailbox so the prompt is not alphabet-truncated.
   const digests = otherBuckets.map((b) => {
@@ -653,21 +699,30 @@ Cover the WHOLE company — not-copied employee mail, Teams, and meetings employ
     employeeMailboxesScanned: otherBuckets.length,
     employeeDigestsInPrompt: digestPack.items.length,
     notCopiedInScan: notCopiedHighlights.length,
+    notCopiedNewInScan: notCopiedNew.length,
+    notCopiedAlreadyBriefedInScan: notCopiedOld.length,
     notCopiedHighlightsInPrompt: highlightPack.items.length,
     teamsInScan: teamsMsgs.length,
     teamsInPrompt: teamsPack.items.length,
     calendarInScan: calendarEvents.length,
     calendarInPrompt: calPack.items.length,
+    lastBriefingAt: lastBriefingAt || null,
     coverageNote:
       digestPack.items.length < otherBuckets.length
-        ? `Prompt includes ${digestPack.items.length}/${otherBuckets.length} employee digests; notCopiedHighlights still sample the FULL scan (${notCopiedHighlights.length} not-copied).`
-        : `Prompt includes digests for all ${otherBuckets.length} employee mailboxes from the Graph scan.`,
+        ? `Prompt includes ${digestPack.items.length}/${otherBuckets.length} employee digests; notCopiedHighlights still sample the FULL scan (${notCopiedHighlights.length} not-copied, ${notCopiedNew.length} new vs last brief).`
+        : `Full Graph scan of ${otherBuckets.length} employee mailboxes. Lead with alreadyBriefed=false items (${notCopiedNew.length} new not-copied).`,
     notCopiedHighlights: highlightPack.items,
     employeeDigests: digestPack.items,
     ceoMailboxes: packedCeo,
     teams: teamsPack.items,
     calendar: calPack.items,
   };
+
+  const coveredKeysThisPack = [
+    ...highlightPack.items.map((h) => briefingItemKey({ ...h, type: 'mail' })),
+    ...teamsPack.items.map((t) => briefingItemKey({ ...t, s: t.p, f: t.from, type: 'teams' })),
+    ...calPack.items.map((e) => briefingItemKey({ ...e, s: e.s, f: e.org, type: 'cal' })),
+  ];
 
   let jsonStr = JSON.stringify(payload);
   // Trim highlights first if over limit, then digests (never drop coverageNote / counts).
@@ -697,7 +752,7 @@ Cover the WHOLE company — not-copied employee mail, Teams, and meetings employ
   console.log(
     `📊 Briefing context pack: scanned ${uniqueMailboxes.length} mailboxes, ` +
     `digests ${payload.employeeDigestsInPrompt}/${otherBuckets.length}, ` +
-    `notCopied highlights ${payload.notCopiedHighlightsInPrompt}/${notCopiedHighlights.length}, ` +
+    `notCopied ${payload.notCopiedHighlightsInPrompt}/${notCopiedHighlights.length} (${notCopiedNew.length} new), ` +
     `CEO rows ${packedCeo.length}, teams ${payload.teamsInPrompt}, calendar ${payload.calendarInPrompt}, ` +
     `${contextStr.length} chars`
   );
@@ -708,6 +763,13 @@ Cover the WHOLE company — not-copied employee mail, Teams, and meetings employ
     totalTeams: teamsMsgs.length,
     packedEmployeeMailboxes: payload.employeeDigestsInPrompt,
     notCopiedTotal: notCopiedHighlights.length,
+    notCopiedNew: notCopiedNew.length,
+    coveredKeysThisPack,
+    lastScope: {
+      mailboxesScanned: uniqueMailboxes.length,
+      employeeMailboxes: otherBuckets.length,
+      notCopied: notCopiedHighlights.length,
+    },
   };
 }
 
@@ -754,16 +816,28 @@ async function generateLiveBriefingHtml(mode, opts = {}) {
         'deepesh.vellore@jerseytechpartners.com',
       ].filter(Boolean);
       const ctxLimit = IS_CLOUD ? getCloudBriefingCaps().ctxChars : 120000;
-      const packed = buildBalancedBriefingContext(channelData, { ctxLimit, ceoEmails });
+      const memory = loadBriefingMemory();
+      const packed = buildBalancedBriefingContext(channelData, {
+        ctxLimit,
+        ceoEmails,
+        previousCoveredKeys: memory?.coveredKeys || [],
+        lastBriefingAt: memory?.lastBriefingAt || null,
+      });
       contextStr = packed.contextStr;
+      // Stash for save after a successful HTML brief
+      generateLiveBriefingHtml._lastPackMeta = {
+        coveredKeysThisPack: packed.coveredKeysThisPack || [],
+        lastScope: packed.lastScope || null,
+      };
       const uniqueMailboxes = packed.uniqueMailboxes;
       const totalMessages = packed.totalMessages;
       const totalTeams = packed.totalTeams;
-      console.log(`Live briefing: using channel data for ${channelData.companies.length} company/companies (${contextStr.length} chars) — ${uniqueMailboxes.length} mailboxes, ${totalMessages} emails, ${totalTeams} Teams messages, ${packed.packedEmployeeMailboxes} employee mailboxes in prompt, ${packed.notCopiedTotal} not-copied`);
+      console.log(`Live briefing: using channel data for ${channelData.companies.length} company/companies (${contextStr.length} chars) — ${uniqueMailboxes.length} mailboxes, ${totalMessages} emails, ${totalTeams} Teams messages, ${packed.packedEmployeeMailboxes} employee mailboxes in prompt, ${packed.notCopiedTotal} not-copied (${packed.notCopiedNew || 0} new vs last brief)`);
       if (totalMessages === 0 && totalTeams === 0) {
         contextStr = `[The following JSON is the live fetch result. It has ZERO emails and ZERO Teams messages. Tell the CEO: "Live data was fetched from your configured channels but no emails or Teams messages were returned. This may be due to permissions, date range, or the mailboxes being empty. Check Azure app permissions (Mail.Read, etc.) and admin consent."]\n\n` + contextStr;
       }
     } else {
+      generateLiveBriefingHtml._lastPackMeta = null;
       const reason = channelData?._fetchTimeout ? 'fetch timed out' : channelData?._error || channelData?._note || 'no channels configured';
       console.warn('Live briefing: no channel data —', reason, '— cannot summarize emails/chats. Check Azure credentials and companies-config.');
       const timeoutHint = reason && String(reason).toLowerCase().includes('timeout')
@@ -773,21 +847,18 @@ async function generateLiveBriefingHtml(mode, opts = {}) {
     }
     const companyWideFocus = `CRITICAL: This is a COMPANY-WIDE briefing across employee mailboxes (monitorAllUserMailboxes), Teams channels, and employee calendars — not a CEO-inbox-only digest.
 JSON fields:
-- mailboxesScanned / employeeMailboxesScanned = real Graph coverage (authoritative)
-- notCopiedHighlights[] = CEO-not-copied threads sampled from the FULL scan (fields: mb, s=subject, f=from, p=preview, u=unread)
-- employeeDigests[] = one thin row per employee mailbox (mb, nc=notCopiedCount, top=subjects)
-- ceoMailboxes[] / teams[] / calendar[] = supporting detail (calendar att/whos = attendees/source users)
-State scope as mailboxesScanned (NOT "only N employee mailboxes in the prompt"). If employeeDigestsInPrompt < employeeMailboxesScanned, say prompt packing trimmed digests — do NOT claim the Graph scan capped early when mailboxesScanned is high.
-Messages include BOTH read and unread (field u / isRead) — do not ignore read items.
-REQUIRED — Not-copied: lead with notCopiedHighlights (risk, attrition, payroll, client, blocked work, negative tone).
-REQUIRED — Meetings: use calendar[] (att/whos) for meetings employees are in today/near-term.
-REQUIRED — Teams: summarize teams[] when teamsInPrompt > 0.
-Also cover CEO decisions, unread risk, Presidio/Amex GBT/hiring/ops. Sentiment only when wording supports it.
+- mailboxesScanned / employeeMailboxesScanned = real Graph coverage (FULL scan every run)
+- notCopiedHighlights[] = CEO-not-copied threads (alreadyBriefed=true means covered in a prior brief)
+- employeeDigests[] / ceoMailboxes[] / teams[] / calendar[] = supporting detail
+DELTA BRIEF: Prioritize alreadyBriefed=false. Do not repeat the previous brief. Only mention alreadyBriefed=true items if there is a clear status change. If almost everything is alreadyBriefed, say so briefly and focus on any net-new risk.
+State scope as mailboxesScanned. Messages include BOTH read and unread.
+REQUIRED — Not-copied NEW items first (risk, attrition, payroll, client, blocked work, negative tone).
+REQUIRED — Meetings employees are in today/near-term; Teams when present.
 If notCopiedHighlights is empty AND employeeDigests is empty, say company-wide visibility failed; do not invent threads.`;
     const noHallucination = `STRICT: Only mention people, email addresses, subjects, and message content that appear EXACTLY in the JSON data below. Field shortcuts: s=subject, f=from, p=preview, mb=mailbox, nc=notCopiedCount. Do NOT invent names/emails/threads. Sentiment must be grounded in wording in the data.`;
     const instruction = isMorning
-      ? `Using the live data below (recent emails, Teams, and employee calendars across monitored mailboxes), produce a concise START-OF-DAY briefing for the CEO. ${noHallucination} ${companyWideFocus} Lead with concerns and not-copied items, then meetings employees are in, then decisions needed, then awareness. Output valid HTML only (no markdown): use <h3>, <ul>, <li>, <p>, <strong>. Keep it scannable and actionable.`
-      : `Using the live data below (emails, Teams, and employee calendars across monitored mailboxes), produce a concise END-OF-DAY summary for the CEO. ${noHallucination} ${companyWideFocus} Lead with concerns and not-copied items, then meetings that happened/are upcoming, then follow-ups for tomorrow. Output valid HTML only (no markdown): use <h3>, <ul>, <li>, <p>, <strong>. Keep it scannable.`;
+      ? `Using the live data below (recent emails, Teams, and employee calendars across monitored mailboxes), produce a concise START-OF-DAY briefing for the CEO. ${noHallucination} ${companyWideFocus} Lead with NEW concerns and not-copied items, then meetings, then decisions. Output valid HTML only (no markdown): use <h3>, <ul>, <li>, <p>, <strong>. Keep it scannable and actionable.`
+      : `Using the live data below (emails, Teams, and employee calendars across monitored mailboxes), produce a concise END-OF-DAY summary for the CEO. ${noHallucination} ${companyWideFocus} Lead with NEW concerns and not-copied items, then meetings, then follow-ups. Output valid HTML only (no markdown): use <h3>, <ul>, <li>, <p>, <strong>. Keep it scannable.`;
     let response = await askAI(instruction, contextStr);
     let raw = (response || '').trim();
     let html = raw.replace(/^```html?\s*/i, '').replace(/\s*```\s*$/i, '').trim();
@@ -806,6 +877,15 @@ If notCopiedHighlights is empty AND employeeDigests is empty, say company-wide v
         console.warn('Live briefing: AI returned no content or "null", using fallback');
         return null;
       }
+    }
+    // Remember what this brief covered so the next run can lead with NEW items (full scan still happens).
+    const packMeta = generateLiveBriefingHtml._lastPackMeta;
+    if (packMeta?.coveredKeysThisPack?.length) {
+      saveBriefingMemory({
+        coveredKeys: packMeta.coveredKeysThisPack,
+        lastScope: packMeta.lastScope,
+        lastBriefingAt: new Date().toISOString(),
+      });
     }
     const htmlBlock = `<div class="live-briefing">${html}</div>`;
 
@@ -1643,34 +1723,15 @@ async function fetchAllChannelDataForContext(employeeNameOrNames = null, options
         const cfgMsg = parseInt(emailCfg.messagesPerUser, 10);
         messagesPerUser = Math.min(500, cfgMsg && cfgMsg > 0 ? Math.max(cfgMsg, 35) : (comprehensive ? 50 : 40));
       }
-      // Locked roster from prior successful full briefing — subsequent runs only re-check these mailboxes.
-      const forceRosterRefresh = process.env.CLOUD_BRIEFING_REFRESH_ROSTER === '1' || process.env.CLOUD_BRIEFING_REFRESH_ROSTER === 'true';
-      const briefingRoster = briefingMode && !forceRosterRefresh ? loadBriefingRoster() : null;
-      let briefingReceivedSince = receivedSince;
       if (briefingMode) {
-        // Briefings aim for full active-company coverage; ignore the UI maxUsers=100 default.
-        // On cloud, CLOUD_BRIEFING_MAX_USERS is the authority (Starter ~120; raise + upgrade RAM for full tenant).
+        // Always full-tenant discovery (not a locked subset). Content delta vs prior brief is handled in the prompt pack.
         const briefingTarget = cloudCaps?.maxUsers
           || Math.min(500, Math.max(maxUsers, parseInt(process.env.BRIEFING_MAX_USERS, 10) || 250));
         maxUsers = Math.min(500, briefingTarget);
         if (cloudCaps?.messagesPerUser) messagesPerUser = cloudCaps.messagesPerUser;
-        if (briefingRoster?.mailboxes?.length) {
-          maxUsers = Math.min(500, Math.max(maxUsers, briefingRoster.mailboxes.length));
-          // Window since last briefing (12h overlap) so we catch activity without unread-only bias.
-          // Still pulls BOTH read and unread in that window (Graph has no isRead filter).
-          const lastAt = briefingRoster.lastBriefingAt ? new Date(briefingRoster.lastBriefingAt).getTime() : 0;
-          const overlapMs = 12 * 60 * 60 * 1000;
-          const minWindowMs = 2 * 24 * 60 * 60 * 1000; // at least last 2 days
-          const sinceMs = lastAt > 0
-            ? Math.min(lastAt - overlapMs, Date.now() - minWindowMs)
-            : Date.now() - minWindowMs;
-          briefingReceivedSince = new Date(Math.max(0, sinceMs)).toISOString();
-          // Enough headroom for busy inboxes in the window (read + unread + sent).
-          messagesPerUser = Math.min(40, Math.max(messagesPerUser, 20));
-          console.log(`📊 Briefing roster mode: ${briefingRoster.mailboxes.length} locked mailboxes × ${messagesPerUser} msgs (read+unread) since ${briefingReceivedSince}`);
-        } else {
-          console.log(`📊 Briefing Graph target: ${maxUsers} users × ${messagesPerUser} msgs (full directory discovery; config maxUsers was ${emailCfg.maxUsers || 100})`);
-        }
+        // Pull both read + unread (Graph has no isRead filter). Slightly deeper per mailbox for briefings.
+        messagesPerUser = Math.min(25, Math.max(messagesPerUser, 8));
+        console.log(`📊 Briefing Graph target: ${maxUsers} users × ${messagesPerUser} msgs (FULL directory each run; read+unread; config maxUsers was ${emailCfg.maxUsers || 100})`);
       } else if (cloudCaps) {
         maxUsers = Math.min(maxUsers, cloudCaps.maxUsers);
         messagesPerUser = Math.min(messagesPerUser, cloudCaps.messagesPerUser);
@@ -1699,16 +1760,9 @@ async function fetchAllChannelDataForContext(employeeNameOrNames = null, options
               seenTenants.add(tenantKey);
               const cCeo = company.channels?.email?.adminEmail || company.channels?.teams?.userPrincipalName;
               const cPrio = [cCeo, ...employeeNames].filter(Boolean);
-              const mailSince = briefingMode ? briefingReceivedSince : receivedSince;
-              const rosterOpts = briefingRoster?.mailboxes?.length
-                ? { restrictToUserEmails: briefingRoster.mailboxes }
-                : {};
-              const ceoOpts = {
-                ...(employeeNames.length && receivedSince ? { receivedSince } : {}),
-                ...(briefingMode && mailSince ? { receivedSince: mailSince } : {}),
-              };
+              const ceoOpts = employeeNames.length && receivedSince ? { receivedSince } : {};
               const [allUsersResult, ceoResult] = await Promise.all([
-                fetchMailFromAllUsers(cCreds.tenantId, cCreds.azureAppId, cCreds.clientSecret, maxUsers, messagesPerUser, cPrio, mailSince, rosterOpts),
+                fetchMailFromAllUsers(cCreds.tenantId, cCreds.azureAppId, cCreds.clientSecret, maxUsers, messagesPerUser, cPrio, receivedSince),
                 cCeo && typeof fetchMailInboxAndSentForUser === 'function'
                   ? fetchMailInboxAndSentForUser(cCreds.tenantId, cCreds.azureAppId, cCreds.clientSecret, cCeo, ceoMsgs, ceoOpts)
                   : Promise.resolve({ byUser: [], error: null }),
@@ -1840,17 +1894,6 @@ async function fetchAllChannelDataForContext(employeeNameOrNames = null, options
             const ceoKey = String(ceoUpn || ceoEmail || '').toLowerCase();
             const employeeUpns = [];
             const seenUpn = new Set();
-            // Prefer locked Teams/calendar roster when present so we re-check the same people.
-            const rosterSeed = [
-              ...(briefingRoster?.teamsUsers || []),
-              ...(briefingRoster?.calendarUsers || []),
-            ];
-            for (const upn of rosterSeed) {
-              const key = String(upn || '').toLowerCase().trim();
-              if (!key.includes('@') || key === ceoKey || seenUpn.has(key)) continue;
-              seenUpn.add(key);
-              employeeUpns.push(upn);
-            }
             for (const u of email.byUser) {
               const upn = String(u.userPrincipalName || u.userEmail || '').trim();
               const key = upn.toLowerCase();
@@ -1860,10 +1903,7 @@ async function fetchAllChannelDataForContext(employeeNameOrNames = null, options
             }
 
             if (ch.teams?.enabled && employeeUpns.length) {
-              const teamsTargets = (briefingRoster?.teamsUsers?.length
-                ? briefingRoster.teamsUsers.filter((u) => u !== ceoKey)
-                : employeeUpns
-              ).slice(0, teamsLimit);
+              const teamsTargets = employeeUpns.slice(0, teamsLimit);
               const otherTeams = await runPool(teamsTargets, concurrency, (upn) =>
                 fetchTeamsData(
                   companyCreds.tenantId,
@@ -1891,10 +1931,7 @@ async function fetchAllChannelDataForContext(employeeNameOrNames = null, options
             }
 
             if (ch.calendar?.enabled && employeeUpns.length) {
-              const calendarTargets = (briefingRoster?.calendarUsers?.length
-                ? briefingRoster.calendarUsers.filter((u) => u !== ceoKey)
-                : employeeUpns
-              ).slice(0, calendarLimit);
+              const calendarTargets = employeeUpns.slice(0, calendarLimit);
               const otherCals = await runPool(calendarTargets, concurrency, (upn) =>
                 fetchCalendarData(
                   companyCreds.tenantId,
@@ -1952,49 +1989,6 @@ async function fetchAllChannelDataForContext(employeeNameOrNames = null, options
       });
 
       const results = await Promise.all(companyPromises);
-
-      // After a successful briefing pull, lock the mailbox/Teams/calendar roster for future runs.
-      if (briefingMode) {
-        const mailboxes = [];
-        const teamsUsers = [];
-        const calendarUsers = [];
-        for (const row of results) {
-          for (const u of row?.channels?.email?.byUser || []) {
-            const upn = u.userPrincipalName || u.userEmail || u.user;
-            if (upn && String(upn).includes('@')) mailboxes.push(String(upn).toLowerCase());
-          }
-          const calScanUsers = row?.channels?.calendar?.sourceUsers;
-          if (Array.isArray(calScanUsers)) calendarUsers.push(...calScanUsers);
-          for (const m of row?.channels?.teams?.recentMessages || []) {
-            if (m.sourceUser && String(m.sourceUser).includes('@')) teamsUsers.push(String(m.sourceUser).toLowerCase());
-          }
-          for (const e of [...(row?.channels?.calendar?.todayEvents || []), ...(row?.channels?.calendar?.upcoming || [])]) {
-            if (e.sourceUser && String(e.sourceUser).includes('@')) calendarUsers.push(String(e.sourceUser).toLowerCase());
-            for (const su of e.sourceUsers || []) {
-              if (su && String(su).includes('@')) calendarUsers.push(String(su).toLowerCase());
-            }
-          }
-        }
-        // Also keep prior Teams/calendar roster targets so we don't shrink after a quiet day.
-        const prev = loadBriefingRoster();
-        if (prev?.teamsUsers?.length) teamsUsers.push(...prev.teamsUsers);
-        if (prev?.calendarUsers?.length) calendarUsers.push(...prev.calendarUsers);
-        // Seed Teams/calendar from mail roster when first discovering.
-        if (mailboxes.length >= 5) {
-          const seedExtra = mailboxes.slice(0, Math.max(getCloudBriefingCaps().teamsUsers, getCloudBriefingCaps().calendarUsers));
-          if (!teamsUsers.length) teamsUsers.push(...seedExtra);
-          if (!calendarUsers.length) calendarUsers.push(...seedExtra);
-          saveBriefingRoster({
-            mailboxes: forceRosterRefresh || !prev?.mailboxes?.length
-              ? mailboxes
-              : [...new Set([...(prev.mailboxes || []), ...mailboxes])],
-            teamsUsers,
-            calendarUsers,
-            lastBriefingAt: new Date().toISOString(),
-          });
-        }
-      }
-
       return { companies: results, timestamp: new Date().toISOString() };
     } catch (err) {
       console.warn('Channel data fetch failed:', err.message);
@@ -3054,10 +3048,10 @@ app.get('/health', (req, res) => {
       heapTotalMB: Math.round(mem.heapTotal / 1024 / 1024),
     },
     briefingCaps,
-    briefingRoster: (() => {
-      const r = loadBriefingRoster();
-      return r
-        ? { mailboxCount: r.mailboxCount, teamsUsers: r.teamsUsers?.length || 0, calendarUsers: r.calendarUsers?.length || 0, lastBriefingAt: r.lastBriefingAt, updatedAt: r.updatedAt }
+    briefingMemory: (() => {
+      const m = loadBriefingMemory();
+      return m
+        ? { coveredCount: m.coveredCount, lastBriefingAt: m.lastBriefingAt, updatedAt: m.updatedAt, lastScope: m.lastScope || null }
         : null;
     })(),
     channelCache: {
