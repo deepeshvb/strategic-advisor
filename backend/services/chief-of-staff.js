@@ -14,6 +14,7 @@ export function createChiefOfStaff(deps) {
     loadConfig,
     getRssMB,
     getCachedChannelData,
+    hasChannelCachePayload,
     channelDataCacheAgeSec,
     channelCacheRefreshInFlight,
     refreshChannelDataCache,
@@ -99,17 +100,30 @@ export function createChiefOfStaff(deps) {
     }
     const mem = loadBriefingMemory();
     const snap = briefingSnapshotHealth();
-    const cacheReady = !!getCachedChannelData();
+    // Distinguish never-filled vs aged: getCachedChannelData() used to null out at max age,
+    // so "cache_old" was unreachable and every aged cache looked "empty/stale".
+    const hasPayload = typeof hasChannelCachePayload === 'function'
+      ? !!hasChannelCachePayload()
+      : !!getCachedChannelData();
+    const cacheServable = !!getCachedChannelData();
     const ageSec = channelDataCacheAgeSec();
-    if (!cacheReady) {
-      issues.push(issue('chanakya', 'warn', 'cache_cold', 'Channel cache is empty/stale — person queries may be slow or thin', 'refresh_cache'));
+    const ageMs = ageSec != null ? ageSec * 1000 : null;
+    if (!hasPayload) {
+      if (channelCacheRefreshInFlight?.()) {
+        issues.push(issue('chanakya', 'warn', 'cache_refreshing', 'Channel cache is warming up (refresh in progress)', 'refresh_cache'));
+      } else {
+        issues.push(issue('chanakya', 'warn', 'cache_cold', 'Channel cache is empty — person queries may be slow or thin until refresh succeeds', 'refresh_cache'));
+      }
       remediations.push({ code: 'refresh_cache', label: 'Refresh lean channel cache' });
-    } else if (ageSec != null && ageSec * 1000 > channelCacheMaxAgeMs * 1.5) {
-      issues.push(issue('chanakya', 'warn', 'cache_old', `Channel cache age ${Math.round(ageSec / 60)}m is older than expected`, 'refresh_cache'));
+    } else if (ageMs != null && ageMs > channelCacheMaxAgeMs) {
+      issues.push(issue(
+        'chanakya',
+        'warn',
+        'cache_old',
+        `Channel cache age ${Math.round(ageSec / 60)}m is older than the ${Math.round(channelCacheMaxAgeMs / 60000)}m freshness target${cacheServable ? ' (still servable)' : ''}`,
+        'refresh_cache'
+      ));
       remediations.push({ code: 'refresh_cache', label: 'Refresh lean channel cache' });
-    }
-    if (channelCacheRefreshInFlight()) {
-      // informational only
     }
     if (mem?.lastBriefingAt) {
       const ageH = (Date.now() - Date.parse(mem.lastBriefingAt)) / 3600000;
@@ -259,16 +273,31 @@ export function createChiefOfStaff(deps) {
     if (codes.has('refresh_cache') && typeof refreshChannelDataCache === 'function') {
       try {
         console.log('👔 Chief of Staff: refreshing channel cache…');
-        await refreshChannelDataCache();
-        const ready = !!getCachedChannelData();
+        const result = await refreshChannelDataCache();
+        const ready = typeof hasChannelCachePayload === 'function'
+          ? !!hasChannelCachePayload()
+          : !!getCachedChannelData();
         const ageSec = channelDataCacheAgeSec();
-        applied.push({
-          code: 'refresh_cache',
-          ok: ready,
-          detail: ready
-            ? `Channel cache warm (age ${ageSec != null ? `${ageSec}s` : 'fresh'})`
-            : 'Cache refresh finished but cache still empty (Graph timeout, credentials, or memory pressure)',
-        });
+        const reason = result && typeof result === 'object' ? result.reason : null;
+        const ok = ready && (result?.ok !== false);
+        let detail;
+        if (ok) {
+          const parts = [`Channel cache warm (age ${ageSec != null ? `${ageSec}s` : 'fresh'})`];
+          if (result?.mailboxes != null) parts.push(`${result.mailboxes} mailbox(es)`);
+          if (reason && reason !== 'refreshed') parts.push(reason);
+          detail = parts.join(' — ');
+        } else if (reason === 'graph_timeout') {
+          detail = 'Cache refresh timed out waiting for Graph — check Azure credentials / Graph permissions, or retry when the tenant is less busy';
+        } else if (reason && String(reason).startsWith('skipped_memory_pressure')) {
+          detail = `Cache refresh skipped due to memory pressure (${reason})`;
+        } else if (reason && String(reason).includes('No channels configured')) {
+          detail = 'Cache refresh found no configured channels — save companies/Azure credentials in Lobster Console → General';
+        } else if (reason) {
+          detail = `Cache still empty after refresh (${reason})`;
+        } else {
+          detail = 'Cache refresh finished but cache still empty (Graph timeout, credentials, or memory pressure)';
+        }
+        applied.push({ code: 'refresh_cache', ok, detail });
       } catch (e) {
         applied.push({ code: 'refresh_cache', ok: false, detail: e.message });
       }
