@@ -1,5 +1,5 @@
 /** Version marker - bump to verify new code is deployed */
-const BACKEND_VERSION = '2026-12-04-cos-approve-build';
+const BACKEND_VERSION = '2026-12-04-weekly-review-full-week';
 
 /** Effective cloud briefing Graph caps (safe to expose on /health — not secrets). */
 function getCloudBriefingCaps() {
@@ -3664,34 +3664,135 @@ app.post('/api/meeting-prep', express.json(), async (req, res) => {
   }
 });
 
-// ----- Chanakya: Weekly review — summarize week, flag incomplete tasks, draft priorities for next week; send via email + WhatsApp -----
-const WEEKLY_REVIEW_SYSTEM_PROMPT = `You are Chanakya, a strategic assistant. Given channel data from the past week (emails, Teams messages, calendar), produce a concise **Weekly Review** in markdown with exactly these three sections:
+// ----- Chanakya: Weekly review — full-tenant past week + next-week prep; email + WhatsApp -----
+const WEEKLY_REVIEW_TZ = process.env.WEEKLY_REVIEW_TIMEZONE || process.env.VOICE_QUIET_TIMEZONE || 'America/New_York';
+const WEEKLY_REVIEW_SYSTEM_PROMPT = `You are Chanakya, CEO strategic assistant. You receive a COMPANY-WIDE pack covering the past ~7 days across employee mailboxes (monitorAll), Teams, and calendars — plus upcoming calendar for the next week.
 
-1. **Week in summary** – 2–4 short paragraphs: what happened this week (key meetings, decisions, threads, and notable activity). Only use facts from the data; do not invent.
+Produce a concise **Weekly Review** in markdown with exactly these four sections:
 
-2. **Incomplete / follow-ups** – Bullet list of tasks or commitments that appear unfinished or need follow-up (e.g. open threads, promised deliverables, unanswered questions, action items from context). If the data does not clearly show any, say "None clearly identified from this week's data."
+1. **Week in summary** – 3–6 short paragraphs covering the FULL week across companies/mailboxes (not one inbox). Include key meetings, decisions, cross-company threads, and notable Teams activity. Only use facts from the data; do not invent. If coverage is thin, say so honestly with the mailbox count given — never pretend you only have one mailbox when mailboxesScanned is large.
 
-3. **Priorities for next week** – 3–5 concrete priorities or goals for the coming week, drafted from the summary and follow-ups. Keep each to one short line. Be specific and actionable.
+2. **Incomplete / follow-ups** – Bullet list of unfinished commitments, open threads, unanswered asks, and action items that still need the CEO (or a named owner). Prefer notCopied / still-open items and explicit asks in the data. If none are clear: "None clearly identified from this week's data."
 
-Use clear headings. Output markdown only.`;
+3. **Coming up / prepare for next week** – From calendar (upcoming / next 7 days) and open threads: meetings to prepare for, decisions due, follow-ups to schedule. Be specific (who / what / when when known).
+
+4. **Priorities for next week** – 4–7 concrete priorities drafted from the summary, follow-ups, and calendar. One short actionable line each.
+
+Start with a one-line **Scope** note: mailboxes scanned, companies present, and date range implied by the data. Use clear headings. Output markdown only.`;
 
 async function runWeeklyReview() {
-  const receivedSince = getReceivedSinceISO(7);
-  const channelData = await fetchAllChannelDataForContext(null, { daysBack: 7, receivedSince });
-  let contextStr = '';
-  if (channelData?.companies?.length) {
-    const jsonStr = JSON.stringify(channelData, null, 2);
-    const ctxLimit = 50000;
-    contextStr = jsonStr.length > ctxLimit ? jsonStr.slice(0, ctxLimit) + '\n...[truncated]' : jsonStr;
+  const daysBack = 7;
+  const receivedSince = getReceivedSinceISO(daysBack);
+  const todayEt = new Date().toLocaleDateString('en-CA', { timeZone: WEEKLY_REVIEW_TZ });
+  console.log(`📋 Chanakya weekly review: fetching full-tenant pack (past ${daysBack}d since ${receivedSince}, tz=${WEEKLY_REVIEW_TZ})…`);
+
+  let channelData = null;
+  let dataSource = 'live';
+  channelData = await withHeavyFetch('weekly-review', () =>
+    fetchAllChannelDataForContext(null, {
+      briefingMode: true,
+      cacheMode: false,
+      daysBack,
+      receivedSince,
+    })
+  );
+  if (!channelData) {
+    console.warn('📋 Weekly review: heavy fetch skipped — trying full briefing snapshot');
+  } else if (channelData._fetchTimeout || channelData._error) {
+    console.warn(`📋 Weekly review: dedicated fetch failed (${channelData._fetchTimeout ? 'timeout' : channelData._error})`);
+    channelData = null;
   } else {
-    const reason = channelData?._fetchTimeout ? 'fetch timed out' : channelData?._error || channelData?._note || 'no channels configured';
-    contextStr = `[No channel data available: ${reason}. Provide a short note that the weekly review could not be generated and suggest checking Config and channel connectivity.]`;
+    const mailboxes = countUniqueMailboxes(channelData);
+    console.log(`📋 Weekly review: live company-wide fetch — ${mailboxes} unique mailboxes`);
+    if (mailboxes < BRIEFING_MIN_MAILBOXES) {
+      const snap = loadBriefingChannelSnapshot();
+      if (snap?.data) {
+        channelData = snap.data;
+        dataSource = `snapshot-prefer(${snap.mailboxes}@${snap.ageSec}s)-live-was-${mailboxes}`;
+        console.warn(`📋 Weekly review: thin live pull (${mailboxes}); using full briefing snapshot`);
+      } else {
+        dataSource = `live-thin(${mailboxes})`;
+      }
+    } else {
+      dataSource = 'live';
+    }
   }
-  const instruction = `Using the past week's channel data below (emails, Teams, calendar), produce the Weekly Review as specified. Today is ${new Date().toISOString().slice(0, 10)}. ${WEEKLY_REVIEW_SYSTEM_PROMPT}`;
-  let markdown = await askAI(instruction, contextStr, { systemPrompt: WEEKLY_REVIEW_SYSTEM_PROMPT });
+  if (!channelData?.companies?.length) {
+    const snap = loadBriefingChannelSnapshot();
+    if (snap?.data) {
+      channelData = snap.data;
+      dataSource = `snapshot(${snap.mailboxes}@${snap.ageSec}s)`;
+      console.warn(`📋 Weekly review: using last-good full snapshot (${snap.mailboxes} mailboxes)`);
+    }
+  }
+
+  let contextStr = '';
+  let packMeta = null;
+  if (channelData?.companies?.length) {
+    const cfg = loadConfig();
+    const ceoEmails = [
+      cfg?.ceo?.email,
+      process.env.CEO_EMAIL,
+      ...(channelData.companies || []).map((c) => c.channels?.email?.adminEmail),
+      'deepesh.vellore@jerseytechpartners.com',
+    ].filter(Boolean);
+    const ctxLimit = IS_CLOUD ? getCloudBriefingCaps().ctxChars : 120000;
+    const packed = buildBalancedBriefingContext(channelData, {
+      ctxLimit,
+      ceoEmails,
+      previousCoveredKeys: [],
+      previousOpenConcernKeys: [],
+      lastBriefingAt: null,
+    });
+    contextStr = packed.contextStr;
+    packMeta = {
+      mailboxes: packed.uniqueMailboxes?.length || countUniqueMailboxes(channelData),
+      messages: packed.totalMessages,
+      teams: packed.totalTeams,
+      source: dataSource,
+    };
+    console.log(
+      `📋 Weekly review pack: source=${dataSource} mailboxes=${packMeta.mailboxes} emails=${packMeta.messages} teams=${packMeta.teams} chars=${contextStr.length}`
+    );
+    contextStr =
+      `[WEEKLY REVIEW MODE — company-wide past ~${daysBack} days + next-week calendar. ` +
+      `DATA SOURCE: ${dataSource}. mailboxesScanned≈${packMeta.mailboxes}. ` +
+      `Do NOT summarize a single CEO mailbox only. Cover all companies/mailboxes present. ` +
+      `Emphasize incomplete follow-ups and what to prepare for next week.]\n\n` +
+      contextStr;
+    if (packMeta.mailboxes < BRIEFING_MIN_MAILBOXES) {
+      contextStr =
+        `[COVERAGE WARNING: only ${packMeta.mailboxes} unique mailboxes (target ≥ ${BRIEFING_MIN_MAILBOXES}). ` +
+        `State the gap; do not invent threads.]\n\n` +
+        contextStr;
+    }
+  } else {
+    const reason = channelData?._fetchTimeout
+      ? 'fetch timed out'
+      : channelData?._error || channelData?._note || 'no channels configured / no full snapshot';
+    contextStr =
+      `[No company-wide channel data available: ${reason}. ` +
+      `Write a short note that the weekly review could not be generated and suggest checking Config, Azure permissions, and monitorAllUserMailboxes.]`;
+  }
+
+  const instruction =
+    `Produce the Weekly Review for ${todayEt} (${WEEKLY_REVIEW_TZ}). ` +
+    `Look back ~${daysBack} days and forward to next week's calendar. ` +
+    `${WEEKLY_REVIEW_SYSTEM_PROMPT}`;
+  let markdown = await askAI(instruction, contextStr, {
+    systemPrompt: WEEKLY_REVIEW_SYSTEM_PROMPT,
+    maxTokens: 8192,
+    effort: 'high',
+    timeoutMs: 180000,
+  });
   if (!markdown || typeof markdown !== 'string') markdown = 'Weekly review could not be generated (AI or data unavailable).';
-  const plain = `Chanakya – Weekly review\n\n${markdown.trim()}`;
-  const subject = `Chanakya – Weekly review (${new Date().toISOString().slice(0, 10)})`;
+
+  const scopeLine =
+    packMeta != null
+      ? `Scope: ~${packMeta.mailboxes} mailboxes · ${packMeta.messages || 0} emails in pack · ${packMeta.teams || 0} Teams msgs · source=${packMeta.source}\n\n`
+      : '';
+  const plain = `Chanakya – Weekly review (${todayEt})\n\n${scopeLine}${markdown.trim()}`;
+  const subject = `Chanakya – Weekly review (${todayEt})`;
   const toEmail = getAdminEmail();
   const toWhatsApp = getAdminWhatsAppNumber();
   let emailSent = false;
@@ -3713,7 +3814,13 @@ async function runWeeklyReview() {
       console.warn('📱 Chanakya: weekly review WhatsApp failed:', whatsappError);
     }
   }
-  return { email: emailSent, whatsapp: whatsappSent, whatsappError: whatsappError || undefined };
+  return {
+    email: emailSent,
+    whatsapp: whatsappSent,
+    whatsappError: whatsappError || undefined,
+    mailboxes: packMeta?.mailboxes,
+    source: packMeta?.source || dataSource,
+  };
 }
 
 app.post('/api/chanakya/weekly-review', express.json(), async (req, res) => {
@@ -3721,9 +3828,25 @@ app.post('/api/chanakya/weekly-review', express.json(), async (req, res) => {
     const result = await runWeeklyReview();
     const toEmail = getAdminEmail();
     const toWhatsApp = getAdminWhatsAppNumber();
-    let message = result.email && result.whatsapp ? `Weekly review sent to ${toEmail} and WhatsApp.` : result.email ? `Weekly review sent to ${toEmail}.` : result.whatsapp ? `Weekly review sent to WhatsApp.` : 'Set email and/or WhatsApp in Config → General to receive the review.';
+    let message =
+      result.email && result.whatsapp
+        ? `Weekly review sent to ${toEmail} and WhatsApp.`
+        : result.email
+          ? `Weekly review sent to ${toEmail}.`
+          : result.whatsapp
+            ? `Weekly review sent to WhatsApp.`
+            : 'Set email and/or WhatsApp in Config → General to receive the review.';
+    if (result.mailboxes != null) message += ` Pack covered ~${result.mailboxes} mailboxes (${result.source || 'live'}).`;
     if (result.whatsappError) message += ` WhatsApp failed: ${result.whatsappError}.`;
-    res.json({ success: true, message, email: result.email, whatsapp: result.whatsapp, whatsappError: result.whatsappError || null });
+    res.json({
+      success: true,
+      message,
+      email: result.email,
+      whatsapp: result.whatsapp,
+      whatsappError: result.whatsappError || null,
+      mailboxes: result.mailboxes,
+      source: result.source,
+    });
   } catch (e) {
     console.error('Weekly review error:', e.message);
     res.status(500).json({ success: false, error: e.message });
@@ -5591,6 +5714,9 @@ function ensureChanakyaOperatingDefaults() {
       emailEvening: true,
       frequency: 'daily',
       meetingPrepEnabled: true,
+      // Friday 6pm ET weekly review (full-tenant pack)
+      weeklyReviewDay: typeof cfg.briefings?.weeklyReviewDay === 'number' ? cfg.briefings.weeklyReviewDay : 5,
+      weeklyReviewTime: cfg.briefings?.weeklyReviewTime || '18:00',
     };
     cfg.monitoring = {
       ...(cfg.monitoring || {}),
@@ -5612,6 +5738,26 @@ function ensureChanakyaOperatingDefaults() {
     console.log('📅 Applied Chanakya ops defaults v1: briefs 08:00/18:00 ET, stocks morning-only, urgent alerts only, meeting prep on, scheduled voice off');
   } catch (e) {
     console.warn('Chanakya ops defaults failed:', e.message);
+  }
+}
+
+/** One-time: weekly review defaults to Friday 18:00 America/New_York (was Sunday in early configs). */
+function ensureWeeklyReviewFridayDefault() {
+  try {
+    const cfg = loadConfig() || {};
+    if (Number(cfg.weeklyReviewScheduleVersion) >= 1) return;
+    cfg.briefings = { ...(cfg.briefings || {}) };
+    const day = cfg.briefings.weeklyReviewDay;
+    // Migrate unset or legacy Sunday (0) default → Friday
+    if (day == null || day === '' || Number(day) === 0) {
+      cfg.briefings.weeklyReviewDay = 5;
+    }
+    if (!cfg.briefings.weeklyReviewTime) cfg.briefings.weeklyReviewTime = '18:00';
+    cfg.weeklyReviewScheduleVersion = 1;
+    fs.writeFileSync(CONFIG_PATH, JSON.stringify(cfg, null, 2), 'utf8');
+    console.log('📅 Weekly review schedule default: Friday 18:00 America/New_York (full-tenant pack)');
+  } catch (e) {
+    console.warn('Weekly review schedule default failed:', e.message);
   }
 }
 
@@ -5683,7 +5829,11 @@ app.get('/api/config', (req, res) => {
       meetingMinutesAcceptedOnly: cfg?.briefings?.meetingMinutesAcceptedOnly !== false,
       meetingMinutesWhatsApp: cfg?.briefings?.meetingMinutesWhatsApp !== false,
       weeklyReviewEnabled: cfg?.briefings?.weeklyReviewEnabled === true,
-      weeklyReviewDay: typeof cfg?.briefings?.weeklyReviewDay === 'number' ? cfg.briefings.weeklyReviewDay : (cfg?.briefings?.weeklyReviewDay != null ? parseInt(cfg.briefings.weeklyReviewDay, 10) : 0),
+      weeklyReviewDay: typeof cfg?.briefings?.weeklyReviewDay === 'number'
+        ? cfg.briefings.weeklyReviewDay
+        : (cfg?.briefings?.weeklyReviewDay != null && String(cfg.briefings.weeklyReviewDay).trim() !== ''
+          ? parseInt(cfg.briefings.weeklyReviewDay, 10)
+          : 5),
       weeklyReviewTime: cfg?.briefings?.weeklyReviewTime ?? '18:00',
     },
     twilio: {
@@ -9904,22 +10054,34 @@ function startMonitoring(boundPort) {
     console.log('📋 Meeting prep: will send 15 minutes before each meeting via email + WhatsApp (check every minute)');
   }
 
-  // Chanakya weekly review: send weekly summary, incomplete tasks, and next-week priorities (email + WhatsApp)
+  // Chanakya weekly review: Fri 6pm ET by default — full-tenant week + next-week prep
   const weeklyReviewEnabled = cfg?.briefings?.weeklyReviewEnabled === true;
   if (weeklyReviewEnabled) {
-    const reviewDay = typeof cfg?.briefings?.weeklyReviewDay === 'number' ? cfg.briefings.weeklyReviewDay : parseInt(cfg?.briefings?.weeklyReviewDay, 10) || 0; // 0=Sun .. 6=Sat
+    const rawDay = cfg?.briefings?.weeklyReviewDay;
+    const reviewDay =
+      typeof rawDay === 'number' && rawDay >= 0 && rawDay <= 6
+        ? rawDay
+        : (rawDay != null && String(rawDay).trim() !== '' && !Number.isNaN(parseInt(rawDay, 10))
+          ? Math.max(0, Math.min(6, parseInt(rawDay, 10)))
+          : 5); // default Friday
     const reviewTime = (cfg?.briefings?.weeklyReviewTime || '18:00').trim();
     const [reviewHour, reviewMin] = reviewTime.split(':').map((n) => parseInt(n, 10) || 0);
-    const cronExpr = `${reviewMin} ${reviewHour} * * ${reviewDay}`;
-    cron.schedule(cronExpr, async () => {
-      try {
-        await runWeeklyReview();
-      } catch (e) {
-        console.warn('Chanakya weekly review cron error:', e.message);
-      }
-    });
+    const cronExpr = `${reviewMin || 0} ${reviewHour || 18} * * ${reviewDay}`;
+    cron.schedule(
+      cronExpr,
+      async () => {
+        try {
+          await runWeeklyReview();
+        } catch (e) {
+          console.warn('Chanakya weekly review cron error:', e.message);
+        }
+      },
+      { timezone: WEEKLY_REVIEW_TZ }
+    );
     const dayNames = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
-    console.log(`📋 Chanakya weekly review: scheduled ${dayNames[reviewDay]} at ${reviewTime} (email + WhatsApp)`);
+    console.log(
+      `📋 Chanakya weekly review: scheduled ${dayNames[reviewDay]} at ${reviewTime} ${WEEKLY_REVIEW_TZ} (full-tenant pack; email + WhatsApp)`
+    );
   }
 
   // Chanakya meeting transcription: periodically fetch transcripts for past calendar meetings, summarize + action items, send email/WhatsApp
@@ -10112,6 +10274,7 @@ function startServer() {
   }
 
   ensureChanakyaOperatingDefaults();
+  ensureWeeklyReviewFridayDefault();
   if (IS_CLOUD && !DASHBOARD_ACCESS_TOKEN) {
     console.warn('🔐 SECURITY: DASHBOARD_ACCESS_TOKEN is not set — Config API/UI are open to the internet. Set a long random token on Render and unlock the Vercel UI.');
   } else if (DASHBOARD_ACCESS_TOKEN) {

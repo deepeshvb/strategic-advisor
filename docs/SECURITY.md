@@ -46,6 +46,7 @@ Without `DASHBOARD_ACCESS_TOKEN`, the Config API is reachable on the public webh
 | --- | --- |
 | **08:00 ET** | Morning briefing (sentiment + take care of today) via WhatsApp + email |
 | **18:00 ET** | Evening briefing (review & address tomorrow) via WhatsApp + email |
+| **Friday 18:00 ET** | Chanakya weekly review (full-tenant past week + next-week prep) via WhatsApp + email |
 | **~15 min before meetings** | Reminder email + WhatsApp with start time, attendees, purpose, and prep notes (never a bare one-liner; no phone call) |
 | **After accepted Teams meetings** | Meeting minutes from Graph transcript → Claude (purpose / attendees / discussed / actions) → email (+ optional WhatsApp notice + optional Notion); no dial-in |
 | **Urgent only** | Monitoring alerts (non-urgent suppressed) |

@@ -1853,7 +1853,7 @@ export const ConfigDashboard: React.FC = () => {
       senderPhysicalAddress: '',
       ceo: { phoneNumber: '', whatsappNumber: '', email: '' },
       monitoring: { intervalMinutes: 30, alertOnlyUrgent: true, quietHoursEnabled: true, quietHoursStart: '22:00', quietHoursEnd: '05:00' },
-      briefings: { morningTime: '08:00', eveningTime: '18:00', voiceMorning: false, voiceEvening: false, emailMorning: true, emailEvening: true, frequency: 'daily', meetingPrepEnabled: true, meetingPrepTimezone: 'Eastern Standard Time', meetingTranscriptionEnabled: false, meetingTranscriptionHoursLookback: 4, meetingMinutesAcceptedOnly: true, meetingMinutesWhatsApp: true, weeklyReviewEnabled: false, weeklyReviewDay: 0, weeklyReviewTime: '18:00' },
+      briefings: { morningTime: '08:00', eveningTime: '18:00', voiceMorning: false, voiceEvening: false, emailMorning: true, emailEvening: true, frequency: 'daily', meetingPrepEnabled: true, meetingPrepTimezone: 'Eastern Standard Time', meetingTranscriptionEnabled: false, meetingTranscriptionHoursLookback: 4, meetingMinutesAcceptedOnly: true, meetingMinutesWhatsApp: true, weeklyReviewEnabled: false, weeklyReviewDay: 5, weeklyReviewTime: '18:00' },
       notion: { enabled: false, apiKey: '', parentPageId: '', parentDatabaseId: '' },
       twilio: { phoneNumber: '', whatsappEnabled: false },
       llm: { strategy: 'cloud', cloudModel: 'claude-sonnet-5-5', localModel: 'llama3.1:8b' },
@@ -3196,7 +3196,9 @@ export const ConfigDashboard: React.FC = () => {
               </div>
               <div className="mt-4 pt-4 border-t border-gray-700">
                 <h3 className="text-sm font-medium text-gray-300 mb-3">Weekly review</h3>
-                <p className="text-xs text-gray-500 mb-2">Chanakya sends a weekly review: summary of your week, incomplete tasks / follow-ups, and drafted priorities for next week. Uses the same channel data as daily briefings (past 7 days). Delivered to Contact email and WhatsApp.</p>
+                <p className="text-xs text-gray-500 mb-2">
+                  Chanakya sends a company-wide weekly review (same full-tenant Graph pack as daily briefings): past ~7 days across all monitored mailboxes, Teams, and calendars — plus what to prepare for next week. Default schedule: Friday 6:00 PM America/New_York. Delivered to Contact email and WhatsApp.
+                </p>
                 <div className="flex flex-col gap-3">
                   <label className="flex items-center gap-2 cursor-pointer">
                     <input
@@ -3209,9 +3211,9 @@ export const ConfigDashboard: React.FC = () => {
                   </label>
                   <div className="flex flex-wrap items-center gap-4">
                     <div>
-                      <label className="config-label">Day</label>
+                      <label className="config-label">Day (Eastern)</label>
                       <select
-                        value={config.briefings.weeklyReviewDay ?? 0}
+                        value={config.briefings.weeklyReviewDay ?? 5}
                         onChange={(e) => setConfig({ ...config, briefings: { ...config.briefings, weeklyReviewDay: parseInt(e.target.value, 10) }})}
                         className="config-input max-w-[140px]"
                       >
@@ -3225,7 +3227,7 @@ export const ConfigDashboard: React.FC = () => {
                       </select>
                     </div>
                     <div>
-                      <label className="config-label">Time</label>
+                      <label className="config-label">Time (Eastern)</label>
                       <input
                         type="time"
                         value={config.briefings.weeklyReviewTime ?? '18:00'}
