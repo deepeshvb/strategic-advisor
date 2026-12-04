@@ -878,15 +878,34 @@ app.post('/webhook/email', upload.any(), async (req, res) => {
   }
 
   if (wantsBriefing) {
-    try {
-      const out = await generateLiveBriefingHtml('morning');
-      const liveHtml = out && (typeof out === 'string' ? out : out.html);
-      const body = liveHtml || getBriefingUnavailableHtml('Live data fetch or AI summary failed.');
-      await sendEmailBriefing(recipient, '(requested via email)', body);
-      console.log('📧 Briefing sent to', recipient, 'via inbound email', liveHtml ? '(live)' : '(fallback)');
-    } catch (e) {
-      console.error('Inbound email briefing failed:', e.message);
-    }
+    // Do not block the webhook handler on a 10–40 min Graph pull; ack immediately then finish async.
+    (async () => {
+      try {
+        try {
+          await sendEmailReply(
+            recipient,
+            `Re: ${subject.slice(0, 50) || 'Briefing'} — working on it`,
+            'Got it. Building your company-wide briefing now (many mailboxes + Teams). This often takes several minutes on the cloud backend — you will get a second email with the full briefing.'
+          );
+        } catch (ackErr) {
+          console.warn('📧 Briefing ack failed (SendGrid may be paused):', ackErr.message);
+        }
+        const out = await generateLiveBriefingHtml('morning');
+        const liveHtml = out && (typeof out === 'string' ? out : out.html);
+        const body = liveHtml || getBriefingUnavailableHtml('Live data fetch or AI summary failed.');
+        await sendEmailBriefing(recipient, '(requested via email)', body);
+        console.log('📧 Briefing sent to', recipient, 'via inbound email', liveHtml ? '(live)' : '(fallback)');
+      } catch (e) {
+        console.error('Inbound email briefing failed:', e.message);
+        try {
+          await sendEmailReply(
+            recipient,
+            `Re: ${subject.slice(0, 50) || 'Briefing'} — error`,
+            `I started your briefing but hit an error before I could finish: ${e.message}\n\nPlease try WhatsApp "brief", or check Render logs for generateLiveBriefingHtml / Graph errors.`
+          );
+        } catch (_) {}
+      }
+    })();
   } else if (text) {
     // Arbitrary query - process like WhatsApp/SMS
     (async () => {
