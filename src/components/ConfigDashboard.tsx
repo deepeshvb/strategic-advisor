@@ -113,6 +113,12 @@ interface Config {
   kandidly?: {
     enabled: boolean;
   };
+  chiefOfStaff?: {
+    enabled: boolean;
+    intervalMinutes: number;
+    alertWhatsApp: boolean;
+    autoRemediate: boolean;
+  };
 }
 
 interface AuthorizedNumber {
@@ -1649,6 +1655,15 @@ export const ConfigDashboard: React.FC = () => {
   const [transcriptionResult, setTranscriptionResult] = useState<{ success?: boolean; message?: string; processed?: number; sent?: number; error?: string } | null>(null);
   const [sendingWeeklyReview, setSendingWeeklyReview] = useState(false);
   const [weeklyReviewResult, setWeeklyReviewResult] = useState<{ success?: boolean; message?: string; email?: boolean; whatsapp?: boolean; error?: string } | null>(null);
+  const [cosRunning, setCosRunning] = useState(false);
+  const [cosReport, setCosReport] = useState<{
+    overall?: string;
+    at?: string;
+    agents?: Array<{ id: string; name: string; status: string; summary: string; issues?: Array<{ severity: string; message: string }> }>;
+    remediationsApplied?: Array<{ code: string; ok: boolean; detail: string }>;
+    openIssues?: unknown[];
+  } | null>(null);
+  const [cosStatus, setCosStatus] = useState<{ lastRunAt?: string | null; lastReport?: { overall?: string; issueCount?: number } | null } | null>(null);
   const [henryHasPaymentMethod, setHenryHasPaymentMethod] = useState(false);
   const [henryPmIdInput, setHenryPmIdInput] = useState('');
   const [henryPmSaving, setHenryPmSaving] = useState(false);
@@ -1684,6 +1699,14 @@ export const ConfigDashboard: React.FC = () => {
         .then((r) => r.json())
         .then((d) => setHenryHasPaymentMethod(!!d?.hasPaymentMethod))
         .catch(() => setHenryHasPaymentMethod(false));
+    }
+    if (activeTab === 'chief-of-staff') {
+      fetch('/api/chief-of-staff/status')
+        .then((r) => r.json())
+        .then((d) => {
+          if (d?.success) setCosStatus({ lastRunAt: d.lastRunAt, lastReport: d.lastReport });
+        })
+        .catch(() => setCosStatus(null));
     }
   }, [activeTab]);
 
@@ -1759,6 +1782,7 @@ export const ConfigDashboard: React.FC = () => {
       },
       starkNavigator: { enabled: false, criteria: '', symbolsToMonitor: '', dailyScheduleEnabled: false, dailyScheduleTime: '08:00', hotAlertEnabled: false },
       kandidly: { enabled: false },
+      chiefOfStaff: { enabled: true, intervalMinutes: 30, alertWhatsApp: true, autoRemediate: true },
     };
     const defaultNumbers: AuthorizedNumber[] = [];
     const defaultChannels = [
@@ -2280,6 +2304,7 @@ export const ConfigDashboard: React.FC = () => {
           <div className="flex gap-1.5 overflow-x-auto rounded-xl bg-white/[0.03] p-1.5 border border-white/[0.06] flex-1 min-w-0">
             {[
               { id: 'general', label: 'General', icon: Settings, desc: 'Contact, companies, users' },
+              { id: 'chief-of-staff', label: 'Chief of Staff', icon: Shield, desc: 'Oversees all agents — health, alerts, remediations' },
               { id: 'strategic-advisor', label: 'Chanakya', icon: Sparkles, desc: 'Monitoring, briefings, LLM' },
               { id: 'travel-agent', label: 'Henry', icon: Plane, desc: 'Travel — trip plans, booking, payment' },
               { id: 'beer-mule', label: 'Beer Mule', icon: Beer, desc: 'Track & auto-buy limited beer releases' },
@@ -3708,6 +3733,182 @@ export const ConfigDashboard: React.FC = () => {
               <p className="text-sm text-amber-200">
                 <strong>Secure payment:</strong> Only a Stripe Payment Method ID is stored encrypted; raw card numbers are never saved. <strong>Auto-book:</strong> When “Automatically book and pay” is on, Henry books and charges your saved card as soon as it recommends buy. <strong>Manual:</strong> Turn auto off and reply “Confirm buy” or use the Confirm buy button; then pay via the link returned. Add passenger names (and optional DOB) per trip for booking.
               </p>
+            </div>
+          </div>
+        )}
+
+        {/* Chief of Staff — oversees all agents */}
+        {activeTab === 'chief-of-staff' && config && (
+          <div className="space-y-8">
+            <section className="config-card">
+              <h2 className="config-heading">
+                <Shield className="config-heading-icon" />
+                Chief of Staff
+              </h2>
+              <p className="text-sm text-gray-400 mb-4">
+                Oversees Chanakya, Henry, StarkNavigator, Beer Mule, Kandidly, and platform health. Alerts you on WhatsApp when something breaks, and runs safe remediations (e.g. refresh channel cache).
+              </p>
+              <div className="space-y-4">
+                <div className="flex items-center gap-3">
+                  <input
+                    type="checkbox"
+                    id="cosEnabled"
+                    checked={config.chiefOfStaff?.enabled !== false}
+                    onChange={(e) =>
+                      setConfig({
+                        ...config,
+                        chiefOfStaff: { ...(config.chiefOfStaff || { enabled: true, intervalMinutes: 30, alertWhatsApp: true, autoRemediate: true }), enabled: e.target.checked },
+                      })
+                    }
+                    className="rounded border-gray-600"
+                  />
+                  <label htmlFor="cosEnabled" className="text-sm font-medium">Enable Chief of Staff monitoring</label>
+                </div>
+                <div className="grid md:grid-cols-3 gap-4">
+                  <div>
+                    <label className="config-label">Check interval (minutes)</label>
+                    <input
+                      type="number"
+                      min={15}
+                      max={120}
+                      value={config.chiefOfStaff?.intervalMinutes ?? 30}
+                      onChange={(e) =>
+                        setConfig({
+                          ...config,
+                          chiefOfStaff: {
+                            ...(config.chiefOfStaff || { enabled: true, intervalMinutes: 30, alertWhatsApp: true, autoRemediate: true }),
+                            intervalMinutes: Math.max(15, Math.min(120, parseInt(e.target.value, 10) || 30)),
+                          },
+                        })
+                      }
+                      className="config-input"
+                    />
+                  </div>
+                  <div className="flex items-end gap-3 pb-2">
+                    <input
+                      type="checkbox"
+                      id="cosAlertWa"
+                      checked={config.chiefOfStaff?.alertWhatsApp !== false}
+                      onChange={(e) =>
+                        setConfig({
+                          ...config,
+                          chiefOfStaff: { ...(config.chiefOfStaff || { enabled: true, intervalMinutes: 30, alertWhatsApp: true, autoRemediate: true }), alertWhatsApp: e.target.checked },
+                        })
+                      }
+                      className="rounded border-gray-600"
+                    />
+                    <label htmlFor="cosAlertWa" className="text-sm">Alert via WhatsApp on new issues</label>
+                  </div>
+                  <div className="flex items-end gap-3 pb-2">
+                    <input
+                      type="checkbox"
+                      id="cosRemediate"
+                      checked={config.chiefOfStaff?.autoRemediate !== false}
+                      onChange={(e) =>
+                        setConfig({
+                          ...config,
+                          chiefOfStaff: { ...(config.chiefOfStaff || { enabled: true, intervalMinutes: 30, alertWhatsApp: true, autoRemediate: true }), autoRemediate: e.target.checked },
+                        })
+                      }
+                      className="rounded border-gray-600"
+                    />
+                    <label htmlFor="cosRemediate" className="text-sm">Auto-remediate when safe</label>
+                  </div>
+                </div>
+                <p className="text-xs text-gray-500">WhatsApp: reply <code className="text-gray-300">cos</code> for a check, or <code className="text-gray-300">cos fix</code> to force remediations. Restart backend after changing the interval so the cron updates.</p>
+              </div>
+            </section>
+
+            <section className="config-card">
+              <h2 className="config-heading">
+                <LayoutDashboard className="config-heading-icon" />
+                Run check now
+              </h2>
+              {(cosStatus?.lastRunAt || cosStatus?.lastReport) && !cosReport && (
+                <p className="text-sm text-gray-400 mb-3">
+                  Last scheduled run: {cosStatus.lastRunAt ? new Date(cosStatus.lastRunAt).toLocaleString() : '—'}
+                  {cosStatus.lastReport?.overall ? ` · ${String(cosStatus.lastReport.overall).toUpperCase()}` : ''}
+                  {cosStatus.lastReport?.issueCount != null ? ` · ${cosStatus.lastReport.issueCount} issue(s)` : ''}
+                </p>
+              )}
+              <div className="flex flex-wrap gap-3 mb-4">
+                <button
+                  type="button"
+                  disabled={cosRunning}
+                  className="btn-primary"
+                  onClick={async () => {
+                    setCosRunning(true);
+                    setCosReport(null);
+                    try {
+                      const res = await fetch('/api/chief-of-staff/run', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ remediate: true }),
+                      });
+                      const data = await res.json();
+                      if (data?.success && data.report) {
+                        setCosReport(data.report);
+                        setMessage({ type: 'success', text: `Chief of Staff: ${String(data.report.overall || 'ok').toUpperCase()}` });
+                      } else {
+                        setMessage({ type: 'error', text: data?.error || 'Chief of Staff check failed' });
+                      }
+                    } catch {
+                      setMessage({ type: 'error', text: 'Chief of Staff request failed. Is the backend running?' });
+                    } finally {
+                      setCosRunning(false);
+                    }
+                  }}
+                >
+                  {cosRunning ? 'Checking…' : 'Run health check'}
+                </button>
+              </div>
+              {cosReport && (
+                <div className="space-y-3">
+                  <p className="text-sm">
+                    Overall:{' '}
+                    <span className={
+                      cosReport.overall === 'ok' ? 'text-emerald-400' :
+                      cosReport.overall === 'fail' ? 'text-red-400' :
+                      cosReport.overall === 'warn' ? 'text-amber-400' : 'text-gray-300'
+                    }>
+                      {String(cosReport.overall || '').toUpperCase()}
+                    </span>
+                    {cosReport.at ? ` · ${new Date(cosReport.at).toLocaleString()}` : ''}
+                  </p>
+                  <ul className="space-y-2">
+                    {(cosReport.agents || []).map((a) => (
+                      <li key={a.id} className="rounded-lg border border-white/10 bg-black/20 px-3 py-2 text-sm">
+                        <div className="font-medium">
+                          <span className={
+                            a.status === 'ok' ? 'text-emerald-400' :
+                            a.status === 'fail' ? 'text-red-400' :
+                            a.status === 'warn' ? 'text-amber-400' : 'text-gray-400'
+                          }>
+                            [{a.status}]
+                          </span>{' '}
+                          {a.name}: {a.summary}
+                        </div>
+                        {(a.issues || []).slice(0, 4).map((iss, i) => (
+                          <div key={i} className="text-xs text-gray-400 mt-1 pl-2">• [{iss.severity}] {iss.message}</div>
+                        ))}
+                      </li>
+                    ))}
+                  </ul>
+                  {(cosReport.remediationsApplied || []).length > 0 && (
+                    <div className="text-xs text-gray-400">
+                      Remediations:{' '}
+                      {cosReport.remediationsApplied!.map((r) => `${r.code}: ${r.ok ? 'ok' : 'failed'}`).join('; ')}
+                    </div>
+                  )}
+                </div>
+              )}
+            </section>
+
+            <div className="flex justify-end">
+              <button type="button" onClick={saveConfig} disabled={saving} className="btn-primary flex items-center gap-2">
+                <Save size={16} />
+                {saving ? 'Saving…' : 'Save Chief of Staff settings'}
+              </button>
             </div>
           </div>
         )}

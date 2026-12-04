@@ -33,6 +33,11 @@ const AGENT_BG: Record<string, { image: string; alt: string; overlay: string }> 
     alt: 'Investments and markets',
     overlay: 'bg-gray-950/70',
   },
+  'chief-of-staff': {
+    image: 'https://images.unsplash.com/photo-1454165804606-c3d57bc86b40?w=1920',
+    alt: 'Operations oversight',
+    overlay: 'bg-gray-950/60',
+  },
 };
 
 interface AgentTabBackgroundProps {

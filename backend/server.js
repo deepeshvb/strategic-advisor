@@ -1,5 +1,5 @@
 /** Version marker - bump to verify new code is deployed */
-const BACKEND_VERSION = '2026-12-04-chanakya-schedule-security';
+const BACKEND_VERSION = '2026-12-04-chief-of-staff';
 
 /** Effective cloud briefing Graph caps (safe to expose on /health — not secrets). */
 function getCloudBriefingCaps() {
@@ -120,6 +120,7 @@ if (!backendHadVars) {
 
 import { transcribeVoiceNote, getFfmpegPath } from './voice-transcription.js';
 import { createEmailCompliance } from './communications/email-compliance.js';
+import { createChiefOfStaff } from './services/chief-of-staff.js';
 // Cloud: mount a persistent disk at DATA_DIR (default /data). Local: backend/.
 const DATA_DIR = process.env.DATA_DIR
   ? path.resolve(process.env.DATA_DIR)
@@ -2469,6 +2470,73 @@ async function refreshChannelDataCache() {
   }
 }
 
+/** Chief of Staff — oversees all agents; reports issues and runs safe remediations. */
+const chiefOfStaff = createChiefOfStaff({
+  dataDir: DATA_DIR,
+  loadConfig,
+  getRssMB,
+  getCachedChannelData,
+  channelDataCacheAgeSec: () =>
+    channelDataCache.timestamp ? Math.round((Date.now() - channelDataCache.timestamp) / 1000) : null,
+  channelCacheRefreshInFlight: () => channelCacheRefreshInFlight,
+  refreshChannelDataCache,
+  loadBriefingMemory,
+  briefingSnapshotHealth,
+  twilioReady: () => !!twilioClient,
+  claudeReady: () => !!anthropicClient,
+  emailReady: () => !!(useSendGrid || emailTransporter),
+  dashboardAuthRequired: () => !!DASHBOARD_ACCESS_TOKEN,
+  isCloud: IS_CLOUD,
+  readBeerMuleState,
+  companiesConfigured: () => {
+    const c = loadCompaniesConfig({ silent: true });
+    return (c?.companies || []).some((x) => x.channels && Object.keys(x.channels).length > 0);
+  },
+  channelCacheMaxAgeMs: CHANNEL_CACHE_MAX_AGE_MS,
+});
+
+async function runChiefOfStaffCycle() {
+  const cfg = loadConfig();
+  if (cfg?.chiefOfStaff?.enabled === false) {
+    console.log('👔 Chief of Staff: disabled in config — skipping');
+    return null;
+  }
+  const remediate = cfg?.chiefOfStaff?.autoRemediate !== false;
+  console.log('👔 Chief of Staff: running health check…');
+  const report = await chiefOfStaff.runCheck({ remediate });
+  console.log(
+    `👔 Chief of Staff: overall=${report.overall} issues=${report.openIssues?.length || 0} remediations=${report.remediationsApplied?.length || 0}`
+  );
+
+  const alertOn = cfg?.chiefOfStaff?.alertWhatsApp !== false;
+  if (!alertOn || !twilioClient) return report;
+
+  const state = chiefOfStaff.loadState();
+  const { keys, fresh } = chiefOfStaff.diffNewAlertKeys(report, state.lastAlertKeys || []);
+
+  if (report.overall === 'ok') {
+    if ((state.lastAlertKeys || []).length > 0) {
+      try {
+        await sendWhatsApp('👔 Chief of Staff: all clear — previous issues resolved.', false);
+      } catch (e) {
+        console.warn('Chief of Staff recovery alert failed:', e.message);
+      }
+    }
+    chiefOfStaff.markAlertsSent([]);
+    return report;
+  }
+
+  if (fresh.length || report.overall === 'fail') {
+    try {
+      await sendWhatsApp(chiefOfStaff.formatWhatsAppReport(report), report.overall === 'fail');
+      chiefOfStaff.markAlertsSent(keys);
+    } catch (e) {
+      console.warn('Chief of Staff WhatsApp alert failed:', e.message);
+    }
+  }
+  return report;
+}
+
 /** Split a captured string into multiple names: "Shruti Dogra and Paul Suresh" or "Shruti, Paul, Mohammed" -> array */
 function splitEmployeeNames(capture) {
   if (!capture || typeof capture !== 'string') return [];
@@ -3646,6 +3714,18 @@ app.get('/health', (req, res) => {
       claude: !!anthropicClient,
       email: !!(useSendGrid || emailTransporter),
     },
+    chiefOfStaff: (() => {
+      try {
+        const state = chiefOfStaff.loadState();
+        return {
+          lastRunAt: state.lastRunAt || null,
+          overall: state.lastReport?.overall || null,
+          issueCount: state.lastReport?.issueCount ?? null,
+        };
+      } catch {
+        return null;
+      }
+    })(),
   });
 });
 
@@ -4232,6 +4312,33 @@ app.post('/webhook/whatsapp', async (req, res) => {
         }
       }
 
+      // Chief of Staff: oversee all agents
+      const wantsCos =
+        lowerBody === 'cos' ||
+        lowerBody === 'chief of staff' ||
+        lowerBody === 'agent status' ||
+        lowerBody === 'agents status' ||
+        lowerBody === 'status of agents' ||
+        /^cos\s+(fix|check|report)$/.test(lowerBody) ||
+        /^chief\s+of\s+staff\s+(fix|check|report)$/.test(lowerBody);
+      if (wantsCos && isWhatsApp) {
+        const cosCfg = loadConfig()?.chiefOfStaff;
+        const remediate =
+          /\bfix\b/.test(lowerBody) ||
+          /\bremediat/.test(lowerBody) ||
+          ((lowerBody === 'cos' || lowerBody === 'chief of staff' || lowerBody === 'agent status' || lowerBody === 'agents status' || lowerBody === 'status of agents') &&
+            cosCfg?.autoRemediate !== false);
+        try {
+          await sendWhatsApp('👔 Chief of Staff checking all agents…', false, From);
+          const report = await chiefOfStaff.runCheck({ remediate });
+          await sendWhatsApp(chiefOfStaff.formatWhatsAppReport(report), report.overall === 'fail', From);
+        } catch (e) {
+          console.error('Chief of Staff WhatsApp failed:', e.message);
+          await sendWhatsApp(`👔 Chief of Staff check failed: ${e.message}`, false, From);
+        }
+        return;
+      }
+
       // Beer Mule: track a beer / beer hunt status via WhatsApp
       const beerHuntTrackMatch = effectiveBody.match(/(?:track|hunt)\s+(?:for\s+)?(?:beer\s+)?(.+?)(?:\s+in\s+(.+))?$/i) || effectiveBody.match(/track\s+beer\s+(.+)/i);
       const beerHuntStatusMatch = /(?:beer\s+hunt\s+status|status\s+(?:of\s+)?beer\s+hunt|beer\s+hunt\s+status)/i.test(effectiveBody) || (effectiveBody.trim().toLowerCase() === 'beer hunt');
@@ -4417,6 +4524,7 @@ app.post('/webhook/whatsapp', async (req, res) => {
 
 • "brief" / "briefing" - Company-wide briefing
 • "meeting prep" / "prep" - Upcoming meeting prep (topic, attendees, what to prepare)
+• "cos" / "chief of staff" - Agent health check (add "fix" to force remediations)
 • "critical" - Show urgent items
 • "call" - Voice briefing call
 • "help" - Show this menu
@@ -4959,8 +5067,45 @@ app.get('/api/config', (req, res) => {
     },
     kandidly: {
       enabled: cfg?.kandidly?.enabled === true,
-    }
+    },
+    chiefOfStaff: {
+      enabled: cfg?.chiefOfStaff?.enabled !== false,
+      intervalMinutes: Math.max(15, Math.min(120, parseInt(cfg?.chiefOfStaff?.intervalMinutes, 10) || 30)),
+      alertWhatsApp: cfg?.chiefOfStaff?.alertWhatsApp !== false,
+      autoRemediate: cfg?.chiefOfStaff?.autoRemediate !== false,
+    },
   });
+});
+
+app.get('/api/chief-of-staff/status', (req, res) => {
+  try {
+    const state = chiefOfStaff.loadState();
+    res.json({
+      success: true,
+      lastRunAt: state.lastRunAt || null,
+      lastAlertAt: state.lastAlertAt || null,
+      lastReport: state.lastReport || null,
+      config: {
+        enabled: loadConfig()?.chiefOfStaff?.enabled !== false,
+        intervalMinutes: Math.max(15, Math.min(120, parseInt(loadConfig()?.chiefOfStaff?.intervalMinutes, 10) || 30)),
+        alertWhatsApp: loadConfig()?.chiefOfStaff?.alertWhatsApp !== false,
+        autoRemediate: loadConfig()?.chiefOfStaff?.autoRemediate !== false,
+      },
+    });
+  } catch (e) {
+    res.status(500).json({ success: false, error: e.message });
+  }
+});
+
+app.post('/api/chief-of-staff/run', express.json(), async (req, res) => {
+  try {
+    const remediate = req.body?.remediate !== false;
+    const report = await chiefOfStaff.runCheck({ remediate });
+    res.json({ success: true, report, whatsapp: chiefOfStaff.formatWhatsAppReport(report) });
+  } catch (e) {
+    console.error('Chief of Staff run failed:', e.message);
+    res.status(500).json({ success: false, error: e.message });
+  }
 });
 
 app.post('/api/config', express.json(), (req, res) => {
@@ -8664,6 +8809,26 @@ function startMonitoring(boundPort) {
   }
 
   const cfg = loadConfig();
+
+  // Chief of Staff — independent of briefing frequency; primary port only
+  if (isPrimaryPort && cfg?.chiefOfStaff?.enabled !== false) {
+    const cosInterval = Math.max(15, Math.min(120, parseInt(cfg?.chiefOfStaff?.intervalMinutes, 10) || 30));
+    cron.schedule(`*/${cosInterval} * * * *`, () => {
+      runChiefOfStaffCycle().catch((e) => console.warn('Chief of Staff cron error:', e.message));
+    });
+    const firstCosDelayMs = IS_CLOUD
+      ? Math.max(120_000, parseInt(process.env.CHIEF_OF_STAFF_START_DELAY_MS, 10) || 180_000)
+      : 45_000;
+    console.log(`👔 Chief of Staff: every ${cosInterval} min (first check in ${Math.round(firstCosDelayMs / 1000)}s)`);
+    setTimeout(() => {
+      runChiefOfStaffCycle().catch((e) => console.warn('Chief of Staff startup check error:', e.message));
+    }, firstCosDelayMs);
+  } else if (!isPrimaryPort) {
+    console.log('👔 Chief of Staff runs only on primary port', PORT);
+  } else {
+    console.log('👔 Chief of Staff disabled in config');
+  }
+
   const frequency = cfg?.briefings?.frequency ?? process.env.BRIEFING_FREQUENCY ?? 'daily';
   if (frequency === 'off') {
     console.log('📅 Scheduled briefings disabled (frequency=off). Enable in Config → Strategic Advisor → Daily Briefings.');
