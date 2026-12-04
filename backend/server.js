@@ -1,5 +1,5 @@
 /** Version marker - bump to verify new code is deployed */
-const BACKEND_VERSION = '2026-12-04-briefing-teams-chats-1to1';
+const BACKEND_VERSION = '2026-12-04-briefing-teams-users-300';
 
 /** Effective cloud briefing Graph caps (safe to expose on /health — not secrets). */
 function getCloudBriefingCaps() {
@@ -11,8 +11,8 @@ function getCloudBriefingCaps() {
     ctxChars: Math.max(80000, parseInt(process.env.CLOUD_BRIEFING_CTX_CHARS, 10) || 180000),
     // Extra employees beyond CEO whose joined Teams / calendars are scanned for briefings.
     // Calendar can match mailbox coverage; Teams is heavier (joined teams×channels) so default is high but capped.
-    teamsUsers: Math.min(300, Math.max(4, parseInt(process.env.CLOUD_BRIEFING_TEAMS_USERS, 10) || 150)),
-    calendarUsers: Math.min(300, Math.max(8, parseInt(process.env.CLOUD_BRIEFING_CALENDAR_USERS, 10) || 300)),
+    teamsUsers: Math.min(500, Math.max(4, parseInt(process.env.CLOUD_BRIEFING_TEAMS_USERS, 10) || 300)),
+    calendarUsers: Math.min(500, Math.max(8, parseInt(process.env.CLOUD_BRIEFING_CALENDAR_USERS, 10) || 300)),
     graphConcurrency: Math.min(8, Math.max(1, parseInt(process.env.CLOUD_BRIEFING_GRAPH_CONCURRENCY, 10) || 5)),
     nodeOptions: process.env.NODE_OPTIONS || null,
   };

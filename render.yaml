@@ -65,7 +65,7 @@ services:
         value: "180000"
       # Extra employees (beyond CEO) whose Teams / calendars are scanned for briefings
       - key: CLOUD_BRIEFING_TEAMS_USERS
-        value: "150"
+        value: "300"
       - key: CLOUD_BRIEFING_CALENDAR_USERS
         value: "300"
       - key: CLOUD_BRIEFING_GRAPH_CONCURRENCY
