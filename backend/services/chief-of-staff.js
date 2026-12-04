@@ -255,7 +255,15 @@ export function createChiefOfStaff(deps) {
       try {
         console.log('👔 Chief of Staff: refreshing channel cache…');
         await refreshChannelDataCache();
-        applied.push({ code: 'refresh_cache', ok: true, detail: 'Channel cache refresh triggered' });
+        const ready = !!getCachedChannelData();
+        const ageSec = channelDataCacheAgeSec();
+        applied.push({
+          code: 'refresh_cache',
+          ok: ready,
+          detail: ready
+            ? `Channel cache warm (age ${ageSec != null ? `${ageSec}s` : 'fresh'})`
+            : 'Cache refresh finished but cache still empty (Graph timeout, credentials, or memory pressure)',
+        });
       } catch (e) {
         applied.push({ code: 'refresh_cache', ok: false, detail: e.message });
       }
@@ -265,7 +273,7 @@ export function createChiefOfStaff(deps) {
 
   async function runCheck({ remediate = true } = {}) {
     const cfg = loadConfig() || {};
-    const agents = await Promise.all([
+    let agents = await Promise.all([
       checkPlatform(cfg),
       checkChanakya(cfg),
       checkHenry(cfg),
@@ -275,6 +283,12 @@ export function createChiefOfStaff(deps) {
     ]);
     let remediationsApplied = [];
     if (remediate) remediationsApplied = await applyRemediations(agents);
+
+    // Re-evaluate agents whose remediations may have cleared the issue (e.g. cache refresh).
+    if (remediationsApplied.some((r) => r.code === 'refresh_cache')) {
+      const refreshed = await checkChanakya(cfg);
+      agents = agents.map((a) => (a.id === 'chanakya' ? refreshed : a));
+    }
 
     const openIssues = agents.flatMap((a) => a.issues || []);
     const overall = agents.reduce((worst, a) => (STATUS_RANK[a.status] > STATUS_RANK[worst] ? a.status : worst), 'ok');
