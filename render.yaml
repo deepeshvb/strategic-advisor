@@ -63,6 +63,13 @@ services:
         value: "30"
       - key: CLOUD_BRIEFING_CTX_CHARS
         value: "120000"
+      # Extra employees (beyond CEO) whose Teams / calendars are scanned for briefings
+      - key: CLOUD_BRIEFING_TEAMS_USERS
+        value: "40"
+      - key: CLOUD_BRIEFING_CALENDAR_USERS
+        value: "60"
+      - key: CLOUD_BRIEFING_GRAPH_CONCURRENCY
+        value: "3"
       # Avoid WhatsApp spam / extra Twilio work during deploy restart loops
       - key: SKIP_STARTUP_WHATSAPP
         value: "1"

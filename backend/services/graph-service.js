@@ -134,8 +134,12 @@ function createGraphClient(accessToken) {
  * Fetch Teams data: joined teams, unread messages, mentions
  * userPrincipalName: required for app-only (e.g. strategic-monitor@company.com)
  */
-export async function fetchTeamsData(tenantId, clientId, clientSecret, userPrincipalName = null) {
-  const result = { teams: [], unreadMessages: 0, mentions: [], recentMessages: [], error: null };
+export async function fetchTeamsData(tenantId, clientId, clientSecret, userPrincipalName = null, opts = {}) {
+  const result = { teams: [], unreadMessages: 0, mentions: [], recentMessages: [], error: null, sourceUser: userPrincipalName || null };
+  const maxTeams = Math.min(20, Math.max(1, parseInt(opts.maxTeams, 10) || 5));
+  const maxChannels = Math.min(12, Math.max(1, parseInt(opts.maxChannels, 10) || 4));
+  const maxMessages = Math.min(40, Math.max(5, parseInt(opts.maxMessages, 10) || 20));
+  const sourceUser = opts.sourceUser || userPrincipalName || null;
   try {
     const token = await getAccessToken(tenantId, clientId, clientSecret);
     if (!token) throw new Error('Failed to get access token');
@@ -148,16 +152,16 @@ export async function fetchTeamsData(tenantId, clientId, clientSecret, userPrinc
     const teams = teamsResponse?.value || [];
     result.teams = teams.map((t) => ({ id: t.id, name: t.displayName }));
 
-    // Get messages from first team's first channel (sample)
-    for (const team of teams.slice(0, 5)) {
+    // Sample joined teams/channels for this user (not a full tenant /teams scan)
+    for (const team of teams.slice(0, maxTeams)) {
       try {
         const channelsRes = await client.api(`/teams/${team.id}/channels`).get();
         const channels = channelsRes?.value || [];
-        for (const ch of channels.slice(0, 4)) {
+        for (const ch of channels.slice(0, maxChannels)) {
           try {
             const messagesRes = await client.api(
               `/teams/${team.id}/channels/${ch.id}/messages`
-            ).top(20).get();
+            ).top(maxMessages).get();
             const messages = messagesRes?.value || [];
             for (const msg of messages) {
               if (msg.lastModifiedDateTime) {
@@ -170,6 +174,7 @@ export async function fetchTeamsData(tenantId, clientId, clientSecret, userPrinc
                   channel: ch.displayName,
                   from: msg.from?.user?.displayName,
                   preview: preview || msg.body?.content?.substring(0, 100),
+                  sourceUser,
                 });
               }
               // Include all messages for name search (e.g. "Vishnu" in body text, not just @mentions)
@@ -179,6 +184,7 @@ export async function fetchTeamsData(tenantId, clientId, clientSecret, userPrinc
                 from: msg.from?.user?.displayName,
                 preview,
                 created: msg.createdDateTime,
+                sourceUser,
               });
             }
           } catch (_) {
@@ -695,14 +701,25 @@ export async function fetchMailForSpecificUser(tenantId, clientId, clientSecret,
 /**
  * Fetch Calendar data: today's events, upcoming
  */
-export async function fetchCalendarData(tenantId, clientId, clientSecret, userPrincipalName = null) {
-  const result = { todayEvents: [], upcoming: [], error: null };
+export async function fetchCalendarData(tenantId, clientId, clientSecret, userPrincipalName = null, opts = {}) {
+  const result = {
+    todayEvents: [],
+    upcoming: [],
+    error: null,
+    sourceUser: userPrincipalName || opts.sourceUser || null,
+  };
+  const maxEvents = Math.min(50, Math.max(10, parseInt(opts.maxEvents, 10) || 25));
+  const sourceUser = opts.sourceUser || userPrincipalName || null;
   try {
     const token = await getAccessToken(tenantId, clientId, clientSecret);
     if (!token) throw new Error('Failed to get access token');
 
     const client = createGraphClient(token);
-    const userPath = userPrincipalName ? `/users/${encodeURIComponent(userPrincipalName)}` : '/me';
+    if (!userPrincipalName) {
+      result.error = 'Calendar user (userPrincipalName) is required for application (client credentials) flow.';
+      return result;
+    }
+    const userPath = `/users/${encodeURIComponent(userPrincipalName)}`;
 
     const now = new Date();
     const start = new Date(now);
@@ -710,25 +727,34 @@ export async function fetchCalendarData(tenantId, clientId, clientSecret, userPr
     const end = new Date(now);
     end.setDate(end.getDate() + 7);
 
-    const filter = `start/datetime ge '${start.toISOString()}' and end/datetime le '${end.toISOString()}'`;
-    const eventsRes = await client.api(`${userPath}/calendar/events`).filter(filter).top(25).get();
+    // calendarView is more reliable than $filter on events for range queries
+    const eventsRes = await client
+      .api(`${userPath}/calendar/calendarView`)
+      .query({ startDateTime: start.toISOString(), endDateTime: end.toISOString() })
+      .top(maxEvents)
+      .get();
     const events = eventsRes?.value || [];
 
     const todayEnd = new Date(now);
     todayEnd.setHours(23, 59, 59, 999);
     const formatEvent = (e) => ({
+      id: e.id || null,
       subject: e.subject,
       start: e.start?.dateTime || e.start?.date,
       end: e.end?.dateTime || e.end?.date,
       location: e.location?.displayName,
+      organizer: e.organizer?.emailAddress?.name || e.organizer?.emailAddress?.address || null,
       attendees: (e.attendees || []).map((a) => a.emailAddress?.name || a.emailAddress?.address).filter(Boolean),
+      bodyPreview: (e.bodyPreview && String(e.bodyPreview).trim()) ? String(e.bodyPreview).trim().slice(0, 200) : null,
+      sourceUser,
+      sourceUsers: sourceUser ? [sourceUser] : [],
     });
     result.todayEvents = events.filter((e) => {
       const startDt = new Date(e.start?.dateTime || e.start?.date);
       return startDt >= start && startDt <= todayEnd;
     }).map(formatEvent);
 
-    result.upcoming = events.slice(0, 15).map(formatEvent);
+    result.upcoming = events.slice(0, 20).map(formatEvent);
 
     return result;
   } catch (err) {

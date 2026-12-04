@@ -1,5 +1,5 @@
 /** Version marker - bump to verify new code is deployed */
-const BACKEND_VERSION = '2026-12-04-full-tenant-briefings';
+const BACKEND_VERSION = '2026-12-04-employee-teams-calendar-briefings';
 
 /** Effective cloud briefing Graph caps (safe to expose on /health — not secrets). */
 function getCloudBriefingCaps() {
@@ -8,8 +8,29 @@ function getCloudBriefingCaps() {
     messagesPerUser: Math.min(25, Math.max(3, parseInt(process.env.CLOUD_BRIEFING_MESSAGES_PER_USER, 10) || 8)),
     ceoMsgs: Math.min(80, Math.max(12, parseInt(process.env.CLOUD_BRIEFING_CEO_MSGS, 10) || 30)),
     ctxChars: Math.max(55000, parseInt(process.env.CLOUD_BRIEFING_CTX_CHARS, 10) || 120000),
+    // Extra employees beyond CEO whose joined Teams / calendars are scanned for briefings.
+    teamsUsers: Math.min(120, Math.max(4, parseInt(process.env.CLOUD_BRIEFING_TEAMS_USERS, 10) || 40)),
+    calendarUsers: Math.min(150, Math.max(8, parseInt(process.env.CLOUD_BRIEFING_CALENDAR_USERS, 10) || 60)),
+    graphConcurrency: Math.min(8, Math.max(1, parseInt(process.env.CLOUD_BRIEFING_GRAPH_CONCURRENCY, 10) || 3)),
     nodeOptions: process.env.NODE_OPTIONS || null,
   };
+}
+
+/** Bounded concurrency for Graph pulls (avoids thundering herd / OOM). */
+async function runPool(items, concurrency, worker) {
+  const list = Array.isArray(items) ? items : [];
+  if (!list.length) return [];
+  const out = new Array(list.length);
+  let next = 0;
+  async function run() {
+    while (next < list.length) {
+      const i = next++;
+      out[i] = await worker(list[i], i);
+    }
+  }
+  const n = Math.min(Math.max(1, concurrency || 1), list.length);
+  await Promise.all(Array.from({ length: n }, () => run()));
+  return out;
 }
 
 /** Cloud caps for cross-mailbox sender search (was 80×100 and hung after WhatsApp ack). */
@@ -380,7 +401,9 @@ function buildBalancedBriefingContext(channelData, opts = {}) {
 
   const teamsMsgs = [];
   const calendarEvents = [];
+  let calendarUsersScanned = 0;
   for (const c of channelData.companies || []) {
+    calendarUsersScanned += Number(c.channels?.calendar?.calendarUsersScanned || 0) || 0;
     for (const m of c.channels?.teams?.recentMessages || []) {
       const preview = (m.preview || m.bodyPreview || m.text || m.body || '').toString().replace(/\s+/g, ' ').trim();
       if (!preview && !m.subject) continue;
@@ -391,44 +414,57 @@ function buildBalancedBriefingContext(channelData, opts = {}) {
         from: m.from || m.fromName,
         created: m.created,
         preview: preview.slice(0, 180),
+        sourceUser: m.sourceUser || null,
       });
     }
     const calItems = [
-      ...(c.channels?.calendar?.todayEvents || []),
-      ...(c.channels?.calendar?.upcoming || []),
-      ...(c.channels?.calendar?.events || []),
+      ...(c.channels?.calendar?.todayEvents || []).map((e) => ({ ...e, when: 'today' })),
+      ...(c.channels?.calendar?.upcoming || []).map((e) => ({ ...e, when: e.when || 'upcoming' })),
+      ...(c.channels?.calendar?.events || []).map((e) => ({ ...e, when: e.when || 'upcoming' })),
     ];
+    const seenCal = new Set();
     for (const e of calItems) {
+      const dedupeKey = `${String(e.subject || '').toLowerCase()}|${e.start || ''}|${e.end || ''}`;
+      if (seenCal.has(dedupeKey)) continue;
+      seenCal.add(dedupeKey);
       calendarEvents.push({
         company: c.company || c.name,
+        when: e.when || null,
         subject: e.subject,
         start: e.start,
         end: e.end,
         location: e.location || null,
         organizer: e.organizer || null,
-        attendees: (e.attendees || []).slice(0, 8),
+        attendees: (e.attendees || []).slice(0, 12),
+        sourceUser: e.sourceUser || null,
+        sourceUsers: (e.sourceUsers || []).slice(0, 12),
         preview: (e.bodyPreview || e.preview || '').toString().replace(/\s+/g, ' ').trim().slice(0, 160) || null,
       });
     }
   }
 
   const rosterLine = `[BRIEFING SCOPE: ${uniqueMailboxes.length} mailboxes: ${uniqueMailboxes.slice(0, 80).join('; ')}${uniqueMailboxes.length > 80 ? '; …' : ''}.
-Teams messages in dataset: ${teamsMsgs.length}. Calendar events: ${calendarEvents.length}.
-Cover the WHOLE company. Highlight threads where ceoCopied=false (CEO not on to/cc). Do not pretend only the CEO mailbox exists.]`;
+Teams messages in dataset: ${teamsMsgs.length}. Calendar events: ${calendarEvents.length}${calendarUsersScanned ? ` (from ~${calendarUsersScanned} employee calendars)` : ''}.
+Cover the WHOLE company — employee mail, Teams channel activity, AND meetings employees are attending (calendar.sourceUsers / attendees), not CEO-inbox/calendar alone. Highlight threads where ceoCopied=false.]`;
 
   // Reserve Teams/calendar first so mailbox packing cannot wipe channel detail at the end of JSON.
   let remaining = Math.max(8000, ctxLimit - rosterLine.length - 800);
-  const sideBudget = Math.min(22000, Math.floor(remaining * 0.28));
+  const sideBudget = Math.min(40000, Math.floor(remaining * 0.4));
   const teamsSlice = [];
   let sideUsed = 2;
-  for (const t of teamsMsgs.slice(0, 60)) {
+  for (const t of teamsMsgs.slice(0, 120)) {
     const piece = JSON.stringify(t);
     if (sideUsed + piece.length + 1 > sideBudget) break;
     teamsSlice.push(t);
     sideUsed += piece.length + 1;
   }
   const calSlice = [];
-  for (const e of calendarEvents.slice(0, 40)) {
+  // Prefer today's meetings, then upcoming
+  const calOrdered = [
+    ...calendarEvents.filter((e) => e.when === 'today'),
+    ...calendarEvents.filter((e) => e.when !== 'today'),
+  ];
+  for (const e of calOrdered.slice(0, 100)) {
     const piece = JSON.stringify(e);
     if (sideUsed + piece.length + 1 > sideBudget) break;
     calSlice.push(e);
@@ -586,22 +622,24 @@ async function generateLiveBriefingHtml(mode, opts = {}) {
         : '';
       contextStr = `[Data fetch failed: ${reason}. Tell the user: We couldn't pull data from your channels.${timeoutHint} To see the exact error, open http://localhost:3000/api/briefing-health in your browser (backend must be running). Then fix Azure/M365 credentials in Config Dashboard and ensure monitorAllUserMailboxes is enabled for at least one company.]`;
     }
-    const companyWideFocus = `CRITICAL: This is a COMPANY-WIDE briefing across employee mailboxes (monitorAllUserMailboxes), not a CEO-inbox-only digest.
-The JSON is already balanced: use employeeMailboxes AND ceoMailboxes AND teams/calendar. Messages have ceoCopied true/false — treat ceoCopied=false as "CEO not copied / not on to/cc".
+    const companyWideFocus = `CRITICAL: This is a COMPANY-WIDE briefing across employee mailboxes (monitorAllUserMailboxes), Teams channels, and employee calendars — not a CEO-inbox-only digest.
+The JSON is already balanced: use employeeMailboxes AND ceoMailboxes AND teams AND calendar. Messages have ceoCopied true/false — treat ceoCopied=false as "CEO not copied / not on to/cc".
 State mailbox scope up front (mailboxesIncluded, how many employee vs CEO mailboxes have messages in this prompt). If mailboxesIncluded is less than the full tenant, say the cloud scan capped coverage and still report what is in the data.
 Include RECENT activity from employees whether messages are read or unread — do NOT limit the briefing to isRead:false only.
+REQUIRED — Meetings / Calendar: Using calendar[] (sourceUser/sourceUsers + attendees), list today's and near-term meetings employees are participating in — not only CEO calendar items. Call out client, hiring, vendor, or cross-team meetings that matter. If calendarEventCount is 0, say so explicitly.
+REQUIRED — Teams: Summarize notable channel activity from teams[] (use sourceUser when present). Do not claim there is no Teams activity if teamsMessageCount > 0.
 Prioritize what the CEO needs to be AWARE OF or CONCERNED ABOUT:
 - Threads with ceoCopied=false (not copied) — escalate risk, client issues, HR attrition, payroll, escalations, blocked work, negative/frustrated tone
 - Sentiment / tone: call out frustration, urgency, conflict, praise, or risk language when evident in subjects/previews (do not invent tone)
 - Unread items the CEO may have missed
 - Direct emails to the CEO that need a decision
-- Important Teams/calendar items when present
+- Employee meetings and Teams chatter that the CEO may not be on
 - Cross-company or client-facing issues (Presidio, Amex GBT, vendors, hiring, ops)
 Do not give a generic "all good" summary when the JSON has real content. If employeeMailboxes is empty, say company-wide visibility failed; do not invent not-copied threads.`;
     const noHallucination = `STRICT: Only mention people, email addresses, subjects, and message content that appear EXACTLY in the JSON data below. Do NOT invent, infer, or add any names, emails, or threads that are not present in the data. Sentiment labels must be grounded in wording that appears in the data. If the data is empty or has no items in a category, say so; do not fill with made-up examples.`;
     const instruction = isMorning
-      ? `Using the live data below (recent emails and Teams across monitored employee mailboxes), produce a concise START-OF-DAY briefing for the CEO. ${noHallucination} ${companyWideFocus} Lead with concerns and not-copied items, then decisions needed, then awareness. Output valid HTML only (no markdown): use <h3>, <ul>, <li>, <p>, <strong>. Keep it scannable and actionable.`
-      : `Using the live data below (emails and Teams across monitored employee mailboxes), produce a concise END-OF-DAY summary for the CEO. ${noHallucination} ${companyWideFocus} Lead with concerns and not-copied items, then follow-ups for tomorrow. Output valid HTML only (no markdown): use <h3>, <ul>, <li>, <p>, <strong>. Keep it scannable.`;
+      ? `Using the live data below (recent emails, Teams, and employee calendars across monitored mailboxes), produce a concise START-OF-DAY briefing for the CEO. ${noHallucination} ${companyWideFocus} Lead with concerns and not-copied items, then meetings employees are in, then decisions needed, then awareness. Output valid HTML only (no markdown): use <h3>, <ul>, <li>, <p>, <strong>. Keep it scannable and actionable.`
+      : `Using the live data below (emails, Teams, and employee calendars across monitored mailboxes), produce a concise END-OF-DAY summary for the CEO. ${noHallucination} ${companyWideFocus} Lead with concerns and not-copied items, then meetings that happened/are upcoming, then follow-ups for tomorrow. Output valid HTML only (no markdown): use <h3>, <ul>, <li>, <p>, <strong>. Keep it scannable.`;
     let response = await askAI(instruction, contextStr);
     let raw = (response || '').trim();
     let html = raw.replace(/^```html?\s*/i, '').replace(/\s*```\s*$/i, '').trim();
@@ -1588,46 +1626,110 @@ async function fetchAllChannelDataForContext(employeeNameOrNames = null, options
           (employeeNames.length && idx === 0)
         ) && companyCreds?.azureAppId;
         if (fetchTeamsCalendar) {
+          const ceoUpn = ch.teams?.userPrincipalName || ch.calendar?.userPrincipalName || userEmail || ceoEmail;
+          const briefingTeamsOpts = briefingMode
+            ? { maxTeams: IS_CLOUD ? 8 : 10, maxChannels: IS_CLOUD ? 5 : 6, maxMessages: IS_CLOUD ? 15 : 20, sourceUser: ceoUpn }
+            : { sourceUser: ceoUpn };
           let [teams, calendar, sharepoint] = await Promise.all([
-            ch.teams?.enabled ? fetchTeamsData(companyCreds.tenantId, companyCreds.azureAppId, companyCreds.clientSecret, ch.teams.userPrincipalName || userEmail).catch((e) => ({ error: e.message })) : {},
-            ch.calendar?.enabled ? fetchCalendarData(companyCreds.tenantId, companyCreds.azureAppId, companyCreds.clientSecret, ch.calendar.userPrincipalName || userEmail).catch((e) => ({ error: e.message })) : {},
+            ch.teams?.enabled
+              ? fetchTeamsData(companyCreds.tenantId, companyCreds.azureAppId, companyCreds.clientSecret, ceoUpn, briefingTeamsOpts).catch((e) => ({ error: e.message }))
+              : {},
+            ch.calendar?.enabled
+              ? fetchCalendarData(companyCreds.tenantId, companyCreds.azureAppId, companyCreds.clientSecret, ch.calendar.userPrincipalName || ceoUpn, { sourceUser: ch.calendar.userPrincipalName || ceoUpn }).catch((e) => ({ error: e.message }))
+              : {},
             (briefingMode || !hasOutlookMonitorAll) && ch.sharepoint?.enabled
               ? fetchSharePointData(companyCreds.tenantId, companyCreds.azureAppId, companyCreds.clientSecret, ch.sharepoint?.sharePointUrl).catch((e) => ({ error: e.message }))
               : {},
           ]);
-          // Briefings: also pull a few other employees' Teams so channel chatter isn't CEO-only.
-          if (briefingMode && ch.teams?.enabled && email?.byUser?.length > 1) {
-            const ceoKey = (ceoEmail || '').toLowerCase();
-            const others = email.byUser
-              .filter((u) => (u.userPrincipalName || u.userEmail || '').toLowerCase() !== ceoKey)
-              .slice(0, IS_CLOUD ? 4 : 8);
-            const otherTeams = await Promise.all(
-              others.map((u) =>
+          // Briefings: pull many employees' Teams + calendars (not CEO-only / not just 4 peers).
+          if (briefingMode && email?.byUser?.length > 1 && (ch.teams?.enabled || ch.calendar?.enabled)) {
+            const caps = getCloudBriefingCaps();
+            const teamsLimit = IS_CLOUD ? caps.teamsUsers : Math.max(caps.teamsUsers, 80);
+            const calendarLimit = IS_CLOUD ? caps.calendarUsers : Math.max(caps.calendarUsers, 100);
+            const concurrency = IS_CLOUD ? caps.graphConcurrency : 5;
+            const ceoKey = String(ceoUpn || ceoEmail || '').toLowerCase();
+            const employeeUpns = [];
+            const seenUpn = new Set();
+            for (const u of email.byUser) {
+              const upn = String(u.userPrincipalName || u.userEmail || '').trim();
+              const key = upn.toLowerCase();
+              if (!upn || !key.includes('@') || key === ceoKey || seenUpn.has(key)) continue;
+              seenUpn.add(key);
+              employeeUpns.push(upn);
+            }
+
+            if (ch.teams?.enabled && employeeUpns.length) {
+              const teamsTargets = employeeUpns.slice(0, teamsLimit);
+              const otherTeams = await runPool(teamsTargets, concurrency, (upn) =>
                 fetchTeamsData(
                   companyCreds.tenantId,
                   companyCreds.azureAppId,
                   companyCreds.clientSecret,
-                  u.userPrincipalName || u.userEmail
+                  upn,
+                  { maxTeams: 6, maxChannels: 4, maxMessages: 12, sourceUser: upn }
                 ).catch(() => ({}))
-              )
-            );
-            const seen = new Set();
-            for (const m of (teams.recentMessages || [])) seen.add(`${m.team}|${m.channel}|${m.from}|${m.created}`);
-            for (const ot of otherTeams) {
-              if (ot?.recentMessages?.length) {
-                for (const m of ot.recentMessages) {
+              );
+              const seenMsg = new Set();
+              teams.recentMessages = teams.recentMessages || [];
+              for (const m of teams.recentMessages) {
+                seenMsg.add(`${m.team}|${m.channel}|${m.from}|${m.created}`);
+              }
+              for (const ot of otherTeams) {
+                for (const m of ot?.recentMessages || []) {
                   const key = `${m.team}|${m.channel}|${m.from}|${m.created}`;
-                  if (!seen.has(key)) {
-                    seen.add(key);
-                    teams.recentMessages = teams.recentMessages || [];
-                    teams.recentMessages.push(m);
-                  }
+                  if (seenMsg.has(key)) continue;
+                  seenMsg.add(key);
+                  teams.recentMessages.push(m);
                 }
               }
-            }
-            if (teams.recentMessages?.length) {
               teams.recentMessages.sort((a, b) => new Date(b.created || 0) - new Date(a.created || 0));
-              console.log(`📌 Teams: merged ${teams.recentMessages.length} messages from CEO + ${others.length} other employees`);
+              console.log(`📌 Teams: merged ${teams.recentMessages.length} messages from CEO + ${teamsTargets.length} other employees`);
+            }
+
+            if (ch.calendar?.enabled && employeeUpns.length) {
+              const calendarTargets = employeeUpns.slice(0, calendarLimit);
+              const otherCals = await runPool(calendarTargets, concurrency, (upn) =>
+                fetchCalendarData(
+                  companyCreds.tenantId,
+                  companyCreds.azureAppId,
+                  companyCreds.clientSecret,
+                  upn,
+                  { maxEvents: 20, sourceUser: upn }
+                ).catch(() => ({}))
+              );
+              const mergeCal = (bucketName) => {
+                const byKey = new Map();
+                for (const e of calendar?.[bucketName] || []) {
+                  const k = `${String(e.subject || '').toLowerCase()}|${e.start || ''}|${e.end || ''}`;
+                  byKey.set(k, {
+                    ...e,
+                    sourceUsers: [...new Set([...(e.sourceUsers || []), e.sourceUser].filter(Boolean))],
+                  });
+                }
+                for (const oc of otherCals) {
+                  for (const e of oc?.[bucketName] || []) {
+                    const k = `${String(e.subject || '').toLowerCase()}|${e.start || ''}|${e.end || ''}`;
+                    const existing = byKey.get(k);
+                    if (existing) {
+                      existing.attendees = [...new Set([...(existing.attendees || []), ...(e.attendees || [])])].slice(0, 20);
+                      existing.sourceUsers = [...new Set([...(existing.sourceUsers || []), ...(e.sourceUsers || []), e.sourceUser].filter(Boolean))];
+                    } else {
+                      byKey.set(k, {
+                        ...e,
+                        sourceUsers: [...new Set([...(e.sourceUsers || []), e.sourceUser].filter(Boolean))],
+                      });
+                    }
+                  }
+                }
+                return [...byKey.values()].sort((a, b) => new Date(a.start || 0) - new Date(b.start || 0));
+              };
+              calendar = calendar && typeof calendar === 'object' ? calendar : {};
+              calendar.todayEvents = mergeCal('todayEvents');
+              calendar.upcoming = mergeCal('upcoming');
+              calendar.calendarUsersScanned = 1 + calendarTargets.length;
+              console.log(
+                `📅 Calendar: merged ${calendar.todayEvents.length} today + ${calendar.upcoming.length} upcoming from CEO + ${calendarTargets.length} other employees`
+              );
             }
           }
           channels.teams = teams;
