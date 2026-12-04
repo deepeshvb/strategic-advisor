@@ -201,6 +201,52 @@ def build_doc() -> Document:
         "checked about every 30 minutes; urgent-only alerts; no unsolicited voice calls 10:00 PM–5:00 AM."
     )
 
+    doc.add_heading("A2b. Chief of Staff — full job description", level=2)
+    doc.add_paragraph(
+        "Chief of Staff is the meta-agent over the fleet. It does three jobs: keep agents healthy, "
+        "improve what existing agents already do, and invent new agents (for you, and for the market)."
+    )
+    doc.add_heading("1) Health monitoring & safe remediations", level=3)
+    bullets(
+        [
+            "Checks platform readiness: Twilio, Claude/Anthropic, email, dashboard auth on cloud, memory pressure.",
+            "Checks each agent (Chanakya, Henry, StarkNavigator, Beer Mule, Kandidly) for enablement and common failure modes (stale channel cache, missing stock API key, empty Beer Mule hunts shown as sleeping — not a failure).",
+            "Runs on a schedule (default every ~30 minutes) and on WhatsApp `cos` / `cos fix`.",
+            "When auto-remediate is on, can safely refresh a stale Microsoft Graph / channel data cache. It does not rewrite agent code.",
+            "WhatsApp alerts when new failures appear; recovery notice when things clear.",
+        ]
+    )
+    doc.add_heading("2) Continuous capability improvement (existing agents)", level=3)
+    bullets(
+        [
+            "Inventories what each agent already can do (catalog + your config flags).",
+            "Reads org signals: companies/channels, briefing memory, sample email subjects from the cache (not full bodies sent to search engines).",
+            "Optional public web research (snippets) on how similar executive / travel / hiring / investment agents are used.",
+            "Proposes ranked upgrades: config toggles, process/cadence changes, or feature ideas that would need engineering.",
+            "Optional auto-apply of high-priority safe config gaps only (example: calendar/Teams is configured but meeting prep is off → turn meeting prep on). Feature ideas stay as recommendations — no blind auto-coding from the web.",
+            "Scheduled about every 24 hours (configurable), or on demand via WhatsApp `cos improve` / Console → Run capability review.",
+        ]
+    )
+    doc.add_heading("3) New-agent ideation (you + market)", level=3)
+    bullets(
+        [
+            "new_agent ideas: bots you should create for personal and multi-company efficiency that do not duplicate Chanakya / Henry / Stark / Beer Mule / Kandidly / CoS.",
+            "market_agent ideas: groundbreaking agents almost nobody ships yet that you could build and release as a product (differentiator + go-to-market notes).",
+            "Uses the same org signals + web white-space research; ideas include proposed name, audience, problem, rationale, build complexity.",
+            "On demand: WhatsApp `cos invent` / `new agents`, or Console → Invent new agents. Also included in the regular improve cycle when ideation is enabled.",
+            "Ideas are recommendations only — CoS does not auto-scaffold or deploy new agents.",
+        ]
+    )
+    table(
+        ["WhatsApp", "What you get"],
+        [
+            ["cos / chief of staff", "Health report across the fleet"],
+            ["cos fix", "Health check + safe remediations"],
+            ["cos improve / improve agents", "Fleet upgrades + new/market agent ideas"],
+            ["cos invent / new agents / invent agents", "Ideation-only: efficiency + marketable agents"],
+        ],
+    )
+
     doc.add_heading("A3. Where each agent sends messages", level=2)
     add_pic(
         ["00-agent-channel-map.jpg", "00-agent-channel-map.png"],
@@ -514,17 +560,39 @@ def build_doc() -> Document:
     )
 
     doc.add_heading("D2. Chief of Staff", level=2)
+    doc.add_paragraph(
+        "Configure health monitoring first, then capability improvement, then new-agent ideation. "
+        "See section A2b for the full job description."
+    )
+    doc.add_heading("Health monitoring", level=3)
     numbered(
         [
             "Open Chief of Staff tab.",
-            "Enable the agent. Choose health-check interval (e.g. 30 minutes).",
-            "Turn on WhatsApp alerts and auto-remediate if you want safe cache refreshes without asking.",
-            "Under Capability improvement & new-agent ideation: leave continuous improvement on. Choose interval (default 24h). Keep org signals + web research on unless you want proposals from the catalog alone.",
-            "Leave Invent new + marketable agents on so CoS suggests internal efficiency bots and groundbreaking agents you could release to market.",
-            "Optional: turn on Auto-apply safe config upgrades (only high-confidence config toggles such as enabling meeting prep when calendar is already configured). Feature and new-agent ideas stay as recommendations — CoS does not auto-write new agent code from the web.",
-            "Optional: WhatsApp / email digests for new recommendations.",
-            "Click Run health check once. Confirm overall status is OK / WARN with readable reasons — not a confusing DISABLED from an idle optional agent.",
-            "Click Run capability review once (fleet upgrades + ideation). Or Invent new agents for ideation-only. Review recommendations; Dismiss ones you do not want.",
+            "Enable Chief of Staff monitoring. Choose health-check interval (e.g. 30 minutes; restart backend after changing interval so cron updates).",
+            "Turn on WhatsApp alerts on new issues.",
+            "Turn on Auto-remediate when safe (e.g. refresh stale channel cache).",
+            "Click Run health check. Confirm overall OK / WARN with readable reasons — idle agents (e.g. Beer Mule with no hunts) should look sleeping, not like a fleet failure.",
+        ]
+    )
+    doc.add_heading("Capability improvement (existing agents)", level=3)
+    numbered(
+        [
+            "Under Capability improvement & new-agent ideation: leave continuous improvement on.",
+            "Set improve interval (default 24 hours).",
+            "Keep Use org signals and Web research on unless you want catalog-only proposals.",
+            "Optional: Auto-apply safe config upgrades (high-priority config gaps only). Feature ideas stay recommendations.",
+            "Optional: WhatsApp and/or email digests when new recommendations appear.",
+            "Click Run capability review once. Review Fleet upgrades; Dismiss ones you do not want.",
+        ]
+    )
+    doc.add_heading("New-agent ideation (efficiency + market)", level=3)
+    numbered(
+        [
+            "Leave Invent new + marketable agents on.",
+            "Click Invent new agents for an ideation-only pass (or rely on the scheduled improve cycle, which also invents when ideation is on).",
+            "Review New agents to build (you/company) vs Market / groundbreaking ideas (proposed name, problem, differentiator, GTM, build complexity).",
+            "Dismiss ideas you skip. Building a proposed agent is a separate product decision — CoS does not auto-create code from the web.",
+            "Prove WhatsApp: `cos invent` should return a short digest of new + market ideas.",
         ]
     )
     add_pic(["02-chief-of-staff.jpg", "02-chief-of-staff.png"], 6.2, "Figure D2 — Console → Chief of Staff")
@@ -638,10 +706,11 @@ def build_doc() -> Document:
     doc.add_heading("Chief of Staff → WhatsApp", level=3)
     bullets(
         [
-            "Trigger: WhatsApp `cos` / `cos fix`, or scheduled health cycle.",
-            "Capability improvements: WhatsApp `cos improve`, Console → Run capability review, or the scheduled improve cycle (default every 24h).",
-            "New / market agents: WhatsApp `cos invent`, or Console → Invent new agents (internal efficiency + groundbreaking product ideas).",
+            "Health: WhatsApp `cos` / `cos fix`, or scheduled health cycle (~30 min).",
+            "Capability improvements: WhatsApp `cos improve`, Console → Run capability review, or scheduled improve cycle (default every 24h). Digests can list fleet upgrades, applied safe config changes, new internal agents, and market ideas.",
+            "New / market agents: WhatsApp `cos invent` / `new agents`, or Console → Invent new agents.",
             "Channel: WhatsApp to CEO contact (optional email digests for improvements).",
+            "Sample health card below; invent/improve digests follow the same WhatsApp thread with sections for Fleet upgrades, New agents, and Market ideas.",
         ]
     )
     add_pic(["sample-cos-whatsapp.jpg", "sample-cos-whatsapp.png"], 5.7, "Figure E1 — Sample Chief of Staff WhatsApp")
@@ -813,6 +882,7 @@ def write_markdown_mirror() -> str:
 Single Word guide for non-technical operators (create, deploy, configure, and operate):
 
 - What each agent does + **where messages go** (WhatsApp / Email / Phone / Notion)
+- **Chief of Staff** full job: health/remediations, continuous capability improvement, invent new efficiency + marketable agents (`cos` / `cos improve` / `cos invent`)
 - **Console UI screenshots** for every agent tab (including Chanakya meeting prep + minutes)
 - **Sample WhatsApp and email messages** for each agent
 - Detailed create-account steps and ordered cloud deploy

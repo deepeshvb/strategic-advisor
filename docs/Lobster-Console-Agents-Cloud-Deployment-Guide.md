@@ -5,6 +5,7 @@
 Single Word guide for non-technical operators (create, deploy, configure, and operate):
 
 - What each agent does + **where messages go** (WhatsApp / Email / Phone / Notion)
+- **Chief of Staff** full job: health/remediations, continuous capability improvement, invent new efficiency + marketable agents (`cos` / `cos improve` / `cos invent`)
 - **Console UI screenshots** for every agent tab (including Chanakya meeting prep + minutes)
 - **Sample WhatsApp and email messages** for each agent
 - Detailed create-account steps and ordered cloud deploy
