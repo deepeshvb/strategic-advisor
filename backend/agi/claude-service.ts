@@ -37,9 +37,9 @@ class ClaudeService {
 
       // Claude Sonnet 4 retired 2026-06-15; Sonnet 5.5 rejects temperature/top_p/top_k.
       const response = await this.client.messages.create({
-        model: 'claude-sonnet-5-5',
-        max_tokens: 16000,
-        output_config: { effort: 'medium' },
+        model: process.env.ANTHROPIC_MODEL || 'claude-sonnet-5-5',
+        max_tokens: 16384,
+        thinking: { type: 'between_tools' },
         system: systemPrompt,
         messages: [
           {
@@ -51,9 +51,10 @@ class ClaudeService {
         ],
       } as never);
 
-      const text = (response.content || [])
-        .filter((block) => block?.type === 'text' && 'text' in block && typeof block.text === 'string' && block.text.trim())
-        .map((block) => ('text' in block ? block.text : ''))
+      const blocks = Array.isArray(response.content) ? response.content : [];
+      const text = blocks
+        .filter((b: any) => b && b.type === 'text' && typeof b.text === 'string')
+        .map((b: any) => b.text)
         .join('\n')
         .trim() || 'No response';
 

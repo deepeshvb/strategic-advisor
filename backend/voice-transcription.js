@@ -149,11 +149,24 @@ async function downloadAudio(mediaUrl, twilioSid, twilioToken) {
   });
 }
 
-/** Get ffmpeg path - prefer bundled ffmpeg-static (in project, always accessible), then FFMPEG_PATH, then PATH */
+/** Get ffmpeg path — on cloud/Docker prefer the OS ffmpeg (apt) over ffmpeg-static (known SIGSEGV source in some containers). */
 export function getFfmpegPath() {
+  const preferSystem =
+    Boolean(process.env.RENDER || process.env.FLY_APP_NAME || process.env.RAILWAY_ENVIRONMENT) ||
+    /^1|true|yes$/i.test(process.env.CLOUD_DEPLOY || '') ||
+    /^1|true|yes$/i.test(process.env.PREFER_SYSTEM_FFMPEG || '');
+
+  if (process.env.FFMPEG_PATH && fs.existsSync(process.env.FFMPEG_PATH)) return process.env.FFMPEG_PATH;
+
+  if (preferSystem) {
+    for (const candidate of ['/usr/bin/ffmpeg', '/bin/ffmpeg', 'ffmpeg']) {
+      if (candidate === 'ffmpeg') return candidate;
+      if (fs.existsSync(candidate)) return candidate;
+    }
+  }
+
   const bundled = path.join(__dirname, '..', 'node_modules', 'ffmpeg-static', process.platform === 'win32' ? 'ffmpeg.exe' : 'ffmpeg');
   if (fs.existsSync(bundled)) return bundled;
-  if (process.env.FFMPEG_PATH && fs.existsSync(process.env.FFMPEG_PATH)) return process.env.FFMPEG_PATH;
   try {
     const fp = require('ffmpeg-static');
     if (fp && typeof fp === 'string' && fs.existsSync(fp)) return fp;

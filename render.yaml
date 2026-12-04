@@ -7,7 +7,7 @@ services:
   - type: web
     name: lobster-console-backend
     runtime: docker
-    plan: starter
+    plan: standard
     healthCheckPath: /health
     dockerContext: .
     dockerfilePath: ./Dockerfile
@@ -23,8 +23,49 @@ services:
         value: "0.0.0.0"
       - key: DATA_DIR
         value: "/data"
+      # Standard ~2GB: give Node enough heap for ~300-mailbox briefing pulls
+      - key: NODE_OPTIONS
+        value: "--max-old-space-size=1536"
+      - key: PREFER_SYSTEM_FFMPEG
+        value: "1"
+      - key: CHANNEL_CACHE_START_DELAY_MS
+        value: "180000"
+      - key: CHANNEL_CACHE_MAX_USERS
+        value: "8"
+      - key: CHANNEL_CACHE_MESSAGES_PER_USER
+        value: "3"
+      - key: CHANNEL_CACHE_CEO_MSGS
+        value: "20"
+      - key: CLOUD_MAX_USERS
+        value: "12"
+      - key: CLOUD_MAX_MESSAGES_PER_USER
+        value: "5"
+      - key: CLOUD_EMPLOYEE_MAX_USERS
+        value: "20"
+      - key: CLOUD_EMPLOYEE_MESSAGES
+        value: "20"
+      - key: CLOUD_PREVIEW_CHARS
+        value: "120"
+      - key: CLOUD_RSS_SKIP_MB
+        value: "1600"
+      - key: CLOUD_REPLY_BUDGET_MS
+        value: "180000"
+      - key: CLOUD_TARGETED_MAX_USERS
+        value: "10"
+      - key: CLOUD_TARGETED_MSGS
+        value: "12"
+      # Full-tenant briefing on Standard (2GB). Caps newest N msgs/mailbox — not entire history.
+      - key: CLOUD_BRIEFING_MAX_USERS
+        value: "300"
+      - key: CLOUD_BRIEFING_MESSAGES_PER_USER
+        value: "8"
+      - key: CLOUD_BRIEFING_CEO_MSGS
+        value: "30"
+      - key: CLOUD_BRIEFING_CTX_CHARS
+        value: "120000"
+      # Avoid WhatsApp spam / extra Twilio work during deploy restart loops
       - key: SKIP_STARTUP_WHATSAPP
-        value: "0"
+        value: "1"
       # Public URL used in OAuth redirects and webhook logs (update after custom domain)
       - key: BACKEND_URL
         sync: false
@@ -62,4 +103,4 @@ services:
       - key: ALPHA_VANTAGE_API_KEY
         sync: false
       - key: MONITORING_INTERVAL_MINUTES
-        value: "15"
+        value: "30"

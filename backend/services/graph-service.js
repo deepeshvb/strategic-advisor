@@ -14,6 +14,32 @@ function getReceivedSinceISO(daysBack) {
 import { Client } from '@microsoft/microsoft-graph-client';
 import 'isomorphic-fetch';
 
+const IS_CLOUD_GRAPH =
+  Boolean(process.env.RENDER || process.env.FLY_APP_NAME || process.env.RAILWAY_ENVIRONMENT) ||
+  /^1|true|yes$/i.test(process.env.CLOUD_DEPLOY || '');
+const PREVIEW_CHARS = IS_CLOUD_GRAPH
+  ? Math.max(80, parseInt(process.env.CLOUD_PREVIEW_CHARS, 10) || 140)
+  : 500;
+
+function mapLeanMailMessage(m, folder) {
+  const base = {
+    subject: m.subject,
+    from: m.from?.emailAddress?.address,
+    fromName: m.from?.emailAddress?.name,
+    toRecipients: (m.toRecipients || []).map((r) => r.emailAddress?.address).filter(Boolean).slice(0, IS_CLOUD_GRAPH ? 8 : 50),
+    ccRecipients: (m.ccRecipients || []).map((r) => r.emailAddress?.address).filter(Boolean).slice(0, IS_CLOUD_GRAPH ? 8 : 50),
+    received: m.receivedDateTime,
+    isRead: m.isRead,
+    preview: m.bodyPreview?.substring(0, PREVIEW_CHARS),
+    folder,
+  };
+  if (!IS_CLOUD_GRAPH) {
+    base.toRecipientsNames = (m.toRecipients || []).map((r) => r.emailAddress?.name).filter(Boolean);
+    base.ccRecipientsNames = (m.ccRecipients || []).map((r) => r.emailAddress?.name).filter(Boolean);
+  }
+  return base;
+}
+
 /**
  * Normalize Azure AD errors into user-friendly messages
  */
@@ -221,23 +247,17 @@ export async function fetchMailInboxAndSentForUser(tenantId, clientId, clientSec
     const userRes = await client.api(`/users/${encodeURIComponent(userPrincipalName)}`).select('id,displayName,mail,userPrincipalName').get();
     const user = userRes;
     const mapMsg = (m, folder) => ({
+      ...mapLeanMailMessage(m, folder),
       user: user.displayName || user.mail || user.userPrincipalName,
       userEmail: user.mail || user.userPrincipalName,
-      subject: m.subject,
-      from: m.from?.emailAddress?.address,
-      fromName: m.from?.emailAddress?.name,
-      toRecipients: (m.toRecipients || []).map((r) => r.emailAddress?.address).filter(Boolean),
-      ccRecipients: (m.ccRecipients || []).map((r) => r.emailAddress?.address).filter(Boolean),
-      toRecipientsNames: (m.toRecipients || []).map((r) => r.emailAddress?.name).filter(Boolean),
-      ccRecipientsNames: (m.ccRecipients || []).map((r) => r.emailAddress?.name).filter(Boolean),
-      received: m.receivedDateTime,
-      isRead: m.isRead,
-      preview: m.bodyPreview?.substring(0, 600),
-      folder,
     });
     const dateFilter = receivedSince ? `receivedDateTime ge '${receivedSince}'` : null;
-    const inboxReq = client.api(`/users/${user.id}/mailFolders/inbox/messages`).top(messagesPerFolder);
-    const sentReq = client.api(`/users/${user.id}/mailFolders/sentitems/messages`).top(messagesPerFolder);
+    const inboxReq = client.api(`/users/${user.id}/mailFolders/inbox/messages`)
+      .select('subject,from,toRecipients,ccRecipients,receivedDateTime,isRead,bodyPreview')
+      .top(messagesPerFolder);
+    const sentReq = client.api(`/users/${user.id}/mailFolders/sentitems/messages`)
+      .select('subject,from,toRecipients,ccRecipients,receivedDateTime,isRead,bodyPreview')
+      .top(messagesPerFolder);
     if (dateFilter) {
       inboxReq.filter(dateFilter);
       sentReq.filter(dateFilter);
@@ -270,12 +290,24 @@ export async function fetchMailFromAllUsers(tenantId, clientId, clientSecret, ma
 
     const client = createGraphClient(token);
 
-    // List users (exclude guests) - up to 500 per request (Graph max $top=999)
-    const usersRes = await client.api('/users').select('id,displayName,mail,userPrincipalName').top(500).get();
-    let users = (usersRes?.value || []).filter((u) => {
-      const upn = (u.userPrincipalName || '').toLowerCase();
-      return !upn.includes('#ext#'); // Exclude guest accounts
-    });
+    // List users (exclude guests). Page the directory so briefing coverage is not stuck at the first ~100 AAD users.
+    const pageSize = 100;
+    const userCap = IS_CLOUD_GRAPH ? Math.min(999, Math.max(maxUsers * 4, 200)) : 999;
+    let users = [];
+    let usersReq = client.api('/users').select('id,displayName,mail,userPrincipalName').top(pageSize);
+    while (users.length < userCap) {
+      const usersRes = await usersReq.get();
+      const batch = (usersRes?.value || []).filter((u) => {
+        const upn = (u.userPrincipalName || '').toLowerCase();
+        return !upn.includes('#ext#'); // Exclude guest accounts
+      });
+      users.push(...batch);
+      const next = usersRes?.['@odata.nextLink'];
+      if (!next || batch.length === 0) break;
+      usersReq = client.api(next.replace('https://graph.microsoft.com/v1.0', ''));
+      if (users.length >= userCap) break;
+    }
+    if (users.length > userCap) users = users.slice(0, userCap);
 
     // Prioritize CEO and requested employee so they're fetched first (critical for employee insights)
     const prioSet = new Set(prioritizeUserEmails.map((e) => (e || '').toLowerCase()).filter(Boolean));
@@ -302,40 +334,38 @@ export async function fetchMailFromAllUsers(tenantId, clientId, clientSecret, ma
       users = [...priority, ...rest];
     }
 
-    const mapMsg = (m, folder) => ({
-      user: null,
-      userEmail: null,
-      subject: m.subject,
-      from: m.from?.emailAddress?.address,
-      fromName: m.from?.emailAddress?.name,
-      toRecipients: (m.toRecipients || []).map((r) => r.emailAddress?.address).filter(Boolean),
-      ccRecipients: (m.ccRecipients || []).map((r) => r.emailAddress?.address).filter(Boolean),
-      toRecipientsNames: (m.toRecipients || []).map((r) => r.emailAddress?.name).filter(Boolean),
-      ccRecipientsNames: (m.ccRecipients || []).map((r) => r.emailAddress?.name).filter(Boolean),
-      received: m.receivedDateTime,
-      isRead: m.isRead,
-      preview: m.bodyPreview?.substring(0, 500),
-      folder,
-    });
-
     const dateFilter = receivedSince ? `receivedDateTime ge '${receivedSince}'` : null;
-    for (const user of users.slice(0, maxUsers)) {
+    // Keep scanning the directory until we collect maxUsers SUCCESSFUL mailboxes.
+    // Many AAD users have no Exchange mailbox; slicing first N alone often left briefings
+    // with only the CEO + 1 shared mailbox on cloud.
+    const candidateLimit = Math.min(users.length, Math.max(maxUsers * 5, maxUsers + 20));
+    let attempted = 0;
+    for (const user of users.slice(0, candidateLimit)) {
+      if (result.byUser.length >= maxUsers) break;
+      attempted++;
       try {
         const perUser = messagesPerUser;
-        const inboxReq = client.api(`/users/${user.id}/mailFolders/inbox/messages`).top(perUser);
-        const sentReq = client.api(`/users/${user.id}/mailFolders/sentitems/messages`).top(perUser);
+        const inboxReq = client.api(`/users/${user.id}/mailFolders/inbox/messages`)
+          .select('subject,from,toRecipients,ccRecipients,receivedDateTime,isRead,bodyPreview')
+          .top(perUser);
+        const sentReq = client.api(`/users/${user.id}/mailFolders/sentitems/messages`)
+          .select('subject,from,toRecipients,ccRecipients,receivedDateTime,isRead,bodyPreview')
+          .top(perUser);
         if (dateFilter) {
           inboxReq.filter(dateFilter);
           sentReq.filter(dateFilter);
         }
         const [inboxRes, sentRes] = await Promise.all([inboxReq.get(), sentReq.get()]);
-        const inboxMsgs = (inboxRes?.value || []).map((m) => ({ ...mapMsg(m, 'inbox'), user: user.displayName || user.mail || user.userPrincipalName, userEmail: user.mail || user.userPrincipalName }));
-        const sentMsgs = (sentRes?.value || []).map((m) => ({ ...mapMsg(m, 'sent'), user: user.displayName || user.mail || user.userPrincipalName, userEmail: user.mail || user.userPrincipalName }));
+        const inboxMsgs = (inboxRes?.value || []).map((m) => ({ ...mapLeanMailMessage(m, 'inbox'), user: user.displayName || user.mail || user.userPrincipalName, userEmail: user.mail || user.userPrincipalName }));
+        const sentMsgs = (sentRes?.value || []).map((m) => ({ ...mapLeanMailMessage(m, 'sent'), user: user.displayName || user.mail || user.userPrincipalName, userEmail: user.mail || user.userPrincipalName }));
         const messages = [...inboxMsgs, ...sentMsgs].sort((a, b) => new Date(b.received || 0) - new Date(a.received || 0));
         result.byUser.push({ user: user.displayName || user.mail, userPrincipalName: user.userPrincipalName, messages });
       } catch (_) {
         // User may not have mailbox or access denied
       }
+    }
+    if (IS_CLOUD_GRAPH) {
+      console.log(`☁️ Graph mailboxes: ${result.byUser.length}/${maxUsers} succeeded after trying ${attempted} directory users`);
     }
 
     return result;

@@ -1,5 +1,41 @@
 /** Version marker - bump to verify new code is deployed */
-const BACKEND_VERSION = '2025-02-13-employee-insights-fix';
+const BACKEND_VERSION = '2026-12-04-full-tenant-briefings';
+
+/** Effective cloud briefing Graph caps (safe to expose on /health — not secrets). */
+function getCloudBriefingCaps() {
+  return {
+    maxUsers: Math.min(500, Math.max(30, parseInt(process.env.CLOUD_BRIEFING_MAX_USERS, 10) || 300)),
+    messagesPerUser: Math.min(25, Math.max(3, parseInt(process.env.CLOUD_BRIEFING_MESSAGES_PER_USER, 10) || 8)),
+    ceoMsgs: Math.min(80, Math.max(12, parseInt(process.env.CLOUD_BRIEFING_CEO_MSGS, 10) || 30)),
+    ctxChars: Math.max(55000, parseInt(process.env.CLOUD_BRIEFING_CTX_CHARS, 10) || 120000),
+    nodeOptions: process.env.NODE_OPTIONS || null,
+  };
+}
+
+/** Cloud caps for cross-mailbox sender search (was 80×100 and hung after WhatsApp ack). */
+function getTargetedSearchLimits(comprehensive, employeeCount = 1) {
+  if (!IS_CLOUD) {
+    return {
+      maxUsers: comprehensive ? 80 : (employeeCount ? 80 : 30),
+      msgsPerMailbox: comprehensive ? 100 : (employeeCount ? 100 : 50),
+    };
+  }
+  return {
+    maxUsers: Math.min(15, Math.max(1, parseInt(process.env.CLOUD_TARGETED_MAX_USERS, 10) || 10)),
+    msgsPerMailbox: Math.min(25, Math.max(1, parseInt(process.env.CLOUD_TARGETED_MSGS, 10) || 12)),
+  };
+}
+
+function getCloudDaysBack(comprehensive, hasEmployeeNames) {
+  let daysBack = comprehensive ? 365 : (hasEmployeeNames ? 180 : 90);
+  if (IS_CLOUD) daysBack = Math.min(daysBack, comprehensive ? 45 : 21);
+  return daysBack;
+}
+
+function getReplyBudgetMs() {
+  if (!IS_CLOUD) return parseInt(process.env.REPLY_BUDGET_MS, 10) || 600000;
+  return Math.max(30000, parseInt(process.env.CLOUD_REPLY_BUDGET_MS, 10) || 90000);
+}
 import express from 'express';
 import multer from 'multer';
 import dotenv from 'dotenv';
@@ -33,6 +69,7 @@ if (!backendHadVars) {
 }
 
 import { transcribeVoiceNote, getFfmpegPath } from './voice-transcription.js';
+import { createEmailCompliance } from './communications/email-compliance.js';
 // Cloud: mount a persistent disk at DATA_DIR (default /data). Local: backend/.
 const DATA_DIR = process.env.DATA_DIR
   ? path.resolve(process.env.DATA_DIR)
@@ -51,6 +88,18 @@ const BEER_MULE_STATE_PATH = path.join(DATA_DIR, 'beer-mule-state.json');
 if (DATA_DIR !== __dirname) {
   console.log(`💾 Persistent data dir: ${DATA_DIR}`);
 }
+
+const emailCompliance = createEmailCompliance({
+  dataDir: DATA_DIR,
+  loadConfig: () => {
+    try {
+      if (fs.existsSync(CONFIG_PATH)) return JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
+    } catch (_) {
+      /* ignore */
+    }
+    return {};
+  },
+});
 
 const app = express();
 // Cloud hosts (Render/Fly/Railway) inject PORT; keep BACKEND_PORT for local Windows installs.
@@ -191,22 +240,290 @@ function getBriefingUnavailableHtml(reason) {
     ${tableBlock}`;
 }
 
+/**
+ * Unified outbound send with CAN-SPAM footer + List-Unsubscribe headers.
+ * kind: 'transactional' (default) | 'commercial'
+ * Commercial/marketing recipients who unsubscribed are skipped.
+ */
+async function sendCompliantEmail({ to, subject, html, text, kind = 'transactional' }) {
+  if (!to || (!useSendGrid && !emailTransporter)) return { sent: false, reason: 'not_configured' };
+  const fromAddr = process.env.SENDGRID_FROM || emailFromAddress || process.env.EMAIL_USER || process.env.GMAIL_USER;
+  const from = `Strategic AI Advisor <${fromAddr}>`;
+  const { payload, suppressed } = emailCompliance.buildMailPayload({
+    to,
+    from,
+    subject,
+    html,
+    text,
+    kind,
+  });
+  if (suppressed && (kind === 'commercial' || kind === 'marketing')) {
+    console.log('📧 Skipped commercial email (unsubscribed):', String(to).replace(/^(.{2}).*@/, '$1***@'));
+    return { sent: false, reason: 'unsubscribed' };
+  }
+  if (!emailCompliance.getSenderIdentity().addressConfigured) {
+    console.warn('⚠️ COMPANY_PHYSICAL_ADDRESS / senderPhysicalAddress not set — CAN-SPAM requires a valid physical postal address on commercial mail.');
+  }
+  if (useSendGrid) {
+    try {
+      await sgMail.send(payload);
+      return { sent: true };
+    } catch (e) {
+      if ((e?.response?.body?.errors?.[0]?.message || '').includes('authorization') && emailTransporter) {
+        console.warn('⚠️ SendGrid failed (invalid API key?), falling back to SMTP');
+        await emailTransporter.sendMail({
+          from: payload.from,
+          to: payload.to,
+          subject: payload.subject,
+          html: payload.html,
+          text: payload.text,
+          headers: payload.headers,
+        });
+        return { sent: true, via: 'smtp_fallback' };
+      }
+      throw e;
+    }
+  }
+  await emailTransporter.sendMail({
+    from: payload.from,
+    to: payload.to,
+    subject: payload.subject,
+    html: payload.html,
+    text: payload.text,
+    headers: payload.headers,
+  });
+  return { sent: true };
+}
+
 // Helper: send email briefing to admin (from config). Optional customHtml; otherwise includes company status.
-async function sendEmailBriefing(toEmail, subjectSuffix = '', customHtml = null) {
-  if (!toEmail) return;
-  const from = `Strategic AI Advisor <${emailFromAddress || process.env.EMAIL_USER || process.env.GMAIL_USER}>`;
+// Scheduled briefings are commercial/relationship digests — include full CAN-SPAM footer.
+async function sendEmailBriefing(toEmail, subjectSuffix = '', customHtml = null, opts = {}) {
+  if (!toEmail) return { sent: false, reason: 'no_recipient' };
+  const kind = opts.kind || (String(subjectSuffix).includes('requested') || String(subjectSuffix).includes('Test') ? 'transactional' : 'commercial');
   const subject = `☀️ Briefing ${subjectSuffix} - ${new Date().toLocaleDateString()} ${new Date().toLocaleTimeString()}`;
   const hasCustom = customHtml != null && customHtml !== '' && String(customHtml).trim() !== 'null';
   const companyBlock = hasCustom ? customHtml : getCompanyBriefingHtml();
   if (!hasCustom) console.log('📧 sendEmailBriefing: no custom content — using getCompanyBriefingHtml() [All systems operational]');
   const html = `<h2>Strategic AI Advisor Briefing</h2><p>Your daily briefing is ready.</p>${companyBlock}<p>— Your Strategic AI Advisor</p>`;
+  return sendCompliantEmail({ to: toEmail, subject, html, kind });
+}
 
-  if (useSendGrid) {
-    const sgFrom = process.env.SENDGRID_FROM || emailFromAddress;
-    await sgMail.send({ to: toEmail, from: `Strategic AI Advisor <${sgFrom}>`, subject, html });
-  } else if (emailTransporter) {
-    await emailTransporter.sendMail({ from, to: toEmail, subject, html });
+/** Convert briefing HTML into WhatsApp-friendly plain text. */
+function htmlBriefingToPlainText(html) {
+  if (!html) return '';
+  return String(html)
+    .replace(/<script[\s\S]*?<\/script>/gi, '')
+    .replace(/<style[\s\S]*?<\/style>/gi, '')
+    .replace(/<\/(h[1-6]|p|div|tr|li|ul|ol|br|hr)>/gi, '\n')
+    .replace(/<(br|hr)\s*\/?>/gi, '\n')
+    .replace(/<li[^>]*>/gi, '• ')
+    .replace(/<[^>]+>/g, '')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'")
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+/** Compact one mail item for briefing prompts (keeps more mailboxes inside the char budget). */
+function compactBriefingMail(m, ceoEmailsLower) {
+  const to = (m.toRecipients || []).map((x) => String(x || '').toLowerCase());
+  const cc = (m.ccRecipients || []).map((x) => String(x || '').toLowerCase());
+  const ceoCopied = ceoEmailsLower.some((e) => to.includes(e) || cc.includes(e));
+  return {
+    subject: m.subject,
+    from: m.fromName ? `${m.fromName} <${m.from || ''}>` : m.from,
+    to: (m.toRecipients || []).slice(0, 6),
+    cc: (m.ccRecipients || []).slice(0, 4),
+    received: m.received,
+    isRead: m.isRead,
+    folder: m.folder,
+    preview: (m.preview || '').slice(0, 120),
+    ceoCopied,
+  };
+}
+
+/**
+ * Build briefing context that FAIRLY covers all mailboxes instead of JSON-slicing after the CEO inbox.
+ * Prioritizes not-copied threads from employee mailboxes — the main CEO ask.
+ */
+function buildBalancedBriefingContext(channelData, opts = {}) {
+  const ctxLimit = opts.ctxLimit || 70000;
+  const ceoEmailsLower = (opts.ceoEmails || [])
+    .map((e) => String(e || '').toLowerCase().trim())
+    .filter(Boolean);
+
+  const mailboxUsers = [];
+  const mailboxBuckets = []; // { company, label, key, isCeo, messages }
+  for (const c of channelData.companies || []) {
+    for (const u of c.channels?.email?.byUser || []) {
+      const label = u.user || u.userPrincipalName || u.userEmail || 'unknown';
+      const key = String(u.userPrincipalName || u.userEmail || label).toLowerCase();
+      mailboxUsers.push(label);
+      const isCeo = ceoEmailsLower.some((e) => key.includes(e) || e.includes(key));
+      const msgs = (u.messages || []).map((m) => compactBriefingMail(m, ceoEmailsLower));
+      // Prefer not-copied items in employee mailboxes
+      msgs.sort((a, b) => {
+        if (!isCeo) {
+          if (a.ceoCopied !== b.ceoCopied) return a.ceoCopied ? 1 : -1;
+        }
+        return new Date(b.received || 0) - new Date(a.received || 0);
+      });
+      mailboxBuckets.push({ company: c.company || c.name || c.companyId, label, key, isCeo, messages: msgs });
+    }
   }
+  const uniqueMailboxes = [...new Set(mailboxUsers)];
+
+  const teamsMsgs = [];
+  const calendarEvents = [];
+  for (const c of channelData.companies || []) {
+    for (const m of c.channels?.teams?.recentMessages || []) {
+      const preview = (m.preview || m.bodyPreview || m.text || m.body || '').toString().replace(/\s+/g, ' ').trim();
+      if (!preview && !m.subject) continue;
+      teamsMsgs.push({
+        company: c.company || c.name,
+        team: m.team,
+        channel: m.channel,
+        from: m.from || m.fromName,
+        created: m.created,
+        preview: preview.slice(0, 180),
+      });
+    }
+    const calItems = [
+      ...(c.channels?.calendar?.todayEvents || []),
+      ...(c.channels?.calendar?.upcoming || []),
+      ...(c.channels?.calendar?.events || []),
+    ];
+    for (const e of calItems) {
+      calendarEvents.push({
+        company: c.company || c.name,
+        subject: e.subject,
+        start: e.start,
+        end: e.end,
+        location: e.location || null,
+        organizer: e.organizer || null,
+        attendees: (e.attendees || []).slice(0, 8),
+        preview: (e.bodyPreview || e.preview || '').toString().replace(/\s+/g, ' ').trim().slice(0, 160) || null,
+      });
+    }
+  }
+
+  const rosterLine = `[BRIEFING SCOPE: ${uniqueMailboxes.length} mailboxes: ${uniqueMailboxes.slice(0, 80).join('; ')}${uniqueMailboxes.length > 80 ? '; …' : ''}.
+Teams messages in dataset: ${teamsMsgs.length}. Calendar events: ${calendarEvents.length}.
+Cover the WHOLE company. Highlight threads where ceoCopied=false (CEO not on to/cc). Do not pretend only the CEO mailbox exists.]`;
+
+  // Reserve Teams/calendar first so mailbox packing cannot wipe channel detail at the end of JSON.
+  let remaining = Math.max(8000, ctxLimit - rosterLine.length - 800);
+  const sideBudget = Math.min(22000, Math.floor(remaining * 0.28));
+  const teamsSlice = [];
+  let sideUsed = 2;
+  for (const t of teamsMsgs.slice(0, 60)) {
+    const piece = JSON.stringify(t);
+    if (sideUsed + piece.length + 1 > sideBudget) break;
+    teamsSlice.push(t);
+    sideUsed += piece.length + 1;
+  }
+  const calSlice = [];
+  for (const e of calendarEvents.slice(0, 40)) {
+    const piece = JSON.stringify(e);
+    if (sideUsed + piece.length + 1 > sideBudget) break;
+    calSlice.push(e);
+    sideUsed += piece.length + 1;
+  }
+  remaining -= sideUsed;
+
+  const ceoBuckets = mailboxBuckets.filter((b) => b.isCeo);
+  const otherBuckets = mailboxBuckets.filter((b) => !b.isCeo);
+  const ceoBudget = Math.min(Math.floor(remaining * 0.2), 16000);
+  const otherBudget = remaining - ceoBudget;
+
+  function packBuckets(buckets, budget) {
+    const out = buckets.map((b) => ({
+      company: b.company,
+      mailbox: b.label,
+      isCeoMailbox: b.isCeo,
+      messages: [],
+      notCopiedCount: 0,
+    }));
+    if (!buckets.length || budget < 200) return out;
+    const per = Math.max(400, Math.floor(budget / buckets.length));
+    let used = 2;
+    // Round-robin so early CEO truncation cannot wipe employee mailboxes
+    let added = true;
+    const idx = buckets.map(() => 0);
+    while (added && used < budget) {
+      added = false;
+      for (let i = 0; i < buckets.length; i++) {
+        const b = buckets[i];
+        if (idx[i] >= b.messages.length) continue;
+        const msg = b.messages[idx[i]];
+        const piece = JSON.stringify(msg);
+        const mailboxOverhead = out[i].messages.length === 0 ? JSON.stringify({ company: b.company, mailbox: b.label }).length + 40 : 0;
+        if (used + piece.length + mailboxOverhead + 1 > budget) continue;
+        // Soft per-mailbox cap, then allow leftovers in a second pass via round-robin
+        const mailboxUsed = JSON.stringify(out[i].messages).length;
+        if (mailboxUsed + piece.length > per * 1.35 && out.some((o, j) => j !== i && idx[j] < buckets[j].messages.length)) {
+          continue;
+        }
+        out[i].messages.push(msg);
+        if (msg.ceoCopied === false) out[i].notCopiedCount += 1;
+        idx[i] += 1;
+        used += piece.length + 1;
+        added = true;
+      }
+    }
+    return out.filter((o) => o.messages.length > 0 || buckets.length <= 3);
+  }
+
+  const packedCeo = packBuckets(ceoBuckets, ceoBudget);
+  const packedOthers = packBuckets(otherBuckets, otherBudget);
+  const notCopiedTotal = [...packedCeo, ...packedOthers].reduce((s, b) => s + (b.notCopiedCount || 0), 0);
+
+  // Put teams/calendar BEFORE large mailbox arrays so a hard char cut cannot drop channel text.
+  const payload = {
+    mailboxesIncluded: uniqueMailboxes.length,
+    notCopiedMessagesIncluded: notCopiedTotal,
+    teamsMessageCount: teamsSlice.length,
+    calendarEventCount: calSlice.length,
+    teams: teamsSlice,
+    calendar: calSlice,
+    ceoMailboxes: packedCeo,
+    employeeMailboxes: packedOthers,
+  };
+
+  let jsonStr = JSON.stringify(payload, null, 2);
+  // If still over limit, shrink employee mailboxes first (keep teams/calendar intact).
+  while (rosterLine.length + 2 + jsonStr.length > ctxLimit && payload.employeeMailboxes.length) {
+    const last = payload.employeeMailboxes[payload.employeeMailboxes.length - 1];
+    if (last.messages?.length) last.messages.pop();
+    else payload.employeeMailboxes.pop();
+    jsonStr = JSON.stringify(payload, null, 2);
+  }
+  while (rosterLine.length + 2 + jsonStr.length > ctxLimit && payload.ceoMailboxes.length) {
+    const last = payload.ceoMailboxes[payload.ceoMailboxes.length - 1];
+    if (last.messages?.length) last.messages.pop();
+    else payload.ceoMailboxes.pop();
+    jsonStr = JSON.stringify(payload, null, 2);
+  }
+  const contextStr = `${rosterLine}\n\n${jsonStr}`;
+  console.log(
+    `📊 Briefing context pack: ${uniqueMailboxes.length} mailboxes, ` +
+    `${packedCeo.reduce((s, b) => s + b.messages.length, 0)} CEO msgs, ` +
+    `${packedOthers.reduce((s, b) => s + b.messages.length, 0)} employee msgs, ` +
+    `${notCopiedTotal} not-copied, ${teamsSlice.length} Teams (with text), ${calSlice.length} calendar, ${contextStr.length} chars`
+  );
+  return {
+    contextStr,
+    uniqueMailboxes,
+    totalMessages: mailboxBuckets.reduce((s, b) => s + b.messages.length, 0),
+    totalTeams: teamsMsgs.length,
+    packedEmployeeMailboxes: packedOthers.length,
+    notCopiedTotal,
+  };
 }
 
 // Generate live briefing HTML (and optional short voice script) from real channel data.
@@ -217,18 +534,47 @@ async function generateLiveBriefingHtml(mode, opts = {}) {
   const label = isMorning ? 'Start of day' : 'End of day';
   try {
     console.log(`📊 Fetching live channel data for ${label} briefing...`);
-    const channelData = await fetchAllChannelDataForContext();
+    // Do NOT use the lean background cache for briefings on cloud — that cache is intentionally
+    // tiny (≈8×3) for memory safety and only covers a couple of mailboxes. Briefings need a
+    // dedicated company-wide pull (still capped for Render starter).
+    let channelData = null;
+    if (!IS_CLOUD) {
+      channelData = getCachedChannelData();
+      if (channelData) {
+        console.log(`📊 ${label} briefing: using channel cache (age ${Math.round((Date.now() - channelDataCache.timestamp) / 1000)}s)`);
+      }
+    }
+    if (!channelData) {
+      channelData = await withHeavyFetch(`briefing-${mode}`, () =>
+        fetchAllChannelDataForContext(null, { briefingMode: true, cacheMode: false })
+      );
+      if (!channelData) {
+        // Memory pressure — fall back to whatever lean cache exists rather than failing hard.
+        channelData = getCachedChannelData();
+        if (channelData) {
+          console.warn(`📊 ${label} briefing: heavy fetch skipped (RSS); using lean cache fallback`);
+        }
+      } else {
+        const mailboxes = (channelData.companies || []).reduce((s, c) => s + (c.channels?.email?.byUser?.length || 0), 0);
+        console.log(`📊 ${label} briefing: dedicated company-wide fetch — ${mailboxes} mailboxes`);
+      }
+    }
     let contextStr = '';
     if (channelData?.companies?.length) {
-      const jsonStr = JSON.stringify(channelData, null, 2);
-      const ctxLimit = 60000;
-      contextStr = jsonStr.length > ctxLimit ? jsonStr.slice(0, ctxLimit) + '\n...[truncated]' : jsonStr;
-      const totalMessages = (channelData.companies || []).reduce((sum, c) => {
-        const byUser = c.channels?.email?.byUser || [];
-        return sum + byUser.reduce((s, u) => s + (u.messages?.length || 0), 0);
-      }, 0);
-      const totalTeams = (channelData.companies || []).reduce((sum, c) => sum + (c.channels?.teams?.recentMessages?.length || 0), 0);
-      console.log(`Live briefing: using channel data for ${channelData.companies.length} company/companies (${contextStr.length} chars) — ${totalMessages} emails, ${totalTeams} Teams messages`);
+      const cfg = loadConfig();
+      const ceoEmails = [
+        cfg?.ceo?.email,
+        process.env.CEO_EMAIL,
+        ...(channelData.companies || []).map((c) => c.channels?.email?.adminEmail),
+        'deepesh.vellore@jerseytechpartners.com',
+      ].filter(Boolean);
+      const ctxLimit = IS_CLOUD ? getCloudBriefingCaps().ctxChars : 120000;
+      const packed = buildBalancedBriefingContext(channelData, { ctxLimit, ceoEmails });
+      contextStr = packed.contextStr;
+      const uniqueMailboxes = packed.uniqueMailboxes;
+      const totalMessages = packed.totalMessages;
+      const totalTeams = packed.totalTeams;
+      console.log(`Live briefing: using channel data for ${channelData.companies.length} company/companies (${contextStr.length} chars) — ${uniqueMailboxes.length} mailboxes, ${totalMessages} emails, ${totalTeams} Teams messages, ${packed.packedEmployeeMailboxes} employee mailboxes in prompt, ${packed.notCopiedTotal} not-copied`);
       if (totalMessages === 0 && totalTeams === 0) {
         contextStr = `[The following JSON is the live fetch result. It has ZERO emails and ZERO Teams messages. Tell the CEO: "Live data was fetched from your configured channels but no emails or Teams messages were returned. This may be due to permissions, date range, or the mailboxes being empty. Check Azure app permissions (Mail.Read, etc.) and admin consent."]\n\n` + contextStr;
       }
@@ -240,15 +586,22 @@ async function generateLiveBriefingHtml(mode, opts = {}) {
         : '';
       contextStr = `[Data fetch failed: ${reason}. Tell the user: We couldn't pull data from your channels.${timeoutHint} To see the exact error, open http://localhost:3000/api/briefing-health in your browser (backend must be running). Then fix Azure/M365 credentials in Config Dashboard and ensure monitorAllUserMailboxes is enabled for at least one company.]`;
     }
-    const unreadFocus = `CRITICAL: The data includes isRead (true/false), toRecipients, ccRecipients, and folder (inbox/sent). You MUST prioritize and explicitly mention:
-- UNREAD emails (isRead: false) and unread or recent Teams messages the CEO may not have seen.
-- Emails and threads where the CEO is NOT in toRecipients or ccRecipients (conversations they are not copied on).
-- Emails sent directly TO the CEO (inbox, toRecipients) that are unread or need attention.
-Do not give a generic "all good" summary when there is real unread or not-copied content—summarize that content.`;
-    const noHallucination = `STRICT: Only mention people, email addresses, subjects, and message content that appear EXACTLY in the JSON data below. Do NOT invent, infer, or add any names, emails, or threads that are not present in the data. If the data is empty or has no items in a category, say so; do not fill with made-up examples.`;
+    const companyWideFocus = `CRITICAL: This is a COMPANY-WIDE briefing across employee mailboxes (monitorAllUserMailboxes), not a CEO-inbox-only digest.
+The JSON is already balanced: use employeeMailboxes AND ceoMailboxes AND teams/calendar. Messages have ceoCopied true/false — treat ceoCopied=false as "CEO not copied / not on to/cc".
+State mailbox scope up front (mailboxesIncluded, how many employee vs CEO mailboxes have messages in this prompt). If mailboxesIncluded is less than the full tenant, say the cloud scan capped coverage and still report what is in the data.
+Include RECENT activity from employees whether messages are read or unread — do NOT limit the briefing to isRead:false only.
+Prioritize what the CEO needs to be AWARE OF or CONCERNED ABOUT:
+- Threads with ceoCopied=false (not copied) — escalate risk, client issues, HR attrition, payroll, escalations, blocked work, negative/frustrated tone
+- Sentiment / tone: call out frustration, urgency, conflict, praise, or risk language when evident in subjects/previews (do not invent tone)
+- Unread items the CEO may have missed
+- Direct emails to the CEO that need a decision
+- Important Teams/calendar items when present
+- Cross-company or client-facing issues (Presidio, Amex GBT, vendors, hiring, ops)
+Do not give a generic "all good" summary when the JSON has real content. If employeeMailboxes is empty, say company-wide visibility failed; do not invent not-copied threads.`;
+    const noHallucination = `STRICT: Only mention people, email addresses, subjects, and message content that appear EXACTLY in the JSON data below. Do NOT invent, infer, or add any names, emails, or threads that are not present in the data. Sentiment labels must be grounded in wording that appears in the data. If the data is empty or has no items in a category, say so; do not fill with made-up examples.`;
     const instruction = isMorning
-      ? `Using the live data below (unread/recent emails and Teams for all employees in configured companies), produce a concise START-OF-DAY briefing for the CEO. ${noHallucination} ${unreadFocus} Include: what they need to be aware of, urgent items, key threads they are not copied on, and unread or direct emails. Output valid HTML only (no markdown): use <h3>, <ul>, <li>, <p>, <strong>. Keep it scannable and actionable.`
-      : `Using the live data below (emails and Teams for all employees), produce a concise END-OF-DAY summary for the CEO. ${noHallucination} ${unreadFocus} Include: what happened today, follow-ups for tomorrow, and any unread or not-copied items to be aware of. Output valid HTML only (no markdown): use <h3>, <ul>, <li>, <p>, <strong>. Keep it scannable.`;
+      ? `Using the live data below (recent emails and Teams across monitored employee mailboxes), produce a concise START-OF-DAY briefing for the CEO. ${noHallucination} ${companyWideFocus} Lead with concerns and not-copied items, then decisions needed, then awareness. Output valid HTML only (no markdown): use <h3>, <ul>, <li>, <p>, <strong>. Keep it scannable and actionable.`
+      : `Using the live data below (emails and Teams across monitored employee mailboxes), produce a concise END-OF-DAY summary for the CEO. ${noHallucination} ${companyWideFocus} Lead with concerns and not-copied items, then follow-ups for tomorrow. Output valid HTML only (no markdown): use <h3>, <ul>, <li>, <p>, <strong>. Keep it scannable.`;
     let response = await askAI(instruction, contextStr);
     let raw = (response || '').trim();
     let html = raw.replace(/^```html?\s*/i, '').replace(/\s*```\s*$/i, '').trim();
@@ -290,24 +643,13 @@ Do not give a generic "all good" summary when there is real unread or not-copied
   }
 }
 
-// Helper: send custom email reply (for agent responses via email)
-async function sendEmailReply(toEmail, subject, bodyText) {
+// Helper: send custom email reply (for agent responses via email).
+// opts.kind: 'transactional' (default) | 'commercial'
+async function sendEmailReply(toEmail, subject, bodyText, opts = {}) {
   if (!toEmail || (!useSendGrid && !emailTransporter)) return;
-  const html = `<div style="font-family:'Aptos',Aptos,'Segoe UI',sans-serif;font-size:12pt;max-width:600px"><pre style="font-family:inherit;font-size:12pt;white-space:pre-wrap;word-wrap:break-word;margin:0">${bodyText.replace(/</g, '&lt;').replace(/>/g, '&gt;')}</pre></div>`;
-  const from = `Strategic AI Advisor <${emailFromAddress || process.env.EMAIL_USER || process.env.GMAIL_USER}>`;
-  const fromAddr = process.env.SENDGRID_FROM || emailFromAddress;
-  if (useSendGrid) {
-    try {
-      await sgMail.send({ to: toEmail, from: `Strategic AI Advisor <${fromAddr}>`, subject, html });
-    } catch (e) {
-      if ((e?.response?.body?.errors?.[0]?.message || '').includes('authorization') && emailTransporter) {
-        console.warn('⚠️ SendGrid failed (invalid API key?), falling back to SMTP');
-        await emailTransporter.sendMail({ from, to: toEmail, subject, html });
-      } else throw e;
-    }
-  } else if (emailTransporter) {
-    await emailTransporter.sendMail({ from, to: toEmail, subject, html });
-  }
+  const kind = opts.kind || 'transactional';
+  const html = `<div style="font-family:'Aptos',Aptos,'Segoe UI',sans-serif;font-size:12pt;max-width:600px"><pre style="font-family:inherit;font-size:12pt;white-space:pre-wrap;word-wrap:break-word;margin:0">${String(bodyText).replace(/</g, '&lt;').replace(/>/g, '&gt;')}</pre></div>`;
+  await sendCompliantEmail({ to: toEmail, subject, html, text: String(bodyText), kind });
 }
 
 /** Detect if the user is asking for a draft email response (with tone/style options). */
@@ -435,10 +777,40 @@ app.post('/webhook/email', upload.any(), async (req, res) => {
 
   const rawEmailBodyForDraft = text ? String(text).slice(0, 12000) : ''; // keep for draft-reply context
   text = stripEmailSignature(text);
+  // SendGrid raw MIME often yields only a signature; fall back to subject as the request
+  if ((!text || text.length < 40) && subject) {
+    console.log('📧 Inbound email body empty/signature-only — using subject as query:', subject);
+    text = subject;
+  }
   const lowerSubject = subject.toLowerCase();
   const lowerText = text.toLowerCase();
+
+  // CAN-SPAM: honor plain-language unsubscribe replies promptly
+  const wantsUnsubscribe =
+    /^(unsubscribe|opt[\s-]?out|stop|remove me)\b/i.test(lowerSubject.trim()) ||
+    /^(unsubscribe|opt[\s-]?out|stop|remove me)\b/i.test(lowerText.trim()) ||
+    (lowerSubject.includes('unsubscribe') && lowerText.length < 200);
+  if (wantsUnsubscribe && senderEmail) {
+    emailCompliance.recordUnsubscribe(senderEmail, { source: 'inbound-email-reply' });
+    try {
+      await sendEmailReply(
+        senderEmail,
+        'Re: Unsubscribed',
+        `You have been unsubscribed from marketing emails (${senderEmail}). Transactional replies you request may still be delivered.`,
+        { kind: 'transactional' }
+      );
+    } catch (e) {
+      console.warn('📧 Unsubscribe confirmation send failed:', e.message);
+    }
+    console.log('📧 CAN-SPAM unsubscribe via inbound email:', senderEmail);
+    return;
+  }
+
   const wantsBriefing =
-    lowerSubject === 'brief' || lowerSubject === 'briefing' || lowerSubject === 'status' || lowerText === 'brief' || lowerText === 'briefing' || lowerText === 'status' || /\b(status|briefing|brief)\b/.test(lowerText);
+    lowerSubject === 'brief' || lowerSubject === 'briefing' || lowerSubject === 'status' ||
+    lowerText === 'brief' || lowerText === 'briefing' || lowerText === 'status' ||
+    /\b(status|briefing|brief)\b/.test(lowerSubject) ||
+    /\b(status|briefing|brief)\b/.test(lowerText);
 
   const wantsKandidly = (lowerSubject.includes('kandidly') || lowerText.includes('kandidly') || lowerSubject.includes('screen candidate') || lowerText.includes('screen candidate') || lowerSubject.includes('hiring screen') || lowerText.includes('hiring screen')) && (loadConfig()?.kandidly?.enabled === true);
 
@@ -541,19 +913,49 @@ app.post('/webhook/email', upload.any(), async (req, res) => {
   }
 
   if (wantsBriefing) {
-    try {
-      const out = await generateLiveBriefingHtml('morning');
-      const liveHtml = out && (typeof out === 'string' ? out : out.html);
-      const body = liveHtml || getBriefingUnavailableHtml('Live data fetch or AI summary failed.');
-      await sendEmailBriefing(recipient, '(requested via email)', body);
-      console.log('📧 Briefing sent to', recipient, 'via inbound email', liveHtml ? '(live)' : '(fallback)');
-    } catch (e) {
-      console.error('Inbound email briefing failed:', e.message);
-    }
+    // Do not block the webhook handler on a 10–40 min Graph pull; ack immediately then finish async.
+    (async () => {
+      try {
+        try {
+          await sendEmailReply(
+            recipient,
+            `Re: ${subject.slice(0, 50) || 'Briefing'} — working on it`,
+            'Got it. Building your company-wide briefing now (many mailboxes + Teams). This often takes several minutes on the cloud backend — you will get a second email with the full briefing.'
+          );
+        } catch (ackErr) {
+          console.warn('📧 Briefing ack failed (SendGrid may be paused):', ackErr.message);
+        }
+        const out = await generateLiveBriefingHtml('morning');
+        const liveHtml = out && (typeof out === 'string' ? out : out.html);
+        const body = liveHtml || getBriefingUnavailableHtml('Live data fetch or AI summary failed.');
+        await sendEmailBriefing(recipient, '(requested via email)', body);
+        console.log('📧 Briefing sent to', recipient, 'via inbound email', liveHtml ? '(live)' : '(fallback)');
+      } catch (e) {
+        console.error('Inbound email briefing failed:', e.message);
+        try {
+          await sendEmailReply(
+            recipient,
+            `Re: ${subject.slice(0, 50) || 'Briefing'} — error`,
+            `I started your briefing but hit an error before I could finish: ${e.message}\n\nPlease try WhatsApp "brief", or check Render logs for generateLiveBriefingHtml / Graph errors.`
+          );
+        } catch (_) {}
+      }
+    })();
   } else if (text) {
     // Arbitrary query - process like WhatsApp/SMS
     (async () => {
       try {
+        try {
+          await sendEmailReply(
+            recipient,
+            `Re: ${subject.slice(0, 50) || 'Strategic Advisor'} — working on it`,
+            'Got it. Looking this up now — you should get a full reply shortly. On the cloud backend this usually takes under 2 minutes.'
+          );
+        } catch (ackErr) {
+          console.warn('📧 Email ack failed (SendGrid may be paused):', ackErr.message);
+        }
+        const budgetMs = getReplyBudgetMs();
+        const runEmailAgent = async () => {
         // Henry: confirm buy (price monitor) – attempt to book pending flight with Amadeus
         if (parseHenryConfirmBuy(text) && (loadConfig()?.travelAgent?.enabled ?? process.env.TRAVEL_AGENT_ENABLED === 'true')) {
           const bookResult = await tryHenryPriceMonitorConfirmBuy();
@@ -591,8 +993,9 @@ app.post('/webhook/email', upload.any(), async (req, res) => {
           return;
         }
         const { employeeNames, comprehensive } = extractEmployeeNameFromQuery(text);
-        const daysBack = comprehensive ? 365 : (employeeNames.length ? 180 : 90);
+        const daysBack = getCloudDaysBack(comprehensive, employeeNames.length > 0);
         const receivedSince = getReceivedSinceISO(daysBack);
+        const targetedLimits = getTargetedSearchLimits(comprehensive, employeeNames.length);
         let channelData;
         if (employeeNames.length > 0) {
           const cached = getCachedChannelData();
@@ -603,7 +1006,12 @@ app.post('/webhook/email', upload.any(), async (req, res) => {
             channelData = await fetchAllChannelDataForContext(employeeNames, { comprehensive, daysBack, receivedSince });
           }
           for (const employeeName of employeeNames) {
-              const employeeData = await fetchChannelDataForEmployee(employeeName, { receivedSince, messagesPerUser: comprehensive ? 300 : (employeeNames.length ? 220 : 150) });
+              const employeeData = await fetchChannelDataForEmployee(employeeName, {
+                receivedSince,
+                messagesPerUser: IS_CLOUD
+                  ? (comprehensive ? 25 : 20)
+                  : (comprehensive ? 300 : (employeeNames.length ? 220 : 150)),
+              });
               if (employeeData.companies?.length) {
                 const emp = employeeData.companies[0];
                 const empEmail = emp.channels?.email?._matchedUser?.userPrincipalName || emp.channels?.email?.byUser?.[0]?.userEmail;
@@ -633,8 +1041,8 @@ app.post('/webhook/email', upload.any(), async (req, res) => {
                 if ((empEmail && empEmail.includes('@')) || (empDisplayName || employeeName)) {
                   const companiesCfg = loadCompaniesConfig();
                   const creds = companiesCfg?.companies?.[0]?.channels?.teams || companiesCfg?.companies?.[0]?.channels?.calendar;
-                  const targetedMaxUsers = comprehensive ? 80 : (employeeNames.length ? 80 : 30);
-                  const targetedMsgsPerMailbox = comprehensive ? 100 : (employeeNames.length ? 100 : 50);
+                  const targetedMaxUsers = targetedLimits.maxUsers;
+                  const targetedMsgsPerMailbox = targetedLimits.msgsPerMailbox;
                   if (creds?.azureAppId) {
                     const { fetchEmailsFromSenderAcrossMailboxes } = await import('./services/graph-service.js');
                     const senderEmails = (empAllEmails?.length ? empAllEmails : empEmail ? [empEmail] : null);
@@ -679,8 +1087,8 @@ app.post('/webhook/email', upload.any(), async (req, res) => {
               } else {
                 const companiesCfg = loadCompaniesConfig();
                 const creds = companiesCfg?.companies?.[0]?.channels?.teams || companiesCfg?.companies?.[0]?.channels?.calendar;
-                const targetedMaxUsers = comprehensive ? 80 : (employeeNames.length ? 80 : 30);
-                const targetedMsgsPerMailbox = comprehensive ? 100 : (employeeNames.length ? 100 : 50);
+                const targetedMaxUsers = targetedLimits.maxUsers;
+                const targetedMsgsPerMailbox = targetedLimits.msgsPerMailbox;
                 if (creds?.azureAppId && channelData.companies?.length) {
                   const { fetchEmailsFromSenderAcrossMailboxes } = await import('./services/graph-service.js');
                   const ceoEmail = companiesCfg?.companies?.[0]?.channels?.email?.adminEmail || companiesCfg?.companies?.[0]?.channels?.teams?.userPrincipalName;
@@ -797,12 +1205,32 @@ app.post('/webhook/email', upload.any(), async (req, res) => {
           contextStr = emailToReplyTo + contextStr + DRAFT_RESPONSE_INSTRUCTION + (toneHint || '');
           console.log('📧 Email: draft-reply requested — adding tone/style options to prompt');
         }
-        const response = await askAI(text, contextStr);
+        const response = await askAI(text, contextStr, {
+          timeoutMs: Math.min(budgetMs - 5000, IS_CLOUD ? 75000 : 600000),
+        });
         await sendEmailReply(recipient, `Re: ${subject.slice(0, 50)} - Strategic Advisor`, response);
         console.log('📧 Agent reply sent to', recipient, 'via email');
+        };
+
+        await Promise.race([
+          runEmailAgent(),
+          new Promise((_, reject) =>
+            setTimeout(() => reject(new Error(`Reply budget exceeded after ${Math.round(budgetMs / 1000)}s`)), budgetMs)
+          ),
+        ]);
       } catch (e) {
         console.error('Email agent query failed:', e.message);
-        await sendEmailReply(recipient, 'Re: Strategic Advisor - Error', `Sorry, I ran into an issue: ${e.message}. Please try again.`);
+        try {
+          await sendEmailReply(
+            recipient,
+            'Re: Strategic Advisor - Error',
+            e.message?.includes('Reply budget exceeded')
+              ? 'Sorry — that lookup took too long on the cloud backend. Try a narrower question (one person, shorter date range), or retry in a minute.'
+              : `Sorry, I ran into an issue: ${e.message}. Please try again.`
+          );
+        } catch (sendErr) {
+          console.error('📧 Error reply also failed:', sendErr.message);
+        }
       }
     })();
   }
@@ -941,8 +1369,44 @@ async function testCompanyChannels(company, { fetchTeamsData, fetchMailData, fet
 async function fetchAllChannelDataForContext(employeeNameOrNames = null, options = {}) {
   const FETCH_TIMEOUT_MS = parseInt(process.env.BRIEFING_FETCH_TIMEOUT_MS, 10) || 3600000; // 60 min default — full tenant (all mailboxes) can take 20–45 min; set BRIEFING_FETCH_TIMEOUT_MS in .env to raise further if needed
   const employeeNames = Array.isArray(employeeNameOrNames) ? employeeNameOrNames : (employeeNameOrNames ? [employeeNameOrNames] : []);
-  const { comprehensive = false, daysBack = 90, receivedSince: optionsReceivedSince } = options;
+  const { comprehensive = false, daysBack = 90, receivedSince: optionsReceivedSince, cacheMode = false, briefingMode = false } = options;
   const receivedSince = optionsReceivedSince != null ? optionsReceivedSince : (employeeNames.length ? getReceivedSinceISO(daysBack) : null);
+  // Briefings: cover the tenant via CLOUD_BRIEFING_MAX_USERS (Standard 2GB recommended for 200–300+).
+  // Each mailbox still pulls only the newest N messages (not entire mailbox history).
+  const cloudCaps = IS_CLOUD
+    ? (briefingMode
+      ? (() => {
+          const b = getCloudBriefingCaps();
+          return {
+            maxUsers: b.maxUsers,
+            messagesPerUser: b.messagesPerUser,
+            ceoMsgs: b.ceoMsgs,
+            imapPerFolder: Math.min(40, Math.max(8, parseInt(process.env.CLOUD_BRIEFING_IMAP_PER_FOLDER, 10) || 15)),
+          };
+        })()
+      : {
+        maxUsers: Math.min(
+          cacheMode ? 12 : (employeeNames.length ? 25 : 15),
+          Math.max(1, parseInt(
+            cacheMode
+              ? (process.env.CHANNEL_CACHE_MAX_USERS || '8')
+              : (employeeNames.length ? (process.env.CLOUD_EMPLOYEE_MAX_USERS || '20') : (process.env.CLOUD_MAX_USERS || '12')),
+            10
+          ))
+        ),
+        messagesPerUser: Math.min(
+          cacheMode ? 5 : (employeeNames.length ? 20 : 8),
+          Math.max(1, parseInt(
+            cacheMode
+              ? (process.env.CHANNEL_CACHE_MESSAGES_PER_USER || '3')
+              : (employeeNames.length ? (process.env.CLOUD_EMPLOYEE_MESSAGES || '15') : (process.env.CLOUD_MAX_MESSAGES_PER_USER || '5')),
+            10
+          ))
+        ),
+        ceoMsgs: Math.min(30, Math.max(1, parseInt(process.env.CHANNEL_CACHE_CEO_MSGS || (cacheMode ? '20' : '40'), 10))),
+        imapPerFolder: Math.min(30, Math.max(1, parseInt(process.env.CHANNEL_CACHE_IMAP_PER_FOLDER || '20', 10))),
+      })
+    : null;
 
   const fetchPromise = (async () => {
     try {
@@ -985,12 +1449,26 @@ async function fetchAllChannelDataForContext(employeeNameOrNames = null, options
         return e?.enabled && (e.provider || 'outlook').toLowerCase() === 'outlook' && e.monitorAllUserMailboxes === true;
       });
       const emailCfg = toFetch.find((c) => c.channels?.email?.monitorAllUserMailboxes === true)?.channels?.email || {};
+      // Config Dashboard "Max employees to monitor" defaults to 100 — that must NOT cap company briefings.
       let maxUsers = Math.min(500, Math.max(1, parseInt(emailCfg.maxUsers, 10) || 100));
       let messagesPerUser = Math.min(500, Math.max(1, parseInt(emailCfg.messagesPerUser, 10) || 5));
       if (employeeNames.length) {
         maxUsers = Math.min(500, comprehensive ? 120 : 100);
         const cfgMsg = parseInt(emailCfg.messagesPerUser, 10);
         messagesPerUser = Math.min(500, cfgMsg && cfgMsg > 0 ? Math.max(cfgMsg, 35) : (comprehensive ? 50 : 40));
+      }
+      if (briefingMode) {
+        // Briefings aim for full active-company coverage; ignore the UI maxUsers=100 default.
+        // On cloud, CLOUD_BRIEFING_MAX_USERS is the authority (Starter ~120; raise + upgrade RAM for full tenant).
+        const briefingTarget = cloudCaps?.maxUsers
+          || Math.min(500, Math.max(maxUsers, parseInt(process.env.BRIEFING_MAX_USERS, 10) || 250));
+        maxUsers = Math.min(500, briefingTarget);
+        if (cloudCaps?.messagesPerUser) messagesPerUser = cloudCaps.messagesPerUser;
+        console.log(`📊 Briefing Graph target: ${maxUsers} users × ${messagesPerUser} msgs (config maxUsers was ${emailCfg.maxUsers || 100})`);
+      } else if (cloudCaps) {
+        maxUsers = Math.min(maxUsers, cloudCaps.maxUsers);
+        messagesPerUser = Math.min(messagesPerUser, cloudCaps.messagesPerUser);
+        console.log(`☁️ Cloud Graph cap: ${maxUsers} users × ${messagesPerUser} msgs (cacheMode=${!!cacheMode}, briefingMode=${!!briefingMode}, employees=${employeeNames.length})`);
       }
       const ceoEmail = toFetch[0].channels?.email?.adminEmail || toFetch[0].channels?.teams?.userPrincipalName;
       const ceoEmailForFetch = toFetch[0].channels?.email?.adminEmail || toFetch[0].channels?.teams?.userPrincipalName;
@@ -1000,7 +1478,8 @@ async function fetchAllChannelDataForContext(employeeNameOrNames = null, options
       }
       const emailPromise = hasOutlookMonitorAll && creds?.azureAppId && typeof fetchMailFromAllUsers === 'function'
         ? (async () => {
-            const ceoMsgs = employeeNames.length ? (comprehensive ? 250 : 150) : 80;
+            let ceoMsgs = employeeNames.length ? (comprehensive ? 250 : 150) : 80;
+            if (cloudCaps) ceoMsgs = Math.min(ceoMsgs, cloudCaps.ceoMsgs);
             const ceoOptions = employeeNames.length && receivedSince ? { receivedSince } : {};
             // Fetch from every company with Outlook + Azure so we include all tenants (e.g. Jersey Tech + Othain)
             const outlookCompanies = toFetch.filter((c) => isOutlookEmail(c) && (c.channels?.teams?.azureAppId || c.channels?.calendar?.azureAppId));
@@ -1064,7 +1543,8 @@ async function fetchAllChannelDataForContext(employeeNameOrNames = null, options
           const provider = (ch.email?.provider || 'outlook').toLowerCase();
           if (provider === 'gmail' || provider === 'imap') {
             const { fetchMailViaImap } = await import('./services/imap-service.js');
-            email = await fetchMailViaImap(ch.email, { messagesPerFolder: 80, receivedSince });
+            const imapLimit = cloudCaps?.imapPerFolder || 80;
+            email = await fetchMailViaImap(ch.email, { messagesPerFolder: imapLimit, receivedSince });
           } else if (creds?.azureAppId) {
             if (emailPromise) {
               email = await emailPromise;
@@ -1093,24 +1573,44 @@ async function fetchAllChannelDataForContext(employeeNameOrNames = null, options
           for (const mb of addMailboxes) {
             if (!mb.adminEmail || (!mb.appPassword && !mb.oauthRefreshToken)) continue;
             try {
-              const result = await fetchMailViaImap(mb, { messagesPerFolder: 80, receivedSince });
+              const imapLimit = cloudCaps?.imapPerFolder || 80;
+              const result = await fetchMailViaImap(mb, { messagesPerFolder: imapLimit, receivedSince });
               if (result.byUser?.length) email.byUser.push(...result.byUser);
             } catch (_) { /* skip failed mailbox */ }
           }
         }
         const channels = { email };
-        const fetchTeamsCalendar = (!hasOutlookMonitorAll || (employeeNames.length && idx === 0)) && creds?.azureAppId; // Teams/Calendar require Azure
+        // Briefings must include Teams/Calendar even when monitorAll mail is on (previously skipped → "missing channels").
+        const companyCreds = ch.teams?.azureAppId ? ch.teams : (ch.calendar?.azureAppId ? ch.calendar : creds);
+        const fetchTeamsCalendar = (
+          !hasOutlookMonitorAll ||
+          briefingMode ||
+          (employeeNames.length && idx === 0)
+        ) && companyCreds?.azureAppId;
         if (fetchTeamsCalendar) {
           let [teams, calendar, sharepoint] = await Promise.all([
-            ch.teams?.enabled ? fetchTeamsData(creds.tenantId, creds.azureAppId, creds.clientSecret, ch.teams.userPrincipalName || userEmail).catch((e) => ({ error: e.message })) : {},
-            ch.calendar?.enabled ? fetchCalendarData(creds.tenantId, creds.azureAppId, creds.clientSecret, ch.calendar.userPrincipalName || userEmail).catch((e) => ({ error: e.message })) : {},
-            (!hasOutlookMonitorAll && ch.sharepoint?.enabled) ? fetchSharePointData(creds.tenantId, creds.azureAppId, creds.clientSecret, ch.sharepoint?.sharePointUrl).catch((e) => ({ error: e.message })) : {},
+            ch.teams?.enabled ? fetchTeamsData(companyCreds.tenantId, companyCreds.azureAppId, companyCreds.clientSecret, ch.teams.userPrincipalName || userEmail).catch((e) => ({ error: e.message })) : {},
+            ch.calendar?.enabled ? fetchCalendarData(companyCreds.tenantId, companyCreds.azureAppId, companyCreds.clientSecret, ch.calendar.userPrincipalName || userEmail).catch((e) => ({ error: e.message })) : {},
+            (briefingMode || !hasOutlookMonitorAll) && ch.sharepoint?.enabled
+              ? fetchSharePointData(companyCreds.tenantId, companyCreds.azureAppId, companyCreds.clientSecret, ch.sharepoint?.sharePointUrl).catch((e) => ({ error: e.message }))
+              : {},
           ]);
-          // For employee queries: skip extra Teams fetch (6 more API calls) to avoid timeout - CEO Teams only
-          if (employeeNames.length && ch.teams?.enabled && email?.byUser?.length > 1 && false) {
+          // Briefings: also pull a few other employees' Teams so channel chatter isn't CEO-only.
+          if (briefingMode && ch.teams?.enabled && email?.byUser?.length > 1) {
             const ceoKey = (ceoEmail || '').toLowerCase();
-            const others = email.byUser.filter((u) => (u.userPrincipalName || u.userEmail || '').toLowerCase() !== ceoKey).slice(0, 6);
-            const otherTeams = await Promise.all(others.map((u) => fetchTeamsData(creds.tenantId, creds.azureAppId, creds.clientSecret, u.userPrincipalName || u.userEmail).catch(() => ({}))));
+            const others = email.byUser
+              .filter((u) => (u.userPrincipalName || u.userEmail || '').toLowerCase() !== ceoKey)
+              .slice(0, IS_CLOUD ? 4 : 8);
+            const otherTeams = await Promise.all(
+              others.map((u) =>
+                fetchTeamsData(
+                  companyCreds.tenantId,
+                  companyCreds.azureAppId,
+                  companyCreds.clientSecret,
+                  u.userPrincipalName || u.userEmail
+                ).catch(() => ({}))
+              )
+            );
             const seen = new Set();
             for (const m of (teams.recentMessages || [])) seen.add(`${m.team}|${m.channel}|${m.from}|${m.created}`);
             for (const ot of otherTeams) {
@@ -1132,7 +1632,7 @@ async function fetchAllChannelDataForContext(employeeNameOrNames = null, options
           }
           channels.teams = teams;
           channels.calendar = calendar;
-          if (!hasOutlookMonitorAll) channels.sharepoint = sharepoint;
+          if (sharepoint && Object.keys(sharepoint).length) channels.sharepoint = sharepoint;
         }
         return {
           company: company.name,
@@ -1153,9 +1653,12 @@ async function fetchAllChannelDataForContext(employeeNameOrNames = null, options
   return Promise.race([fetchPromise, timeoutPromise]);
 }
 
-// Background cache for full channel data — person/insight queries use this so replies are fast and full-scope fetch runs on a schedule
+// Background cache for channel data — person/insight queries use this so replies are fast
 const CHANNEL_CACHE_MAX_AGE_MS = Math.max(30 * 60 * 1000, parseInt(process.env.CHANNEL_CACHE_MAX_AGE_MS, 10) || 45 * 60 * 1000); // 45 min default
+const CLOUD_RSS_SKIP_MB = Math.max(200, parseInt(process.env.CLOUD_RSS_SKIP_MB, 10) || 380);
 let channelDataCache = { data: null, timestamp: 0 };
+let channelCacheRefreshInFlight = false;
+let heavyFetchChain = Promise.resolve();
 
 function getCachedChannelData() {
   if (!channelDataCache.data || !channelDataCache.data.companies?.length) return null;
@@ -1164,18 +1667,106 @@ function getCachedChannelData() {
   return channelDataCache.data;
 }
 
-async function refreshChannelDataCache() {
+function getRssMB() {
   try {
-    const data = await fetchAllChannelDataForContext();
+    return Math.round(process.memoryUsage().rss / 1024 / 1024);
+  } catch (_) {
+    return 0;
+  }
+}
+
+function logMemory(label) {
+  try {
+    const m = process.memoryUsage();
+    const mb = (n) => `${Math.round(n / 1024 / 1024)}MB`;
+    console.log(`🧠 Memory [${label}]: rss=${mb(m.rss)} heap=${mb(m.heapUsed)}/${mb(m.heapTotal)} ext=${mb(m.external)}`);
+  } catch (_) {
+    /* ignore */
+  }
+}
+
+/** Serialize heavy Graph/IMAP work so cache refresh + WhatsApp don't stack and OOM. */
+function withHeavyFetch(label, fn) {
+  const run = async () => {
+    const rss = getRssMB();
+    if (IS_CLOUD && rss >= CLOUD_RSS_SKIP_MB) {
+      console.warn(`☁️ Skipping ${label}: RSS ${rss}MB ≥ ${CLOUD_RSS_SKIP_MB}MB (avoid Render OOM)`);
+      return null;
+    }
+    logMemory(label + '-start');
+    try {
+      return await fn();
+    } finally {
+      logMemory(label + '-end');
+    }
+  };
+  const next = heavyFetchChain.then(run, run);
+  // Keep chain alive even if a task throws
+  heavyFetchChain = next.catch(() => {});
+  return next;
+}
+
+/** Drop bulky fields before keeping channel data in process memory. */
+function slimChannelDataForCache(data) {
+  if (!data?.companies) return data;
+  const slimMsg = (m) => ({
+    subject: m.subject,
+    from: m.from,
+    fromName: m.fromName,
+    toRecipients: Array.isArray(m.toRecipients) ? m.toRecipients.slice(0, 8) : m.toRecipients,
+    ccRecipients: Array.isArray(m.ccRecipients) ? m.ccRecipients.slice(0, 8) : m.ccRecipients,
+    received: m.received,
+    isRead: m.isRead,
+    preview: typeof m.preview === 'string' ? m.preview.slice(0, 160) : m.preview,
+    folder: m.folder,
+    user: m.user,
+    userEmail: m.userEmail,
+  });
+  return {
+    ...data,
+    companies: data.companies.map((c) => {
+      const email = c.channels?.email;
+      if (!email?.byUser) return c;
+      return {
+        ...c,
+        channels: {
+          ...c.channels,
+          email: {
+            ...email,
+            byUser: email.byUser.map((u) => ({
+              ...u,
+              messages: Array.isArray(u.messages) ? u.messages.slice(0, 20).map(slimMsg) : u.messages,
+            })),
+          },
+        },
+      };
+    }),
+  };
+}
+
+async function refreshChannelDataCache() {
+  if (channelCacheRefreshInFlight) {
+    console.log('📦 Channel cache refresh already in flight — skipping overlap');
+    return;
+  }
+  channelCacheRefreshInFlight = true;
+  try {
+    const data = await withHeavyFetch('cache-refresh', () =>
+      fetchAllChannelDataForContext(null, { cacheMode: true })
+    );
     if (data?.companies?.length && !data._fetchTimeout && !data._error) {
-      channelDataCache = { data, timestamp: Date.now() };
+      channelDataCache = { data: slimChannelDataForCache(data), timestamp: Date.now() };
       const mailboxes = (data.companies || []).reduce((s, c) => s + (c.channels?.email?.byUser?.length || 0), 0);
-      console.log('📦 Channel data cache refreshed:', data.companies.length, 'companies,', mailboxes, 'mailboxes');
+      console.log('📦 Channel data cache refreshed:', data.companies.length, 'companies,', mailboxes, 'mailboxes', `rss=${getRssMB()}MB`);
+    } else if (data == null) {
+      console.warn('📦 Channel cache refresh skipped (memory pressure).');
     } else {
       console.warn('📦 Channel cache refresh: no data (timeout or error) — person queries may fall back to live fetch.');
     }
   } catch (err) {
     console.warn('📦 Channel data cache refresh failed:', err.message);
+  } finally {
+    channelCacheRefreshInFlight = false;
   }
 }
 
@@ -1256,7 +1847,11 @@ function getReceivedSinceISO(daysBack) {
 /** Fetch channel data for a SPECIFIC employee (when CEO asks about one person). options: { receivedSince, messagesPerUser } */
 async function fetchChannelDataForEmployee(employeeName, options = {}) {
   const FETCH_TIMEOUT_MS = 90000; // slightly longer for comprehensive
-  const messagesPerUser = options.messagesPerUser ?? 150;
+  let messagesPerUser = options.messagesPerUser ?? 150;
+  if (IS_CLOUD) {
+    const cloudEmpMsgs = Math.max(1, parseInt(process.env.CLOUD_EMPLOYEE_MESSAGES, 10) || 20);
+    messagesPerUser = Math.min(messagesPerUser, cloudEmpMsgs);
+  }
   const receivedSince = options.receivedSince ?? null;
   const fn = async () => {
     try {
@@ -1311,6 +1906,49 @@ async function fetchChannelDataForEmployee(employeeName, options = {}) {
 }
 
 // Instant ping - no Azure/Graph, returns immediately. Use to verify server is reachable.
+// ----- CAN-SPAM: unsubscribe + compliance status -----
+app.get('/api/email/compliance', (req, res) => {
+  res.json({ success: true, ...emailCompliance.status() });
+});
+
+app.get('/api/email/unsubscribe', (req, res) => {
+  const email = String(req.query.email || '').trim();
+  const token = String(req.query.token || '').trim();
+  if (!email || !token || !emailCompliance.verifyUnsubscribeToken(email, token)) {
+    return res.status(400).type('html').send(`<!doctype html><html><body style="font-family:Arial,sans-serif;max-width:560px;margin:40px auto;padding:0 16px">
+      <h1>Unsubscribe link invalid</h1>
+      <p>This unsubscribe link is missing or invalid. Reply to any message with “unsubscribe” or contact the sender.</p>
+    </body></html>`);
+  }
+  const result = emailCompliance.recordUnsubscribe(email, {
+    source: 'one-click-get',
+    ip: req.ip,
+    userAgent: req.get('user-agent'),
+  });
+  console.log('📧 CAN-SPAM unsubscribe recorded:', result.email);
+  res.type('html').send(`<!doctype html><html><body style="font-family:Arial,sans-serif;max-width:560px;margin:40px auto;padding:0 16px">
+    <h1>You are unsubscribed</h1>
+    <p><strong>${String(result.email).replace(/</g, '&lt;')}</strong> will no longer receive marketing emails from Strategic AI Advisor.</p>
+    <p>Transactional messages (replies you request) may still be delivered.</p>
+  </body></html>`);
+});
+
+// RFC 8058 one-click unsubscribe (List-Unsubscribe-Post)
+app.post('/api/email/unsubscribe', express.urlencoded({ extended: true }), (req, res) => {
+  const email = String(req.query.email || req.body?.email || '').trim();
+  const token = String(req.query.token || req.body?.token || '').trim();
+  if (!email || !token || !emailCompliance.verifyUnsubscribeToken(email, token)) {
+    return res.status(400).json({ success: false, error: 'Invalid unsubscribe request' });
+  }
+  const result = emailCompliance.recordUnsubscribe(email, {
+    source: 'one-click-post',
+    ip: req.ip,
+    userAgent: req.get('user-agent'),
+  });
+  console.log('📧 CAN-SPAM one-click unsubscribe recorded:', result.email);
+  res.status(200).json({ success: true, email: result.email });
+});
+
 app.get('/api/ping', (req, res) => {
   res.json({ ok: true, timestamp: new Date().toISOString(), message: 'Backend is reachable' });
 });
@@ -1457,8 +2095,14 @@ app.get('/api/test/email-briefing', async (req, res) => {
     }
 
     if (toWhatsApp && twilioClient) {
-      const shortLine = voiceSummary ? `\n\n${voiceSummary}` : '';
-      const msg = `📧 Your daily briefing has been sent to your email.${shortLine}\n\nCheck your inbox.`;
+      const body = liveHtml || getBriefingUnavailableHtml('Live data fetch or AI summary failed.');
+      const plain = htmlBriefingToPlainText(body) || (voiceSummary || 'Briefing generated with no readable content.');
+      const waMax = IS_CLOUD ? 3500 : 6000;
+      const waBrief = plain.length > waMax ? `${plain.slice(0, waMax).trim()}\n\n…(truncated on WhatsApp)` : plain;
+      const emailLine = result.email
+        ? `\n\n📧 Also emailed to ${result.emailTo}.`
+        : (toEmail ? '\n\n📧 Email was not sent (check SendGrid/SMTP).' : '');
+      const msg = `📊 Briefing\n\n${waBrief}${emailLine}`;
       await sendWhatsApp(msg, false, `whatsapp:${toWhatsApp.replace(/^\+/, '').replace(/^whatsapp:/i, '')}`);
       result.whatsapp = true;
       result.whatsappTo = toWhatsApp;
@@ -2042,6 +2686,8 @@ app.get('/api/debug/last-error', (req, res) => {
 
 // Health check
 app.get('/health', (req, res) => {
+  const mem = process.memoryUsage();
+  const briefingCaps = IS_CLOUD ? getCloudBriefingCaps() : null;
   res.json({
     status: 'running',
     service: 'Strategic AI Advisor - Backend',
@@ -2050,6 +2696,17 @@ app.get('/health', (req, res) => {
     dataDir: DATA_DIR,
     uptime: process.uptime(),
     timestamp: new Date().toISOString(),
+    memory: {
+      rssMB: Math.round(mem.rss / 1024 / 1024),
+      heapUsedMB: Math.round(mem.heapUsed / 1024 / 1024),
+      heapTotalMB: Math.round(mem.heapTotal / 1024 / 1024),
+    },
+    briefingCaps,
+    channelCache: {
+      ready: !!getCachedChannelData(),
+      ageSec: channelDataCache.timestamp ? Math.round((Date.now() - channelDataCache.timestamp) / 1000) : null,
+      refreshInFlight: channelCacheRefreshInFlight,
+    },
     services: {
       twilio: !!twilioClient,
       claude: !!anthropicClient,
@@ -2058,15 +2715,29 @@ app.get('/health', (req, res) => {
   });
 });
 
+// Normalize to Twilio WhatsApp address: whatsapp:+E164 (both From and To must use whatsapp: channel)
+function formatWhatsAppAddress(value) {
+  let n = String(value || '').trim();
+  if (!n) return '';
+  n = n.replace(/^whatsapp:/i, '').trim();
+  n = n.replace(/[^\d+]/g, '');
+  if (!n) return '';
+  if (!n.startsWith('+')) n = `+${n}`;
+  return `whatsapp:${n}`;
+}
+
 // Send WhatsApp message
 // toNumber: optional - use sender's From (e.g. whatsapp:+1234567890) to reply; otherwise CEO_PHONE_NUMBER
 async function sendWhatsApp(message, urgent = false, toNumber = null) {
   if (!twilioClient) throw new Error('Twilio not configured');
 
   const emoji = urgent ? '🚨 ' : '📱 ';
-  const fromNumber = process.env.TWILIO_WHATSAPP_NUMBER || 'whatsapp:+14155238886';
-  const to = toNumber || `whatsapp:${process.env.CEO_PHONE_NUMBER}`;
-  const toFormatted = to.startsWith('whatsapp:') ? to : `whatsapp:${to.replace(/^\+/, '')}`;
+  const fromNumber = formatWhatsAppAddress(process.env.TWILIO_WHATSAPP_NUMBER || 'whatsapp:+14155238886');
+  const toFormatted = formatWhatsAppAddress(toNumber || process.env.CEO_WHATSAPP_NUMBER || process.env.CEO_PHONE_NUMBER);
+  if (!fromNumber || !toFormatted) {
+    throw new Error('WhatsApp From/To missing. Set TWILIO_WHATSAPP_NUMBER and CEO_PHONE_NUMBER (E.164).');
+  }
+  // Sandbox sender is +14155238886; a normal SMS Twilio number will fail with "could not find a Channel"
 
   // Twilio WhatsApp limit: 1600 chars per message; split into multiple messages if needed
   const MAX_PER_MSG = 1500;
@@ -2092,14 +2763,17 @@ async function sendWhatsApp(message, urgent = false, toNumber = null) {
       sentCount++;
       console.log(`✅ WhatsApp sent part ${j + 1}/${chunks.length} to ${toFormatted}`);
     } catch (err) {
-      console.error(`❌ WhatsApp part ${j + 1}/${chunks.length} failed:`, err.message);
+      console.error(`❌ WhatsApp part ${j + 1}/${chunks.length} failed:`, err.message, `| from=${fromNumber} to=${toFormatted}`);
+      if (/could not find a Channel|same channel/i.test(err.message || '')) {
+        console.error('💡 Set Render env TWILIO_WHATSAPP_NUMBER to your Twilio WhatsApp sender (sandbox: +14155238886), then Save.');
+      }
       try {
         await new Promise((r) => setTimeout(r, 2000));
         await sendPart();
         sentCount++;
         console.log(`✅ WhatsApp part ${j + 1} retry succeeded`);
       } catch (retryErr) {
-        console.error(`❌ WhatsApp part ${j + 1} retry failed:`, retryErr.message);
+        console.error(`❌ WhatsApp part ${j + 1} retry failed:`, retryErr.message, `| from=${fromNumber} to=${toFormatted}`);
         try {
           fs.appendFileSync(path.join(projectRoot, 'webhook-errors.log'),
             `${new Date().toISOString()} | WhatsApp part ${j + 1}/${chunks.length} failed | ${retryErr.message}\n`, 'utf8');
@@ -2200,47 +2874,26 @@ Only if NO context/JSON is provided (or it says companies: []) may you say you d
 Respond fully - do not end with "(truncated)" or "..." - provide complete actionable summaries.
 When the context contains email "byUser" data: The data includes ALL configured mailboxes (Outlook/company users and any Gmail/IMAP additional mailboxes). Never say you searched only one mailbox (e.g. only Gmail) unless the context truly contains just one. Say "company mailboxes" or "all monitored mailboxes (Outlook and any Gmail/IMAP configured)". If the CEO asked about a SPECIFIC PERSON, focus on that person and note scope: "Searched across all company mailboxes, calendar, and Teams." Only for general questions use: "Based on enterprise-wide email from [N] mailboxes across your companies:" so the CEO knows the scope.`;
 
-// Claude Sonnet 4 (claude-sonnet-4-20250514) retired 2026-06-15 — use Sonnet 5.5.
-const CLAUDE_CLOUD_MODEL = 'claude-sonnet-5-5';
-const RETIRED_CLAUDE_CLOUD_MODELS = new Set([
-  'claude-sonnet-4-20250514',
-  'claude-3-5-sonnet-20241022',
-  'claude-3-5-sonnet-latest',
-]);
-
-function resolveClaudeCloudModel(model) {
-  if (!model || RETIRED_CLAUDE_CLOUD_MODELS.has(model)) return CLAUDE_CLOUD_MODEL;
-  return model;
-}
-
-function extractClaudeText(response) {
-  const blocks = Array.isArray(response?.content) ? response.content : [];
-  const text = blocks
-    .filter((block) => block?.type === 'text' && typeof block.text === 'string' && block.text.trim())
-    .map((block) => block.text)
-    .join('\n')
-    .trim();
-  return text || 'No response';
-}
-
 // Ask Claude AI (retries on 529 overload / 429 rate limit). systemPromptOverride: optional for briefing-style prompts.
-async function askClaude(query, context = '', retryCount = 0, systemPromptOverride = null) {
+async function askClaude(query, context = '', retryCount = 0, systemPromptOverride = null, opts = {}) {
   const maxRetries = 2;
   const retryDelayMs = 10000; // 10 sec
+  const timeoutMs = opts.timeoutMs ?? (IS_CLOUD ? 90000 : 600000);
 
   if (!anthropicClient) throw new Error('Claude AI not configured');
 
-  console.log('🤖 Asking Claude:', query.substring(0, 100));
+  console.log('🤖 Asking Claude:', query.substring(0, 100), `| timeout=${Math.round(timeoutMs / 1000)}s`);
 
   const systemPrompt = systemPromptOverride != null ? systemPromptOverride : CEO_SYSTEM_PROMPT;
-  const cfg = loadConfig();
-  const model = resolveClaudeCloudModel(cfg?.llm?.cloudModel);
   try {
-    // Sonnet 5.5: no temperature/top_p/top_k; thinking is on by default and counts toward max_tokens.
+    const cfg = loadConfig();
+    const model = resolveCloudModel(cfg?.llm?.cloudModel);
+    // Sonnet 5.5: no temperature; adaptive thinking is on by default and counts toward max_tokens.
+    // Use between_tools so short agent replies aren't empty, and collect all text blocks.
     const response = await anthropicClient.messages.create({
       model,
-      max_tokens: 16000,
-      output_config: { effort: 'medium' },
+      max_tokens: IS_CLOUD ? 8192 : 16384,
+      thinking: { type: 'between_tools' },
       system: systemPrompt,
       messages: [
         {
@@ -2250,9 +2903,19 @@ async function askClaude(query, context = '', retryCount = 0, systemPromptOverri
             : query,
         },
       ],
-    }, { timeout: 600000 }); // 10 min per request
+    }, { timeout: timeoutMs });
 
-    const text = extractClaudeText(response);
+    const blocks = Array.isArray(response.content) ? response.content : [];
+    const text = blocks
+      .filter((b) => b && b.type === 'text' && typeof b.text === 'string')
+      .map((b) => b.text)
+      .join('\n')
+      .trim();
+    if (!text) {
+      const types = blocks.map((b) => b?.type || typeof b).join(',') || 'none';
+      console.warn(`⚠️ Claude returned no text blocks (content types: ${types}, stop: ${response.stop_reason})`);
+      return 'I processed your request but had no text to return. Please try again in a moment.';
+    }
 
     console.log('✅ Claude response received:', text.substring(0, 100) + '...');
 
@@ -2265,7 +2928,7 @@ async function askClaude(query, context = '', retryCount = 0, systemPromptOverri
     if ((isOverload || isRateLimit) && retryCount < maxRetries) {
       console.warn(`⚠️ Claude ${isOverload ? 'overloaded' : 'rate limit'} (${status || 'n/a'}), retrying in ${retryDelayMs / 1000}s (${retryCount + 1}/${maxRetries})...`);
       await new Promise((r) => setTimeout(r, retryDelayMs));
-      return askClaude(query, context, retryCount + 1);
+      return askClaude(query, context, retryCount + 1, systemPromptOverride, opts);
     }
     throw err;
   }
@@ -2340,12 +3003,13 @@ async function askAI(query, context = '', options = {}) {
   const strategy = (cfg?.llm?.strategy ?? process.env.LLM_STRATEGY ?? 'cloud').toLowerCase();
   const localModel = cfg?.llm?.localModel ?? process.env.LOCAL_LLM_MODEL ?? 'llama3.1:8b';
   const systemPrompt = options.systemPrompt != null ? options.systemPrompt : CEO_SYSTEM_PROMPT;
+  const claudeOpts = options.timeoutMs != null ? { timeoutMs: options.timeoutMs } : {};
 
   const tryOllama = async () => {
     return askOllama(query, context, systemPrompt, localModel);
   };
 
-  const tryClaude = () => askClaude(query, context, 0, systemPrompt);
+  const tryClaude = () => askClaude(query, context, 0, systemPrompt, claudeOpts);
 
   if (strategy === 'local') {
     try {
@@ -2661,12 +3325,19 @@ app.post('/webhook/whatsapp', async (req, res) => {
 
       // Immediate ack so user knows we received (helps diagnose if webhook/delivery works)
       const isInstantCommand = ['help','commands','critical','urgent'].includes(lowerBody);
+      const replyBudgetMs = getReplyBudgetMs();
       if (!isInstantCommand) {
         try {
           if (isWhatsApp) {
-            await sendWhatsApp('Got it, processing your request. Enterprise-wide review may take 2–3 minutes...', false, From);
+            await sendWhatsApp(
+              IS_CLOUD
+                ? `Got it — working on it now (usually under ${Math.round(replyBudgetMs / 60000) || 1}–2 min on cloud).`
+                : 'Got it, processing your request. Enterprise-wide review may take 2–3 minutes...',
+              false,
+              From
+            );
           } else {
-            await sendSMS('Got it, processing. May take 2-3 min...', false, From);
+            await sendSMS('Got it, processing. May take 1-2 min...', false, From);
           }
         } catch (ackErr) {
           console.error('❌ Failed to send ack:', ackErr.message);
@@ -2682,19 +3353,41 @@ app.post('/webhook/whatsapp', async (req, res) => {
       const wantsBriefing = lowerBody === 'brief' || lowerBody === 'briefing';
       if (wantsBriefing) {
         const adminEmail = getAdminEmail();
-        if (adminEmail && (useSendGrid || emailTransporter)) {
-          try {
-            const out = await generateLiveBriefingHtml('morning');
-            const liveHtml = out && (typeof out === 'string' ? out : out.html);
-            const body = liveHtml || getBriefingUnavailableHtml('Live data fetch or AI summary failed.');
-            await sendEmailBriefing(adminEmail, '(requested via WhatsApp)', body);
-            response = `📊 Live briefing sent to ${adminEmail}.\n\nCheck your inbox for what you need to be aware of.`;
-          } catch (e) {
-            console.error('Email briefing failed:', e.message);
-            response = '📊 Briefing failed: ' + e.message + '. Check config and try again.';
+        try {
+          const out = await generateLiveBriefingHtml('morning');
+          const liveHtml = out && (typeof out === 'string' ? out : out.html);
+          const body = liveHtml || getBriefingUnavailableHtml('Live data fetch or AI summary failed.');
+          const plain = htmlBriefingToPlainText(body) || 'Briefing generated, but no readable content was returned.';
+          // Cap WhatsApp body so we don't spam 10+ chunks; email still gets the full HTML.
+          const waMax = IS_CLOUD ? 3500 : 6000;
+          const waBrief = plain.length > waMax
+            ? `${plain.slice(0, waMax).trim()}\n\n…(truncated on WhatsApp — full briefing is in email when delivery succeeds)`
+            : plain;
+
+          let emailNote = '';
+          if (adminEmail && (useSendGrid || emailTransporter)) {
+            try {
+              const emailResult = await sendEmailBriefing(adminEmail, '(requested via WhatsApp)', body);
+              if (emailResult?.sent) {
+                emailNote = `\n\n📧 Also emailed to ${adminEmail} (check inbox/spam if it isn't there yet).`;
+              } else {
+                emailNote = `\n\n📧 Email not delivered (${emailResult?.reason || 'unknown'}). Briefing is above on WhatsApp.`;
+                console.warn('📧 WhatsApp briefing: email not delivered:', emailResult?.reason || emailResult);
+              }
+            } catch (emailErr) {
+              emailNote = `\n\n📧 Email send failed: ${emailErr.message}. Briefing is above on WhatsApp.`;
+              console.error('Email briefing failed:', emailErr.message);
+            }
+          } else if (adminEmail) {
+            emailNote = '\n\n📧 Email not configured on the backend, so this briefing is WhatsApp-only.';
+          } else {
+            emailNote = '\n\n📧 No admin email set in Config — WhatsApp-only briefing.';
           }
-        } else {
-          response = '📊 Set your email in Config Dashboard to receive live briefings.';
+
+          response = `📊 Briefing\n\n${waBrief}${emailNote}`;
+        } catch (e) {
+          console.error('WhatsApp briefing failed:', e.message);
+          response = '📊 Briefing failed: ' + e.message + '. Check config and try again.';
         }
       } else if (lowerBody === 'critical' || lowerBody === 'urgent') {
         response = '✅ No critical items detected.\n\nAll clear! I\'ll alert you immediately if anything urgent comes up.';
@@ -2717,10 +3410,12 @@ Or ask me anything! You can also send a voice note. Examples:
         // Fetch + Claude - wrap so we ALWAYS return a response (never throw to user)
         try {
           let contextStr = '';
+          const runWhatsAppAgent = async () => {
           try {
             const { employeeNames, comprehensive } = extractEmployeeNameFromQuery(effectiveBody);
-            const daysBack = comprehensive ? 365 : (employeeNames.length ? 180 : 90);
+            const daysBack = getCloudDaysBack(comprehensive, employeeNames.length > 0);
             const receivedSince = getReceivedSinceISO(daysBack);
+            const targetedLimits = getTargetedSearchLimits(comprehensive, employeeNames.length);
             console.log(`📌 Extracted employeeNames: ${employeeNames.length ? JSON.stringify(employeeNames) : '(none)'} | comprehensive: ${comprehensive} | daysBack: ${daysBack}`);
             if (employeeNames.length) console.log(`📌 Person/contact-specific request: ${employeeNames.length} name(s) (${comprehensive ? 'comprehensive' : 'standard'}, ${daysBack}d): ${employeeNames.join(', ')}`);
             let channelData;
@@ -2733,7 +3428,12 @@ Or ask me anything! You can also send a voice note. Examples:
                 channelData = await fetchAllChannelDataForContext(employeeNames, { comprehensive, daysBack, receivedSince });
               }
               for (const employeeName of employeeNames) {
-              const employeeData = await fetchChannelDataForEmployee(employeeName, { receivedSince, messagesPerUser: comprehensive ? 300 : (employeeNames.length ? 220 : 150) });
+              const employeeData = await fetchChannelDataForEmployee(employeeName, {
+                receivedSince,
+                messagesPerUser: IS_CLOUD
+                  ? (comprehensive ? 25 : 20)
+                  : (comprehensive ? 300 : (employeeNames.length ? 220 : 150)),
+              });
               if (employeeData.companies?.length) {
                 const emp = employeeData.companies[0];
                 const empEmail = emp.channels?.email?._matchedUser?.userPrincipalName || emp.channels?.email?.byUser?.[0]?.userEmail;
@@ -2762,8 +3462,8 @@ Or ask me anything! You can also send a voice note. Examples:
                 }
                 if ((empEmail && empEmail.includes('@')) || (empDisplayName || employeeName)) {
                   const companiesCfg = loadCompaniesConfig();
-                  const targetedMaxUsers = comprehensive ? 80 : (employeeNames.length ? 80 : 30);
-                  const targetedMsgsPerMailbox = comprehensive ? 100 : (employeeNames.length ? 100 : 50);
+                  const targetedMaxUsers = targetedLimits.maxUsers;
+                  const targetedMsgsPerMailbox = targetedLimits.msgsPerMailbox;
                   const { fetchEmailsFromSenderAcrossMailboxes } = await import('./services/graph-service.js');
                   const senderEmails = (empAllEmails?.length ? empAllEmails : empEmail ? [empEmail] : null);
                   for (const comp of companiesCfg?.companies || []) {
@@ -2813,8 +3513,8 @@ Or ask me anything! You can also send a voice note. Examples:
                 }
               } else {
                 const companiesCfg = loadCompaniesConfig();
-                const targetedMaxUsers = comprehensive ? 80 : (employeeNames.length ? 80 : 30);
-                const targetedMsgsPerMailbox = comprehensive ? 100 : (employeeNames.length ? 100 : 50);
+                const targetedMaxUsers = targetedLimits.maxUsers;
+                const targetedMsgsPerMailbox = targetedLimits.msgsPerMailbox;
                 if (channelData.companies?.length) {
                   const { fetchEmailsFromSenderAcrossMailboxes } = await import('./services/graph-service.js');
                   for (const comp of companiesCfg?.companies || []) {
@@ -2903,7 +3603,8 @@ Or ask me anything! You can also send a voice note. Examples:
                     }
                   }
                 }
-                const totalMsgs = (channelData.companies?.[0]?.channels?.email?.byUser || []).reduce((s, u) => s + (u.messages?.length || 0), 0);
+                const firstByUser = channelData.companies?.[0]?.channels?.email?.byUser || [];
+                const totalMsgs = firstByUser.reduce((s, u) => s + (u.messages?.length || 0), 0);
                 const namesLabel = employeeNames.length === 1 ? `person/contact "${employeeNames[0]}"` : `people/contacts: ${employeeNames.map((n) => `"${n}"`).join(', ')}`;
                 const personScope = ' This person may be an employee, client, vendor, or any other contact. Match on DISPLAY NAME (fromName, toRecipientsNames, ccRecipientsNames) as well as email; they may use client/external addresses.';
                 console.log(`📌 ${namesLabel}: ${totalMsgs} msgs total, FOUND ${found.length} matching (searchTerms: ${searchTerms.slice(0, 5).join(', ')}${searchTerms.length > 5 ? '...' : ''})`);
@@ -2925,7 +3626,6 @@ Or ask me anything! You can also send a voice note. Examples:
                 const noShortchange = ' Give a full summary per person from the data below. Do NOT say "limited information" or "not much on X" when the context contains their emails/Teams - the data is in the JSON.';
                 const searchHint = found.length === 0 ? ` CRITICAL: Pre-scan found 0 automatic hits for "${employeeNames.join(', ')}". You MUST manually search the JSON: every "byUser" entry, every message's "from", "fromName", "toRecipients", "toRecipientsNames", "ccRecipientsNames", "preview". Match full name or name parts (e.g. "Manpreet", "Kaur"). If you find ANY such message, list them; do NOT say "no communications found". If the JSON is empty or you truly find none, then say "No references in the current dataset" and state the scope (mailboxes and message count below).` : '';
                 const clientEmailHint = ' Contacts often use client or external addresses. Match on sender/recipient DISPLAY NAME (fromName, toRecipientsNames, ccRecipientsNames); ignore email domain.';
-                const firstByUser = channelData.companies?.[0]?.channels?.email?.byUser || [];
                 const totalMailboxes = firstByUser.length;
                 const totalMessages = firstByUser.reduce((s, u) => s + (u.messages?.length || 0), 0);
                 const scopeLine = ` SCOPE: ${totalMailboxes} mailboxes, ${totalMessages} total messages (Outlook company mailboxes + any Gmail/IMAP). You MUST search every mailbox in "byUser"; do NOT say you only searched one address (e.g. Gmail).`;
@@ -2935,7 +3635,9 @@ Or ask me anything! You can also send a voice note. Examples:
               } else if (multiSubjectHint) {
                 jsonStr = `[${multiSubjectHint.trim()}]${jsonStr}`;
               }
-              const ctxLimit = employeeNames.length ? 120000 : 60000;
+              const ctxLimit = IS_CLOUD
+                ? (employeeNames.length ? 45000 : 30000)
+                : (employeeNames.length ? 120000 : 60000);
               contextStr = jsonStr.length > ctxLimit ? jsonStr.slice(0, ctxLimit) + '\n...[truncated]' : jsonStr;
               // Store summary for /api/debug/enterprise-preview
               const users = [];
@@ -2973,13 +3675,26 @@ Or ask me anything! You can also send a voice note. Examples:
             contextStr = contextStr + DRAFT_RESPONSE_INSTRUCTION + (toneHint || '');
             console.log('📌 Chat/WhatsApp: draft-reply requested — adding tone/style options to prompt');
           }
-          response = await askAI(effectiveBody, contextStr);
+          return await askAI(effectiveBody, contextStr, {
+            timeoutMs: Math.min(replyBudgetMs - 5000, IS_CLOUD ? 75000 : 600000),
+          });
+          };
+
+          response = await Promise.race([
+            runWhatsAppAgent(),
+            new Promise((_, reject) =>
+              setTimeout(() => reject(new Error(`Reply budget exceeded after ${Math.round(replyBudgetMs / 1000)}s`)), replyBudgetMs)
+            ),
+          ]);
         } catch (innerErr) {
           console.error('❌ Claude/inner error:', innerErr.message);
           const errStr = String(innerErr?.message || JSON.stringify(innerErr || '')).toLowerCase();
           const isOverload = errStr.includes('529') || errStr.includes('overload');
+          const isBudget = errStr.includes('reply budget exceeded') || errStr.includes('timeout') || errStr.includes('timed out');
           if (isOverload) {
             response = 'The AI service is temporarily overloaded. Please try again in a minute or two.';
+          } else if (isBudget) {
+            response = 'That lookup took too long on the cloud backend. Try asking about one person with a shorter time window, or retry in a minute.';
           } else {
             response = `I couldn't complete that request. Try again in a moment, or use Config Dashboard → Test All Companies for full reviews.`;
           }
@@ -3034,6 +3749,23 @@ function loadConfig() {
   return null;
 }
 
+// Retired Anthropic model IDs → current Sonnet (keeps saved config.json from breaking chat/email)
+const DEFAULT_CLOUD_MODEL = 'claude-sonnet-5-5';
+const RETIRED_CLOUD_MODELS = new Set([
+  'claude-sonnet-4-20250514',
+  'claude-sonnet-4-5',
+  'claude-sonnet-4-5-20250929',
+  'claude-3-5-sonnet-20241022',
+  'claude-3-7-sonnet-20250219',
+  'claude-opus-4-20250514',
+  'claude-opus-4-1-20250805',
+]);
+function resolveCloudModel(preferred) {
+  const candidate = (preferred || process.env.ANTHROPIC_MODEL || DEFAULT_CLOUD_MODEL).trim();
+  if (!candidate || RETIRED_CLOUD_MODELS.has(candidate)) return DEFAULT_CLOUD_MODEL;
+  return candidate;
+}
+
 function getAdminEmail() {
   const cfg = loadConfig();
   const fromCfg = (cfg?.ceo?.email || process.env.CEO_EMAIL || process.env.EMAIL_USER || process.env.GMAIL_USER || '').trim();
@@ -3054,6 +3786,8 @@ app.get('/api/config', (req, res) => {
   const cfg = loadConfig();
   const intervalVal = cfg?.monitoring?.intervalMinutes ?? process.env.MONITORING_INTERVAL_MINUTES ?? '15';
   res.json({
+    senderLegalName: cfg?.senderLegalName ?? process.env.COMPANY_LEGAL_NAME ?? '',
+    senderPhysicalAddress: cfg?.senderPhysicalAddress ?? process.env.COMPANY_PHYSICAL_ADDRESS ?? '',
     ceo: {
       phoneNumber: cfg?.ceo?.phoneNumber ?? process.env.CEO_PHONE_NUMBER ?? '',
       whatsappNumber: cfg?.ceo?.whatsappNumber ?? process.env.CEO_WHATSAPP_NUMBER ?? '',
@@ -3088,7 +3822,7 @@ app.get('/api/config', (req, res) => {
     },
     llm: {
       strategy: cfg?.llm?.strategy ?? process.env.LLM_STRATEGY ?? 'cloud',
-      cloudModel: resolveClaudeCloudModel(cfg?.llm?.cloudModel),
+      cloudModel: resolveCloudModel(cfg?.llm?.cloudModel),
       localModel: cfg?.llm?.localModel ?? process.env.LOCAL_LLM_MODEL ?? 'llama3.1:8b',
     },
     travelAgent: {
@@ -3146,7 +3880,7 @@ app.post('/api/config', express.json(), (req, res) => {
       }
     }
     if (incoming.llm) {
-      incoming.llm.cloudModel = resolveClaudeCloudModel(incoming.llm.cloudModel);
+      incoming.llm.cloudModel = resolveCloudModel(incoming.llm.cloudModel);
     }
     fs.writeFileSync(CONFIG_PATH, JSON.stringify(incoming, null, 2), 'utf8');
     console.log('📝 Configuration saved to', CONFIG_PATH);
@@ -3308,7 +4042,7 @@ async function runStarkRecommendations(opts = {}) {
     }).join('\n');
     msg += `${buyList}\n\nFull daily digest will be sent at scheduled time.`;
     if (adminEmail && (useSendGrid || emailTransporter)) {
-      await sendEmailReply(adminEmail, 'StarkNavigator – Hot buy alert', msg);
+      await sendEmailReply(adminEmail, 'StarkNavigator – Hot buy alert', msg, { kind: 'commercial' });
       console.log('📧 StarkNavigator: hot alert sent by email');
     }
     if (adminWhatsApp && twilioClient) {
@@ -3369,7 +4103,7 @@ app.post('/api/stark-navigator/evaluate-purchase', express.json(), async (req, r
     if (hot && hotAlertEnabled && (adminEmail || adminWhatsApp)) {
       const msg = `🔥 StarkNavigator – Hot deal alert\n\n${description.slice(0, 200)}${description.length > 200 ? '…' : ''}\n\nRecommendation: ${action}\n${reason}`;
       if (adminEmail && (useSendGrid || emailTransporter)) {
-        await sendEmailReply(adminEmail, 'StarkNavigator – Hot deal alert', msg);
+        await sendEmailReply(adminEmail, 'StarkNavigator – Hot deal alert', msg, { kind: 'commercial' });
         console.log('📧 StarkNavigator: big-purchase hot alert sent by email');
       }
       if (adminWhatsApp && twilioClient) {
@@ -3405,7 +4139,7 @@ app.post('/api/stark-navigator/daily-send', express.json(), async (req, res) => 
     });
     const body = `StarkNavigator – Daily recommendations\n\n${bestBetLine}${lines.length ? lines.join('\n') : 'No recommendations today.'}`;
     if (adminEmail && (useSendGrid || emailTransporter)) {
-      await sendEmailReply(adminEmail, 'StarkNavigator – Daily recommendations', body);
+      await sendEmailReply(adminEmail, 'StarkNavigator – Daily recommendations', body, { kind: 'commercial' });
     }
     if (adminWhatsApp && twilioClient && body.length <= 1400) {
       try {
@@ -4051,7 +4785,7 @@ async function sendBeerMulePostAlert(payload) {
 
   if (emailTo && emailConfigured) {
     try {
-      await sendEmailReply(emailTo, subject, bodyText);
+      await sendEmailReply(emailTo, subject, bodyText, { kind: 'commercial' });
       emailSent = true;
       console.log('🍺 Beer Mule (Troon): alert sent by email to', emailTo);
     } catch (e) {
@@ -5188,7 +5922,7 @@ Produce the best itinerary: optimal route order (most economical), inter-city tr
         }
         for (const email of additionalEmails) {
           if (email && (useSendGrid || emailTransporter)) {
-            await sendEmailReply(email, subject, planTextWithConfirm);
+            await sendEmailReply(email, subject, planTextWithConfirm, { kind: 'commercial' });
             console.log('📧 Henry: plan sent to additional email', email);
           }
         }
@@ -6806,13 +7540,18 @@ function startMonitoring(boundPort) {
     console.log('📂 Briefings: companies-config ready —', companies.length, 'companies,', withChannels, 'with channels');
   }
 
-  // Schedule monitoring every X minutes — refresh full channel data cache for fast person/insight queries
+  // Schedule monitoring every X minutes — refresh channel data cache for fast person/insight queries
   cron.schedule(`*/${intervalMinutes} * * * *`, () => {
     console.log('🔄 Running monitoring cycle...');
     refreshChannelDataCache().then(() => console.log('✅ Monitoring cycle complete')).catch(() => console.log('✅ Monitoring cycle complete'));
   });
-  // First cache refresh shortly after startup so person queries have data without waiting for first cron
-  setTimeout(() => { refreshChannelDataCache(); }, 30 * 1000);
+  // Defer first cache refresh on cloud so the process can pass health checks before Graph/IMAP work.
+  // 30s was too aggressive on Render starter and correlated with exit 139 crash loops.
+  const firstCacheDelayMs = IS_CLOUD
+    ? Math.max(60_000, parseInt(process.env.CHANNEL_CACHE_START_DELAY_MS, 10) || 120_000)
+    : 30_000;
+  console.log(`📦 First channel cache refresh scheduled in ${Math.round(firstCacheDelayMs / 1000)}s`);
+  setTimeout(() => { refreshChannelDataCache(); }, firstCacheDelayMs);
 
   // Parse "HH:mm" to cron "minute hour"
   function parseTimeToCron(timeStr) {
@@ -6844,27 +7583,40 @@ function startMonitoring(boundPort) {
     const voiceEnabled = (c?.briefings?.voiceMorning ?? process.env.VOICE_MORNING_BRIEFING) !== 'false';
     const wantVoice = voiceEnabled && !!(twilioClient && process.env.CEO_PHONE_NUMBER);
     let voiceSummary = null;
+    let briefingHtml = null;
+    let emailSent = false;
+    try {
+      const out = await generateLiveBriefingHtml('morning', { includeVoiceSummary: wantVoice });
+      briefingHtml = out && (typeof out === 'string' ? out : out.html);
+      if (out && typeof out === 'object' && out.voiceSummary) voiceSummary = out.voiceSummary;
+    } catch (e) {
+      console.error('Morning briefing generation failed:', e.message);
+    }
+    const body = briefingHtml || getBriefingUnavailableHtml('Live data fetch or AI summary failed.');
     if (adminEmail && emailEnabled && (useSendGrid || emailTransporter)) {
       try {
-        const out = await generateLiveBriefingHtml('morning', { includeVoiceSummary: wantVoice });
-        const liveHtml = out && (typeof out === 'string' ? out : out.html);
-        if (out && typeof out === 'object' && out.voiceSummary) voiceSummary = out.voiceSummary;
-        const body = liveHtml || getBriefingUnavailableHtml('Live data fetch or AI summary failed.');
-        await sendEmailBriefing(adminEmail, '(Morning)', body);
+        const emailResult = await sendEmailBriefing(adminEmail, '(Morning)', body);
+        emailSent = !!emailResult?.sent;
       } catch (e) {
         console.error('Morning briefing email failed:', e.message);
       }
     }
     if (voiceEnabled && twilioClient && process.env.CEO_PHONE_NUMBER) {
       try {
-        const script = voiceSummary || 'Your detailed briefing has been sent to your email. Have a productive day.';
+        const script = voiceSummary || 'Your morning briefing is ready on WhatsApp.';
         await makeVoiceCall(`Good morning. This is your Strategic AI Advisor. ${script}`);
       } catch (e) {
         console.error('Morning voice briefing failed:', e.message);
       }
     }
     try {
-      await sendWhatsApp('☀️ Good morning! Your live briefing has been sent by email. Have a productive day!', false);
+      const plain = htmlBriefingToPlainText(body) || 'Morning briefing is ready.';
+      const waMax = IS_CLOUD ? 3500 : 6000;
+      const waBrief = plain.length > waMax ? `${plain.slice(0, waMax).trim()}\n\n…(truncated on WhatsApp)` : plain;
+      const emailLine = emailSent
+        ? `\n\n📧 Also emailed to ${adminEmail}.`
+        : (adminEmail && emailEnabled ? '\n\n📧 Email was not delivered — briefing is above on WhatsApp.' : '');
+      await sendWhatsApp(`☀️ Good morning — briefing\n\n${waBrief}${emailLine}`, false);
     } catch (_) {}
   });
 
@@ -7059,7 +7811,7 @@ function startMonitoring(boundPort) {
           return line;
         });
         const body = `StarkNavigator – Daily recommendations\n\n${bestBetLine}${lines.length ? lines.join('\n') : 'No recommendations today.'}`;
-        if (adminEmail && (useSendGrid || emailTransporter)) await sendEmailReply(adminEmail, 'StarkNavigator – Daily recommendations', body);
+        if (adminEmail && (useSendGrid || emailTransporter)) await sendEmailReply(adminEmail, 'StarkNavigator – Daily recommendations', body, { kind: 'commercial' });
         if (adminWhatsApp && twilioClient && body.length <= 1400) {
           try { await sendWhatsApp(body, false, `whatsapp:${String(adminWhatsApp).replace(/^\+/, '').replace(/^whatsapp:/i, '')}`); } catch (_) {}
         } else if (adminWhatsApp && twilioClient) {
@@ -7148,10 +7900,23 @@ function startServer() {
   tryListen(PORT);
 }
 
-// Graceful shutdown
+// Graceful shutdown / crash diagnostics (helps diagnose Render exit 139 vs JS errors)
 process.on('SIGINT', () => {
   console.log('\n🛑 Shutting down gracefully...');
   process.exit(0);
+});
+process.on('SIGTERM', () => {
+  console.log('\n🛑 Received SIGTERM — shutting down...');
+  logMemory('sigterm');
+  process.exit(0);
+});
+process.on('uncaughtException', (err) => {
+  console.error('💥 uncaughtException:', err?.stack || err);
+  logMemory('uncaughtException');
+});
+process.on('unhandledRejection', (reason) => {
+  console.error('💥 unhandledRejection:', reason?.stack || reason);
+  logMemory('unhandledRejection');
 });
 
 // Start the service

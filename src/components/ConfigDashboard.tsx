@@ -36,6 +36,10 @@ import StarkNavigator from './StarkNavigator';
 import Kandidly from './Kandidly';
 
 interface Config {
+  /** CAN-SPAM: legal entity name shown in email footers */
+  senderLegalName?: string;
+  /** CAN-SPAM: valid physical postal address required on commercial email */
+  senderPhysicalAddress?: string;
   ceo: {
     phoneNumber: string;
     whatsappNumber: string;
@@ -654,7 +658,7 @@ function TravelPlanForm({
             className="config-input w-full"
           />
           <p className="text-xs text-gray-500">
-            Recipients will receive the same plan by email or WhatsApp. <strong>Email:</strong> no sign-up or opt-in required — we send to the address and they receive it in their inbox. <strong>WhatsApp:</strong> use E.164 (e.g. +12345678900). With Twilio&apos;s Sandbox, only numbers that have joined the sandbox can receive; to send to anyone without them opting in, use a production WhatsApp Business API number —{' '}
+            Recipients receive the same plan by email or WhatsApp. <strong>Email:</strong> only send to people who expect this plan from you. Outbound mail includes your physical address and an unsubscribe link (CAN-SPAM). Do not add purchased/rented lists. <strong>WhatsApp:</strong> use E.164 (e.g. +12345678900). With Twilio&apos;s Sandbox, only numbers that have joined the sandbox can receive; for broader delivery use a production WhatsApp Business API number —{' '}
             <a href="https://www.twilio.com/docs/whatsapp/getting-started" target="_blank" rel="noopener noreferrer" className="text-lobster-400 hover:underline">Twilio: WhatsApp getting started</a>
             {' '}(production).
           </p>
@@ -1726,6 +1730,8 @@ export const ConfigDashboard: React.FC = () => {
 
   const loadConfig = async () => {
     const defaultConfig: Config = {
+      senderLegalName: '',
+      senderPhysicalAddress: '',
       ceo: { phoneNumber: '', whatsappNumber: '', email: '' },
       monitoring: { intervalMinutes: 15, alertOnlyUrgent: false, quietHoursEnabled: false, quietHoursStart: '22:00', quietHoursEnd: '07:00' },
       briefings: { morningTime: '08:00', eveningTime: '18:00', voiceMorning: true, voiceEvening: true, emailMorning: true, emailEvening: true, frequency: 'daily', meetingPrepEnabled: false, meetingPrepTimezone: 'Eastern Standard Time', meetingTranscriptionEnabled: false, meetingTranscriptionHoursLookback: 4, weeklyReviewEnabled: false, weeklyReviewDay: 0, weeklyReviewTime: '18:00' },
@@ -2330,6 +2336,39 @@ export const ConfigDashboard: React.FC = () => {
                     onChange={(e) => setConfig({ ...config, ceo: { ...config.ceo, email: e.target.value }})}
                     className="config-input"
                   />
+                </div>
+              </div>
+            </section>
+
+            <section className="config-card">
+              <h2 className="config-heading">
+                <Building2 className="config-heading-icon" />
+                Email sender (CAN-SPAM)
+              </h2>
+              <p className="text-sm text-gray-400 mb-4">
+                Commercial and marketing emails must include your legal entity name and a valid physical postal address, plus a working unsubscribe link. Required to keep SendGrid / ESP accounts compliant.
+              </p>
+              <div className="grid md:grid-cols-2 gap-4">
+                <div className="md:col-span-2">
+                  <label className="config-label">Legal / company name</label>
+                  <input
+                    type="text"
+                    placeholder="e.g. Jersey Technology Partners LLC"
+                    value={config.senderLegalName || ''}
+                    onChange={(e) => setConfig({ ...config, senderLegalName: e.target.value })}
+                    className="config-input"
+                  />
+                </div>
+                <div className="md:col-span-2">
+                  <label className="config-label">Physical mailing address</label>
+                  <textarea
+                    rows={2}
+                    placeholder="Street, City, State ZIP, Country"
+                    value={config.senderPhysicalAddress || ''}
+                    onChange={(e) => setConfig({ ...config, senderPhysicalAddress: e.target.value })}
+                    className="config-input"
+                  />
+                  <p className="text-xs text-gray-500 mt-1">Shown in every outbound email footer. A P.O. box is allowed under CAN-SPAM.</p>
                 </div>
               </div>
             </section>
@@ -3769,6 +3808,9 @@ export const ConfigDashboard: React.FC = () => {
                               onChange={(e) => updateChannelConfigValue('maxUsers', parseInt(e.target.value, 10) || 100)}
                               className="w-full bg-gray-700 border border-gray-600 rounded-lg px-4 py-2 text-white"
                             />
+                            <p className="text-xs text-gray-500 mt-1">
+                              Used for routine monitoring. Company briefings use CLOUD_BRIEFING_MAX_USERS on Render (not this field).
+                            </p>
                           </div>
                           <div>
                             <label className="block text-sm text-gray-400 mb-2">Messages per employee</label>
