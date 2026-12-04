@@ -5,7 +5,8 @@
 import fs from 'fs';
 import path from 'path';
 
-const STATUS_RANK = { ok: 0, disabled: 1, warn: 2, fail: 3 };
+/** Rank for overall rollup. "disabled" is ignored (idle agents must not make the fleet look down). */
+const STATUS_RANK = { disabled: -1, ok: 0, warn: 1, fail: 2 };
 
 export function createChiefOfStaff(deps) {
   const {
@@ -295,7 +296,10 @@ export function createChiefOfStaff(deps) {
     }
 
     const openIssues = agents.flatMap((a) => a.issues || []);
-    const overall = agents.reduce((worst, a) => (STATUS_RANK[a.status] > STATUS_RANK[worst] ? a.status : worst), 'ok');
+    const overall = agents.reduce((worst, a) => {
+      if (a.status === 'disabled') return worst;
+      return (STATUS_RANK[a.status] ?? 0) > (STATUS_RANK[worst] ?? 0) ? a.status : worst;
+    }, 'ok');
     const report = {
       at: new Date().toISOString(),
       overall,
