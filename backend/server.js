@@ -1,5 +1,5 @@
 /** Version marker - bump to verify new code is deployed */
-const BACKEND_VERSION = '2026-12-04-briefing-delta-plus-open';
+const BACKEND_VERSION = '2026-12-04-briefing-wide-teams-calendar';
 
 /** Effective cloud briefing Graph caps (safe to expose on /health — not secrets). */
 function getCloudBriefingCaps() {
@@ -10,9 +10,10 @@ function getCloudBriefingCaps() {
     // Prompt pack budget (chars). Graph can scan 300 mailboxes; this is what Claude sees.
     ctxChars: Math.max(80000, parseInt(process.env.CLOUD_BRIEFING_CTX_CHARS, 10) || 180000),
     // Extra employees beyond CEO whose joined Teams / calendars are scanned for briefings.
-    teamsUsers: Math.min(120, Math.max(4, parseInt(process.env.CLOUD_BRIEFING_TEAMS_USERS, 10) || 40)),
-    calendarUsers: Math.min(150, Math.max(8, parseInt(process.env.CLOUD_BRIEFING_CALENDAR_USERS, 10) || 60)),
-    graphConcurrency: Math.min(8, Math.max(1, parseInt(process.env.CLOUD_BRIEFING_GRAPH_CONCURRENCY, 10) || 3)),
+    // Calendar can match mailbox coverage; Teams is heavier (joined teams×channels) so default is high but capped.
+    teamsUsers: Math.min(300, Math.max(4, parseInt(process.env.CLOUD_BRIEFING_TEAMS_USERS, 10) || 150)),
+    calendarUsers: Math.min(300, Math.max(8, parseInt(process.env.CLOUD_BRIEFING_CALENDAR_USERS, 10) || 300)),
+    graphConcurrency: Math.min(8, Math.max(1, parseInt(process.env.CLOUD_BRIEFING_GRAPH_CONCURRENCY, 10) || 5)),
     nodeOptions: process.env.NODE_OPTIONS || null,
   };
 }
@@ -1895,7 +1896,7 @@ async function fetchAllChannelDataForContext(employeeNameOrNames = null, options
         if (fetchTeamsCalendar) {
           const ceoUpn = ch.teams?.userPrincipalName || ch.calendar?.userPrincipalName || userEmail || ceoEmail;
           const briefingTeamsOpts = briefingMode
-            ? { maxTeams: IS_CLOUD ? 8 : 10, maxChannels: IS_CLOUD ? 5 : 6, maxMessages: IS_CLOUD ? 15 : 20, sourceUser: ceoUpn }
+            ? { maxTeams: IS_CLOUD ? 6 : 10, maxChannels: IS_CLOUD ? 4 : 6, maxMessages: IS_CLOUD ? 12 : 20, sourceUser: ceoUpn }
             : { sourceUser: ceoUpn };
           let [teams, calendar, sharepoint] = await Promise.all([
             ch.teams?.enabled
@@ -1927,13 +1928,17 @@ async function fetchAllChannelDataForContext(employeeNameOrNames = null, options
 
             if (ch.teams?.enabled && employeeUpns.length) {
               const teamsTargets = employeeUpns.slice(0, teamsLimit);
+              // Leaner per-user Teams pull when scanning many employees (keeps Standard RAM/time in check).
+              const perUserTeams = teamsTargets.length > 80
+                ? { maxTeams: 4, maxChannels: 3, maxMessages: 8, sourceUser: null }
+                : { maxTeams: 6, maxChannels: 4, maxMessages: 12, sourceUser: null };
               const otherTeams = await runPool(teamsTargets, concurrency, (upn) =>
                 fetchTeamsData(
                   companyCreds.tenantId,
                   companyCreds.azureAppId,
                   companyCreds.clientSecret,
                   upn,
-                  { maxTeams: 6, maxChannels: 4, maxMessages: 12, sourceUser: upn }
+                  { ...perUserTeams, sourceUser: upn }
                 ).catch(() => ({}))
               );
               const seenMsg = new Set();
