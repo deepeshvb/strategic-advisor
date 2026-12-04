@@ -1,5 +1,16 @@
 /** Version marker - bump to verify new code is deployed */
-const BACKEND_VERSION = '2026-12-03-company-wide-briefings';
+const BACKEND_VERSION = '2026-12-04-full-tenant-briefings';
+
+/** Effective cloud briefing Graph caps (safe to expose on /health — not secrets). */
+function getCloudBriefingCaps() {
+  return {
+    maxUsers: Math.min(500, Math.max(30, parseInt(process.env.CLOUD_BRIEFING_MAX_USERS, 10) || 300)),
+    messagesPerUser: Math.min(25, Math.max(3, parseInt(process.env.CLOUD_BRIEFING_MESSAGES_PER_USER, 10) || 8)),
+    ceoMsgs: Math.min(80, Math.max(12, parseInt(process.env.CLOUD_BRIEFING_CEO_MSGS, 10) || 30)),
+    ctxChars: Math.max(55000, parseInt(process.env.CLOUD_BRIEFING_CTX_CHARS, 10) || 120000),
+    nodeOptions: process.env.NODE_OPTIONS || null,
+  };
+}
 
 /** Cloud caps for cross-mailbox sender search (was 80×100 and hung after WhatsApp ack). */
 function getTargetedSearchLimits(comprehensive, employeeCount = 1) {
@@ -557,7 +568,7 @@ async function generateLiveBriefingHtml(mode, opts = {}) {
         ...(channelData.companies || []).map((c) => c.channels?.email?.adminEmail),
         'deepesh.vellore@jerseytechpartners.com',
       ].filter(Boolean);
-      const ctxLimit = IS_CLOUD ? Math.max(55000, parseInt(process.env.CLOUD_BRIEFING_CTX_CHARS, 10) || 90000) : 120000;
+      const ctxLimit = IS_CLOUD ? getCloudBriefingCaps().ctxChars : 120000;
       const packed = buildBalancedBriefingContext(channelData, { ctxLimit, ceoEmails });
       contextStr = packed.contextStr;
       const uniqueMailboxes = packed.uniqueMailboxes;
@@ -1360,16 +1371,19 @@ async function fetchAllChannelDataForContext(employeeNameOrNames = null, options
   const employeeNames = Array.isArray(employeeNameOrNames) ? employeeNameOrNames : (employeeNameOrNames ? [employeeNameOrNames] : []);
   const { comprehensive = false, daysBack = 90, receivedSince: optionsReceivedSince, cacheMode = false, briefingMode = false } = options;
   const receivedSince = optionsReceivedSince != null ? optionsReceivedSince : (employeeNames.length ? getReceivedSinceISO(daysBack) : null);
-  // Render starter (~512MB): keep payloads lean. Briefings trade msgs/mailbox for MORE mailboxes.
-  // Raise CLOUD_BRIEFING_MAX_USERS (and ideally upgrade to Standard 2GB) for true full-tenant coverage.
+  // Briefings: cover the tenant via CLOUD_BRIEFING_MAX_USERS (Standard 2GB recommended for 200–300+).
+  // Each mailbox still pulls only the newest N messages (not entire mailbox history).
   const cloudCaps = IS_CLOUD
     ? (briefingMode
-      ? {
-          maxUsers: Math.min(250, Math.max(30, parseInt(process.env.CLOUD_BRIEFING_MAX_USERS, 10) || 120)),
-          messagesPerUser: Math.min(12, Math.max(3, parseInt(process.env.CLOUD_BRIEFING_MESSAGES_PER_USER, 10) || 6)),
-          ceoMsgs: Math.min(60, Math.max(12, parseInt(process.env.CLOUD_BRIEFING_CEO_MSGS, 10) || 24)),
-          imapPerFolder: Math.min(30, Math.max(8, parseInt(process.env.CLOUD_BRIEFING_IMAP_PER_FOLDER, 10) || 15)),
-        }
+      ? (() => {
+          const b = getCloudBriefingCaps();
+          return {
+            maxUsers: b.maxUsers,
+            messagesPerUser: b.messagesPerUser,
+            ceoMsgs: b.ceoMsgs,
+            imapPerFolder: Math.min(40, Math.max(8, parseInt(process.env.CLOUD_BRIEFING_IMAP_PER_FOLDER, 10) || 15)),
+          };
+        })()
       : {
         maxUsers: Math.min(
           cacheMode ? 12 : (employeeNames.length ? 25 : 15),
@@ -2673,6 +2687,7 @@ app.get('/api/debug/last-error', (req, res) => {
 // Health check
 app.get('/health', (req, res) => {
   const mem = process.memoryUsage();
+  const briefingCaps = IS_CLOUD ? getCloudBriefingCaps() : null;
   res.json({
     status: 'running',
     service: 'Strategic AI Advisor - Backend',
@@ -2686,6 +2701,7 @@ app.get('/health', (req, res) => {
       heapUsedMB: Math.round(mem.heapUsed / 1024 / 1024),
       heapTotalMB: Math.round(mem.heapTotal / 1024 / 1024),
     },
+    briefingCaps,
     channelCache: {
       ready: !!getCachedChannelData(),
       ageSec: channelDataCache.timestamp ? Math.round((Date.now() - channelDataCache.timestamp) / 1000) : null,
