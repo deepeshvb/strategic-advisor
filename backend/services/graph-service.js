@@ -904,12 +904,38 @@ export async function fetchCalendarData(tenantId, clientId, clientSecret, userPr
   }
 }
 
+/** Strip HTML calendar/email bodies to readable plain text for meeting prep. */
+function graphBodyToPlain(body) {
+  if (!body) return '';
+  const content = typeof body === 'string' ? body : (body.content || '');
+  const contentType = typeof body === 'object' ? (body.contentType || '') : '';
+  let text = String(content || '');
+  if (/html/i.test(contentType) || /<[a-z][\s\S]*>/i.test(text)) {
+    text = text
+      .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+      .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+      .replace(/<!--[\s\S]*?-->/g, ' ')
+      .replace(/<br\s*\/?>/gi, '\n')
+      .replace(/<\/(p|div|tr|li|h[1-6])>/gi, '\n')
+      .replace(/<li[^>]*>/gi, '• ')
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/&nbsp;/gi, ' ')
+      .replace(/&amp;/gi, '&')
+      .replace(/&lt;/gi, '<')
+      .replace(/&gt;/gi, '>')
+      .replace(/&#39;/g, "'")
+      .replace(/&quot;/gi, '"');
+  }
+  return text.replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').replace(/[ \t]{2,}/g, ' ').trim();
+}
+
 /**
  * Fetch upcoming calendar events (meetings) in a time range. Uses calendarView for reliable range queries.
+ * Includes organizer, location, full body text, online join URL, and typed attendees for meeting prep.
  * @param {number} [nextHours=24] - window in hours from now
  * @param {number} [maxEvents=50] - max events to return
  * @param {string} [outlookTimezone] - e.g. "Eastern Standard Time" so response start/end are in that timezone
- * @returns {Promise<{ events: Array<{ id, subject, start, end, attendees, bodyPreview }>, error?: string }>}
+ * @returns {Promise<{ events: Array<{ id, subject, start, end, attendees, bodyPreview, bodyText, organizer, location, joinUrl }>, error?: string }>}
  */
 export async function fetchUpcomingCalendarEvents(tenantId, clientId, clientSecret, userPrincipalName = null, { nextHours = 24, maxEvents = 50, outlookTimezone = 'Eastern Standard Time' } = {}) {
   const result = { events: [], error: null };
@@ -929,9 +955,11 @@ export async function fetchUpcomingCalendarEvents(tenantId, clientId, clientSecr
     const startIso = now.toISOString();
     const endIso = end.toISOString();
 
+    // Explicit $select so body/organizer/onlineMeeting are present (default views often omit body).
     const request = client
       .api(`${userPath}/calendar/calendarView`)
       .query({ startDateTime: startIso, endDateTime: endIso })
+      .select('id,subject,start,end,location,organizer,attendees,bodyPreview,body,isOnlineMeeting,onlineMeeting,onlineMeetingUrl,categories,importance,webLink,isAllDay')
       .top(Math.min(maxEvents, 100));
     if (outlookTimezone) {
       request.header('Prefer', `outlook.timezone="${outlookTimezone}"`);
@@ -939,15 +967,38 @@ export async function fetchUpcomingCalendarEvents(tenantId, clientId, clientSecr
     const eventsRes = await request.get();
     const raw = eventsRes?.value || [];
 
-    const mapped = raw.map((e) => ({
-      id: e.id || null,
-      subject: e.subject || '(No subject)',
-      start: e.start?.dateTime || e.start?.date,
-      end: e.end?.dateTime || e.end?.date,
-      location: e.location?.displayName || null,
-      attendees: (e.attendees || []).map((a) => ({ name: a.emailAddress?.name, address: a.emailAddress?.address })).filter((a) => a.name || a.address),
-      bodyPreview: (e.bodyPreview && e.bodyPreview.trim()) ? e.bodyPreview.trim() : null,
-    }));
+    const mapped = raw.map((e) => {
+      const bodyText = graphBodyToPlain(e.body);
+      const preview = (e.bodyPreview && String(e.bodyPreview).trim())
+        ? String(e.bodyPreview).trim()
+        : (bodyText ? bodyText.slice(0, 400) : null);
+      const org = e.organizer?.emailAddress || {};
+      return {
+        id: e.id || null,
+        subject: e.subject || '(No subject)',
+        start: e.start?.dateTime || e.start?.date,
+        end: e.end?.dateTime || e.end?.date,
+        location: e.location?.displayName || null,
+        organizer: {
+          name: org.name || null,
+          address: org.address || null,
+        },
+        attendees: (e.attendees || []).map((a) => ({
+          name: a.emailAddress?.name || null,
+          address: a.emailAddress?.address || null,
+          type: a.type || null, // required | optional | resource
+          response: a.status?.response || null,
+        })).filter((a) => a.name || a.address),
+        bodyPreview: preview,
+        bodyText: bodyText ? bodyText.slice(0, 4000) : null,
+        isOnlineMeeting: !!e.isOnlineMeeting,
+        joinUrl: e.onlineMeeting?.joinUrl || e.onlineMeetingUrl || null,
+        categories: Array.isArray(e.categories) ? e.categories : [],
+        importance: e.importance || null,
+        webLink: e.webLink || null,
+        isAllDay: !!e.isAllDay,
+      };
+    });
     result.events = mapped.sort((a, b) => new Date(a.start).getTime() - new Date(b.start).getTime());
 
     return result;
