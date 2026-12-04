@@ -1923,9 +1923,13 @@ async function testCompanyChannels(company, { fetchTeamsData, fetchMailData, fet
 
 /** Fetch real channel data - ENTERPRISE-WIDE (all users' email) + Teams, Calendar, SharePoint. Runs in parallel for speed. */
 async function fetchAllChannelDataForContext(employeeNameOrNames = null, options = {}) {
-  const FETCH_TIMEOUT_MS = parseInt(process.env.BRIEFING_FETCH_TIMEOUT_MS, 10) || 3600000; // 60 min default — full tenant (all mailboxes) can take 20–45 min; set BRIEFING_FETCH_TIMEOUT_MS in .env to raise further if needed
   const employeeNames = Array.isArray(employeeNameOrNames) ? employeeNameOrNames : (employeeNameOrNames ? [employeeNameOrNames] : []);
   const { comprehensive = false, daysBack = 90, receivedSince: optionsReceivedSince, cacheMode = false, briefingMode = false } = options;
+  // Lean channel cache should not race for 60 minutes — keep a shorter timeout so CoS remediations finish.
+  const FETCH_TIMEOUT_MS = cacheMode
+    ? Math.max(60_000, parseInt(process.env.CHANNEL_CACHE_FETCH_TIMEOUT_MS, 10) || 300_000) // 5 min default
+    : (parseInt(process.env.BRIEFING_FETCH_TIMEOUT_MS, 10) || 3600000); // 60 min default — full tenant can take 20–45 min
+
   const receivedSince = optionsReceivedSince != null ? optionsReceivedSince : (employeeNames.length ? getReceivedSinceISO(daysBack) : null);
   // Briefings: cover the tenant via CLOUD_BRIEFING_MAX_USERS (Standard 2GB recommended for 200–300+).
   // Each mailbox still pulls only the newest N messages (not entire mailbox history).
@@ -2354,16 +2358,28 @@ async function fetchAllChannelDataForContext(employeeNameOrNames = null, options
 }
 
 // Background cache for channel data — person/insight queries use this so replies are fast
-const CHANNEL_CACHE_MAX_AGE_MS = Math.max(30 * 60 * 1000, parseInt(process.env.CHANNEL_CACHE_MAX_AGE_MS, 10) || 45 * 60 * 1000); // 45 min default
+const CHANNEL_CACHE_MAX_AGE_MS = Math.max(30 * 60 * 1000, parseInt(process.env.CHANNEL_CACHE_MAX_AGE_MS, 10) || 45 * 60 * 1000); // 45 min = "fresh"
+// Serve slightly stale cache for person queries (stale-while-revalidate) instead of forcing a cold miss.
+const CHANNEL_CACHE_SERVE_MAX_AGE_MS = Math.max(
+  CHANNEL_CACHE_MAX_AGE_MS,
+  parseInt(process.env.CHANNEL_CACHE_SERVE_MAX_AGE_MS, 10) || CHANNEL_CACHE_MAX_AGE_MS * 4
+);
 const CLOUD_RSS_SKIP_MB = Math.max(200, parseInt(process.env.CLOUD_RSS_SKIP_MB, 10) || 380);
 let channelDataCache = { data: null, timestamp: 0 };
 let channelCacheRefreshInFlight = false;
+/** Shared promise so overlapping callers (cron + CoS) await the same refresh instead of no-op. */
+let channelCacheRefreshPromise = null;
 let heavyFetchChain = Promise.resolve();
 
+/** True when we have a usable in-memory cache payload (ignores freshness). */
+function hasChannelCachePayload() {
+  const data = channelDataCache?.data;
+  return !!(data && Array.isArray(data.companies) && data.companies.length && !data._fetchTimeout && !data._error);
+}
+
 function getCachedChannelData() {
-  if (!channelDataCache.data || !channelDataCache.data.companies?.length) return null;
-  if (channelDataCache.data._fetchTimeout) return null;
-  if (Date.now() - channelDataCache.timestamp > CHANNEL_CACHE_MAX_AGE_MS) return null;
+  if (!hasChannelCachePayload()) return null;
+  if (Date.now() - channelDataCache.timestamp > CHANNEL_CACHE_SERVE_MAX_AGE_MS) return null;
   return channelDataCache.data;
 }
 
@@ -2444,30 +2460,63 @@ function slimChannelDataForCache(data) {
   };
 }
 
+/**
+ * Refresh the lean channel cache. Concurrent callers await the same in-flight run
+ * (Chief of Staff used to "skip" and then report cache still empty).
+ * @returns {Promise<{ ok: boolean, reason: string, mailboxes?: number, companies?: number }>}
+ */
 async function refreshChannelDataCache() {
-  if (channelCacheRefreshInFlight) {
-    console.log('📦 Channel cache refresh already in flight — skipping overlap');
-    return;
+  if (channelCacheRefreshPromise) {
+    console.log('📦 Channel cache refresh already in flight — awaiting existing run');
+    return channelCacheRefreshPromise;
   }
   channelCacheRefreshInFlight = true;
-  try {
-    const data = await withHeavyFetch('cache-refresh', () =>
-      fetchAllChannelDataForContext(null, { cacheMode: true })
-    );
-    if (data?.companies?.length && !data._fetchTimeout && !data._error) {
-      channelDataCache = { data: slimChannelDataForCache(data), timestamp: Date.now() };
-      const mailboxes = (data.companies || []).reduce((s, c) => s + (c.channels?.email?.byUser?.length || 0), 0);
-      console.log('📦 Channel data cache refreshed:', data.companies.length, 'companies,', mailboxes, 'mailboxes', `rss=${getRssMB()}MB`);
-    } else if (data == null) {
-      console.warn('📦 Channel cache refresh skipped (memory pressure).');
-    } else {
-      console.warn('📦 Channel cache refresh: no data (timeout or error) — person queries may fall back to live fetch.');
+  channelCacheRefreshPromise = (async () => {
+    try {
+      const data = await withHeavyFetch('cache-refresh', () =>
+        fetchAllChannelDataForContext(null, { cacheMode: true })
+      );
+      if (data?.companies?.length && !data._fetchTimeout && !data._error) {
+        channelDataCache = { data: slimChannelDataForCache(data), timestamp: Date.now() };
+        const mailboxes = (data.companies || []).reduce((s, c) => s + (c.channels?.email?.byUser?.length || 0), 0);
+        console.log('📦 Channel data cache refreshed:', data.companies.length, 'companies,', mailboxes, 'mailboxes', `rss=${getRssMB()}MB`);
+        return {
+          ok: true,
+          reason: 'refreshed',
+          companies: data.companies.length,
+          mailboxes,
+        };
+      }
+      if (data == null) {
+        console.warn('📦 Channel cache refresh skipped (memory pressure).');
+        return {
+          ok: hasChannelCachePayload(),
+          reason: `skipped_memory_pressure (rss=${getRssMB()}MB ≥ ${CLOUD_RSS_SKIP_MB}MB)`,
+        };
+      }
+      if (data._fetchTimeout) {
+        console.warn('📦 Channel cache refresh: Graph fetch timed out — keeping previous cache if any.');
+        return { ok: hasChannelCachePayload(), reason: 'graph_timeout' };
+      }
+      if (data._error) {
+        console.warn('📦 Channel cache refresh error:', data._error);
+        return { ok: hasChannelCachePayload(), reason: `fetch_error: ${data._error}` };
+      }
+      if (data._note) {
+        console.warn('📦 Channel cache refresh:', data._note);
+        return { ok: false, reason: data._note };
+      }
+      console.warn('📦 Channel cache refresh: no companies returned — person queries may fall back to live fetch.');
+      return { ok: hasChannelCachePayload(), reason: 'no_companies_in_result' };
+    } catch (err) {
+      console.warn('📦 Channel data cache refresh failed:', err.message);
+      return { ok: hasChannelCachePayload(), reason: err.message || 'refresh_threw' };
+    } finally {
+      channelCacheRefreshInFlight = false;
+      channelCacheRefreshPromise = null;
     }
-  } catch (err) {
-    console.warn('📦 Channel data cache refresh failed:', err.message);
-  } finally {
-    channelCacheRefreshInFlight = false;
-  }
+  })();
+  return channelCacheRefreshPromise;
 }
 
 /** Chief of Staff — oversees all agents; reports issues and runs safe remediations. */
@@ -2476,6 +2525,7 @@ const chiefOfStaff = createChiefOfStaff({
   loadConfig,
   getRssMB,
   getCachedChannelData,
+  hasChannelCachePayload,
   channelDataCacheAgeSec: () =>
     channelDataCache.timestamp ? Math.round((Date.now() - channelDataCache.timestamp) / 1000) : null,
   channelCacheRefreshInFlight: () => channelCacheRefreshInFlight,
@@ -3963,7 +4013,10 @@ app.get('/health', (req, res) => {
     })(),
     channelCache: {
       ready: !!getCachedChannelData(),
+      hasPayload: hasChannelCachePayload(),
       ageSec: channelDataCache.timestamp ? Math.round((Date.now() - channelDataCache.timestamp) / 1000) : null,
+      maxAgeSec: Math.round(CHANNEL_CACHE_MAX_AGE_MS / 1000),
+      serveMaxAgeSec: Math.round(CHANNEL_CACHE_SERVE_MAX_AGE_MS / 1000),
       refreshInFlight: channelCacheRefreshInFlight,
     },
     services: {
