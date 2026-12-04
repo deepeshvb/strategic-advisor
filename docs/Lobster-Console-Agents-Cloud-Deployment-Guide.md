@@ -12,7 +12,10 @@ Plain-language Word guide for non-technical operators:
 
 This edition **does not include cost estimates**. Check each vendor’s pricing page when choosing plans.
 
-Also see: [Chanakya-Meeting-Prep-and-Minutes.md](./Chanakya-Meeting-Prep-and-Minutes.md) (focused meeting prep + minutes guide).
+Also see:
+
+- [Chanakya-Meeting-Prep-and-Minutes.md](./Chanakya-Meeting-Prep-and-Minutes.md) — meeting prep + minutes
+- [Lobster-Console-Visual-Operators-Guide.docx](./Lobster-Console-Visual-Operators-Guide.docx) — screenshots + sample messages
 
 Production console: https://strategic-advisor.vercel.app  
 Backend health: https://webhook.lobstermoltys.com/health

@@ -152,3 +152,9 @@ Build this meetings guide as Word:
 ```bash
 python3 docs/_build_chanakya_meetings_guide.py
 ```
+
+---
+
+## Visual guide
+
+For console screenshots and sample WhatsApp/email message graphics for every agent, download **[Lobster-Console-Visual-Operators-Guide.docx](./Lobster-Console-Visual-Operators-Guide.docx)**.
