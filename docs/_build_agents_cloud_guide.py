@@ -135,7 +135,7 @@ def build_doc() -> Document:
             ],
             [
                 "Chanakya",
-                "Company briefings, meeting prep (topic, attendees, prepare points), urgent monitoring using Microsoft 365",
+                "Company briefings; full meeting reminders (attendees, purpose, prep notes); Teams transcript → meeting minutes (email + optional Notion); urgent monitoring via Microsoft 365",
                 "WhatsApp: brief, meeting prep, help; Console → Chanakya",
             ],
             [
@@ -161,9 +161,11 @@ def build_doc() -> Document:
         ],
     )
     doc.add_paragraph(
-        "Typical Chanakya rhythm (Eastern Time, as commonly configured): ~8:00 AM morning briefing, "
-        "~6:00 PM evening briefing, meeting prep ~15 minutes before meetings (email + WhatsApp with "
-        "topic/attendees/prepare details; no phone call), urgent-only alerts, no unsolicited voice calls 10:00 PM–5:00 AM."
+        "Typical Chanakya rhythm (Eastern Time, as commonly configured): ~8:00 AM morning briefing; "
+        "~6:00 PM evening briefing; ~15 minutes before each meeting a Reminder on email + WhatsApp that includes "
+        "start time, attendees, purpose, and prep notes (never a one-line “starts at” nudge; no phone call); "
+        "after accepted Teams meetings end, minutes from the Graph transcript → Claude → email (+ optional Notion), "
+        "checked about every 30 minutes; urgent-only alerts; no unsolicited voice calls 10:00 PM–5:00 AM."
     )
 
     doc.add_heading("A3. Big picture flow", level=2)
@@ -247,13 +249,15 @@ def build_doc() -> Document:
             "Name it e.g. Lobster Console Graph. Supported account types: single tenant (this organization only) is typical. Register.",
             "On the app Overview page, copy Application (client) ID and Directory (tenant) ID.",
             "Certificates & secrets → New client secret → copy the Value immediately (this is the only time it is shown).",
-            "API permissions → Add a permission → Microsoft Graph → Application permissions. Add what Chanakya needs, commonly: Mail.Read, Mail.ReadBasic.All (if used), User.Read.All, Calendars.Read, ChannelMessage.Read.All, Chat.Read.All, onlineMeeting-related permissions if you use transcripts. Ask your IT admin to confirm least privilege.",
+            "API permissions → Add a permission → Microsoft Graph → Application permissions. Add what Chanakya needs, commonly: Mail.Read, Mail.ReadBasic.All (if used), User.Read.All, Calendars.Read, ChannelMessage.Read.All, Chat.Read.All.",
+            "For automatic meeting minutes (Teams transcripts): also add OnlineMeetingTranscript.Read.All (and ensure OnlineMeetings.Read.All / related online-meeting read rights your tenant requires). Grant admin consent.",
             "Click Grant admin consent for your organization and wait until Status shows granted.",
             "You will paste Tenant ID, Client ID, and Client Secret into Lobster Console → company channel settings (Teams/Calendar/Email), not into GitHub.",
         ]
     )
     note(
-        "Application permissions are powerful. Treat the client secret like a password. Rotate it on a schedule."
+        "Application permissions are powerful. Treat the client secret like a password. Rotate it on a schedule. "
+        "Meeting minutes never dial into the call — they read the Teams transcript after the meeting ends (transcription must be on for that meeting)."
     )
 
     doc.add_heading("B6. Alpha Vantage — live stock quotes for StarkNavigator", level=2)
@@ -298,11 +302,25 @@ def build_doc() -> Document:
     table(
         ["Service", "When you need it", "Where to sign up"],
         [
-            ["Groq or OpenAI", "Transcribe WhatsApp voice notes", "https://console.groq.com or https://platform.openai.com"],
+            ["Notion", "Store Chanakya meeting minutes after Teams transcripts", "https://www.notion.so/my-integrations"],
+            ["Groq or OpenAI", "Transcribe WhatsApp voice notes (separate from Teams meeting minutes)", "https://console.groq.com or https://platform.openai.com"],
             ["Amadeus", "Henry live flight price monitor", "https://developers.amadeus.com"],
             ["Stripe", "Henry saved cards / charges", "https://dashboard.stripe.com"],
             ["Apify", "Advanced Beer Mule scraping", "https://apify.com"],
         ],
+    )
+    doc.add_heading("B10a. Notion — optional home for meeting minutes", level=2)
+    numbered(
+        [
+            "Open https://www.notion.so/my-integrations and create an internal integration (e.g. Lobster Meeting Minutes).",
+            "Copy the integration secret (starts with secret_ or ntn_). You can paste it in Console → Chanakya → Notion, or set NOTION_API_KEY on Render.",
+            "In Notion, create a Meeting Minutes page (or a database). Open … → Connections / Add connections and invite your integration.",
+            "Copy the parent page ID or database ID from the Notion URL (32-character id) into Console → Chanakya → Notion.",
+            "Use Test Notion connection in the console before relying on automatic writes.",
+        ]
+    )
+    note(
+        "Notion never joins Teams calls. It only receives finished minutes after Chanakya reads the Graph transcript and Claude formats them."
     )
 
     doc.add_heading("B11. Secrets checklist (copy into a private note)", level=2)
@@ -322,7 +340,8 @@ def build_doc() -> Document:
             ["DASHBOARD_ACCESS_TOKEN", "You invent a long random string (32+ characters)"],
             ["BACKEND_URL", f"{WEBHOOK_HOST} (or temporary onrender.com URL)"],
             ["ALPHA_VANTAGE_API_KEY", "Alpha Vantage (or paste in console instead)"],
-            ["GROQ_API_KEY / OPENAI_API_KEY", "Optional voice notes"],
+            ["NOTION_API_KEY", "Optional — Notion integration secret for meeting minutes"],
+            ["GROQ_API_KEY / OPENAI_API_KEY", "Optional WhatsApp voice-note transcription"],
         ],
     )
 
@@ -453,10 +472,14 @@ def build_doc() -> Document:
         [
             "Enable Chanakya / briefings.",
             "Set morning and evening times (example 08:00 and 18:00 Eastern).",
-            "Enable meeting prep if you want automatic prep ~15 minutes before each meeting (email + WhatsApp with topic, attendees, and prepare points; no phone call).",
+            "Meeting prep: leave “Send full prep reminder automatically 15 minutes before each meeting” on. You get email + WhatsApp starting with Reminder: … starts at … ET, then Who / About / Prepare — never a bare one-liner. No phone call.",
             "Set meeting prep timezone (Windows-style name such as Eastern Standard Time).",
+            "Meeting minutes: enable “Process meeting minutes automatically (every 30 min)”. Prefer “Only meetings I organized or accepted”. Optionally enable a short WhatsApp notice (full minutes stay in email).",
+            "Set look-back hours (default 4) for how far back after a meeting ends Chanakya should hunt for a Teams transcript.",
+            "Optional Notion: enable Write minutes to Notion, paste integration token + parent page or database ID, then Test Notion connection.",
+            "Confirm Azure includes OnlineMeetingTranscript.Read.All with admin consent, and that Teams transcription is enabled on the meetings you care about.",
             "Configure monitoring / quiet hours (voice quiet hours commonly 22:00–05:00 Eastern).",
-            "Save. Test with Console “Send meeting prep now” or WhatsApp meeting prep.",
+            "Save. Prove prep with Console “Send meeting prep now” or WhatsApp meeting prep. Prove minutes with “Process meeting minutes now” after a transcribed Teams meeting ends.",
         ]
     )
 
@@ -507,7 +530,7 @@ def build_doc() -> Document:
         [
             ["help", "Command menu"],
             ["brief / briefing", "Company briefing now"],
-            ["meeting prep / prep", "Upcoming meeting prep (topic, who, prepare)"],
+            ["meeting prep / prep", "Upcoming meeting reminder cards (attendees, purpose, prep notes)"],
             ["cos", "Chief of Staff health report"],
             ["cos fix", "Health check + safe repairs"],
             ["critical / urgent", "Urgent items"],
@@ -549,8 +572,16 @@ def build_doc() -> Document:
                 "Alpha Vantage key saved? /health services.alphaVantage true?",
             ],
             [
-                "Meeting prep feels like a bare reminder",
-                "Meeting prep enabled? Calendar channel configured? After the full-details release, email/WhatsApp/voice should include topic, attendees, prepare — redeploy main if an old build is live.",
+                "Meeting reminder is only “Reminder: … starts at …”",
+                "Confirm Render deployed a build with meeting-reminder-full-prep. Email/WhatsApp must include Who / About / Prepare under the Reminder line. Calendar/Azure configured? Meeting prep not turned off?",
+            ],
+            [
+                "No meeting minutes after a Teams call",
+                "Meeting transcription on in Teams? OnlineMeetingTranscript.Read.All granted? Minutes toggle on? Meeting organized/accepted if that filter is on? Wait for look-back window / “Process meeting minutes now”.",
+            ],
+            [
+                "Notion not receiving minutes",
+                "Integration invited to the page/database? Token + parent ID saved? Test Notion connection green? Minutes email still works without Notion.",
             ],
             [
                 "Cloudflare Error 1000 on webhook host",
@@ -573,7 +604,9 @@ def build_doc() -> Document:
             ["API key", "Secret password for a cloud service"],
             ["Webhook", "HTTPS address Twilio (or SendGrid) calls when a message arrives"],
             ["Deploy", "Publish a new version to the cloud"],
-            ["Graph", "Microsoft API for mail, Teams, calendar"],
+            ["Graph", "Microsoft API for mail, Teams, calendar, and meeting transcripts"],
+            ["Meeting prep reminder", "Email + WhatsApp ~15 min before a meeting with attendees, purpose, and prep notes"],
+            ["Meeting minutes", "Claude-formatted summary from a Teams transcript after the meeting ends"],
             ["/data disk", "Persistent storage on Render for config and agent state"],
         ],
     )
@@ -589,6 +622,7 @@ def build_doc() -> Document:
             ["Twilio console", "https://console.twilio.com"],
             ["Anthropic console", "https://console.anthropic.com"],
             ["Azure portal", "https://portal.azure.com"],
+            ["Notion integrations", "https://www.notion.so/my-integrations"],
             ["SendGrid", "https://app.sendgrid.com"],
             ["Alpha Vantage key", "https://www.alphavantage.co/support/#api-key"],
             ["GitHub repo", f"https://github.com/{REPO}"],
@@ -612,13 +646,15 @@ def write_markdown_mirror() -> str:
 
 Plain-language Word guide for non-technical operators:
 
-- What each agent does
-- **Detailed create-account steps** (GitHub, Anthropic, Twilio, SendGrid, Azure, Alpha Vantage, Render, Vercel, DNS)
+- What each agent does (including Chanakya meeting prep reminders and Teams transcript minutes)
+- **Detailed create-account steps** (GitHub, Anthropic, Twilio, SendGrid, Azure, Notion, Alpha Vantage, Render, Vercel, DNS)
 - **Ordered cloud deploy** (Render Blueprint → DNS → Twilio webhook → Vercel → unlock → prove)
-- Per-agent console configuration
+- Per-agent console configuration (prep reminders, meeting minutes, optional Notion)
 - Everyday WhatsApp commands and troubleshooting
 
 This edition **does not include cost estimates**. Check each vendor’s pricing page when choosing plans.
+
+Also see: [Chanakya-Meeting-Prep-and-Minutes.md](./Chanakya-Meeting-Prep-and-Minutes.md) (focused meeting prep + minutes guide).
 
 Production console: {CONSOLE}  
 Backend health: {HEALTH}
