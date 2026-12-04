@@ -1,5 +1,5 @@
 /** Version marker - bump to verify new code is deployed */
-const BACKEND_VERSION = '2026-12-04-voice-quiet-hours';
+const BACKEND_VERSION = '2026-12-04-meeting-prep-rich';
 
 /** Effective cloud briefing Graph caps (safe to expose on /health — not secrets). */
 function getCloudBriefingCaps() {
@@ -1099,7 +1099,8 @@ Never invent Jersey Technology Partners / OthainSoft employee lists that are not
 async function sendEmailReply(toEmail, subject, bodyText, opts = {}) {
   if (!toEmail || (!useSendGrid && !emailTransporter)) return;
   const kind = opts.kind || 'transactional';
-  const html = `<div style="font-family:'Aptos',Aptos,'Segoe UI',sans-serif;font-size:12pt;max-width:600px"><pre style="font-family:inherit;font-size:12pt;white-space:pre-wrap;word-wrap:break-word;margin:0">${String(bodyText).replace(/</g, '&lt;').replace(/>/g, '&gt;')}</pre></div>`;
+  const html = opts.html
+    || `<div style="font-family:'Aptos',Aptos,'Segoe UI',sans-serif;font-size:12pt;max-width:600px"><pre style="font-family:inherit;font-size:12pt;white-space:pre-wrap;word-wrap:break-word;margin:0">${String(bodyText).replace(/</g, '&lt;').replace(/>/g, '&gt;')}</pre></div>`;
   await sendCompliantEmail({ to: toEmail, subject, html, text: String(bodyText), kind });
 }
 
@@ -2760,12 +2761,21 @@ app.get('/api/test/email-briefing', async (req, res) => {
 });
 
 // ----- Chanakya: Meeting prep — brief before calls (attendees, agenda, talking points); send via email + WhatsApp (on-demand + automatic) -----
-const MEETING_PREP_SYSTEM_PROMPT = `You are Chanakya, a meeting prep assistant. Given a list of upcoming calendar meetings (already in chronological order by start time), for each meeting produce a concise brief with:
-1. **Meeting** – Title and time (start–end). Present meetings in the same order they appear in the list (earliest first).
-2. **Attendees** – List names and/or email addresses.
-3. **Agenda** – From the meeting subject and body preview if provided; otherwise a one-line summary.
-4. **Suggested talking points** – 2–4 bullets (action-oriented or discussion prompts). If the body preview mentions specific topics, use those; otherwise suggest relevant points from the title.
-Keep each brief scannable. Use clear headings. Format in markdown.`;
+const MEETING_PREP_SYSTEM_PROMPT = `You are Chanakya, a CEO meeting-prep assistant. You receive calendar facts PLUS related email snippets for each meeting.
+
+For EACH meeting produce a scannable markdown brief with ALL of these sections (never skip a section):
+1. **Meeting** – Title, date/time (start–end), location or Teams link note.
+2. **What this is about** – 2–4 sentences grounded in the invite body and related emails. If the invite body is empty, infer carefully from the title + related emails and say what is known vs unknown. Do NOT invent company facts.
+3. **Participants** – Organizer first, then required attendees, then optional. Use Name <email> when available. Note response status if present (accepted/tentative/declined/none).
+4. **Prepare / bring** – 3–6 concrete bullets the CEO should prepare, bring, or decide before the call (docs, numbers, decisions, questions). If data is thin, still give useful prep prompts tied to the title/attendees.
+5. **Be aware of** – Open threads, risks, recent email context, politics/timing, or follow-ups from related emails. If none, write "No prior email context found — go in with clarifying questions."
+6. **Suggested talking points** – 3–5 action-oriented bullets.
+
+Rules:
+- Present meetings in the same order as the input (earliest first).
+- Only use people, subjects, and facts that appear in the provided data. Do not invent attendees or agenda items.
+- Prefer specificity over generic advice ("ask about Q3 pipeline" beats "discuss updates").
+- Output markdown only.`;
 
 function meetingPrepSentKey(ev) {
   if (ev.id) return String(ev.id);
@@ -2797,16 +2807,191 @@ function writeMeetingPrepSent(keys) {
   fs.writeFileSync(MEETING_PREP_SENT_PATH, JSON.stringify({ keys: trimmed, updatedAt: new Date().toISOString() }, null, 2), 'utf8');
 }
 
-/** Generate prep text for a list of events (same LLM prompt, subset of meetings). */
-async function runMeetingPrepForEvents(events) {
-  if (!events || events.length === 0) return 'No meetings.';
-  const meetingsText = events.map((e) => {
-    const att = (e.attendees || []).map((a) => (a.name ? `${a.name} <${a.address || ''}>` : a.address)).filter(Boolean).join(', ');
-    return `Meeting: ${e.subject}\nStart: ${e.start}\nEnd: ${e.end}\nAttendees: ${att || '—'}\nBody preview: ${e.bodyPreview || '—'}`;
-  }).join('\n\n---\n\n');
-  const query = `Upcoming meetings:\n\n${meetingsText}\n\nProduce a meeting prep brief for each (attendees, agenda, suggested talking points).`;
-  const prepMarkdown = await askAI(query, '', { systemPrompt: MEETING_PREP_SYSTEM_PROMPT });
-  return prepMarkdown;
+function formatMeetingAttendeeLine(a) {
+  const who = a.name ? `${a.name}${a.address ? ` <${a.address}>` : ''}` : (a.address || 'Unknown');
+  const bits = [];
+  if (a.type) bits.push(a.type);
+  if (a.response && a.response !== 'none') bits.push(a.response);
+  return bits.length ? `${who} (${bits.join(', ')})` : who;
+}
+
+/** Deterministic fact block so the email always has topic/people even if the LLM is thin. */
+function buildMeetingFactsBlock(ev) {
+  const org = ev.organizer
+    ? (ev.organizer.name ? `${ev.organizer.name}${ev.organizer.address ? ` <${ev.organizer.address}>` : ''}` : (ev.organizer.address || '—'))
+    : '—';
+  const required = (ev.attendees || []).filter((a) => !a.type || a.type === 'required');
+  const optional = (ev.attendees || []).filter((a) => a.type === 'optional');
+  const attLines = (list) => (list.length ? list.map((a) => `  - ${formatMeetingAttendeeLine(a)}`).join('\n') : '  - —');
+  const body = (ev.bodyText || ev.bodyPreview || '').trim();
+  const related = Array.isArray(ev.relatedEmails) ? ev.relatedEmails : [];
+  const relatedBlock = related.length
+    ? related.map((m, i) =>
+      `  ${i + 1}. [${m.folder || 'mail'}] ${m.fromName || m.from || '?'} → ${m.subject || '(no subject)'} (${m.received || ''})\n     ${(m.preview || '').replace(/\s+/g, ' ').trim().slice(0, 220)}`
+    ).join('\n')
+    : '  (none found in recent CEO mailbox)';
+  return [
+    `MEETING FACTS (from calendar)`,
+    `Title: ${ev.subject || '(No subject)'}`,
+    `When: ${ev.start || '?'} – ${ev.end || '?'}`,
+    `Location: ${ev.location || (ev.isOnlineMeeting ? 'Online / Teams' : '—')}`,
+    ev.joinUrl ? `Join: ${ev.joinUrl}` : null,
+    `Organizer: ${org}`,
+    `Required attendees:\n${attLines(required)}`,
+    optional.length ? `Optional attendees:\n${attLines(optional)}` : null,
+    `Invite body:\n${body ? body.slice(0, 2500) : '(empty — no agenda text on the calendar invite)'}`,
+    `Related recent emails:\n${relatedBlock}`,
+  ].filter(Boolean).join('\n');
+}
+
+/**
+ * Pull recent CEO mailbox threads that mention this meeting's attendees or subject tokens.
+ * Gives the LLM real "what to be aware of" material beyond the invite body.
+ */
+async function enrichMeetingWithRelatedEmails(ev, creds, ceoUpn) {
+  if (!creds?.tenantId || !creds?.azureAppId || !creds?.clientSecret || !ceoUpn) {
+    return { ...ev, relatedEmails: [] };
+  }
+  try {
+    const { fetchMailInboxAndSentForUser } = await import('./services/graph-service.js');
+    const mail = await fetchMailInboxAndSentForUser(
+      creds.tenantId,
+      creds.azureAppId,
+      creds.clientSecret,
+      ceoUpn,
+      IS_CLOUD ? 40 : 80
+    );
+    const msgs = mail?.byUser?.[0]?.messages || [];
+    const attEmails = new Set(
+      (ev.attendees || [])
+        .map((a) => String(a.address || '').toLowerCase())
+        .filter((a) => a.includes('@'))
+    );
+    const attNames = (ev.attendees || [])
+      .map((a) => String(a.name || '').toLowerCase().trim())
+      .filter((n) => n.length >= 3);
+    const subjectTokens = String(ev.subject || '')
+      .toLowerCase()
+      .split(/[^a-z0-9]+/)
+      .filter((t) => t.length >= 4 && !['meeting', 'sync', 'call', 'weekly', 'daily', 'with', 'from', 'team'].includes(t));
+
+    const scored = [];
+    for (const m of msgs) {
+      const from = String(m.from || '').toLowerCase();
+      const fromName = String(m.fromName || '').toLowerCase();
+      const toCc = [...(m.toRecipients || []), ...(m.ccRecipients || [])].map((x) => String(x || '').toLowerCase());
+      const toCcNames = [...(m.toRecipientsNames || []), ...(m.ccRecipientsNames || [])].map((x) => String(x || '').toLowerCase());
+      const subj = String(m.subject || '').toLowerCase();
+      const preview = String(m.preview || '').toLowerCase();
+      let score = 0;
+      if (attEmails.has(from) || toCc.some((a) => attEmails.has(a))) score += 3;
+      if (attNames.some((n) => fromName.includes(n) || toCcNames.some((t) => t.includes(n)))) score += 2;
+      if (subjectTokens.some((t) => subj.includes(t))) score += 2;
+      if (subjectTokens.some((t) => preview.includes(t))) score += 1;
+      if (score <= 0) continue;
+      scored.push({
+        score,
+        folder: m.folder,
+        from: m.from,
+        fromName: m.fromName,
+        subject: m.subject,
+        received: m.received,
+        preview: (m.preview || '').slice(0, 280),
+      });
+    }
+    scored.sort((a, b) => b.score - a.score || new Date(b.received || 0) - new Date(a.received || 0));
+    return { ...ev, relatedEmails: scored.slice(0, 8) };
+  } catch (e) {
+    console.warn('Meeting prep related-email enrich failed:', e.message);
+    return { ...ev, relatedEmails: [] };
+  }
+}
+
+/** Light markdown → HTML for meeting-prep emails (headings, bold, lists). */
+function meetingPrepMarkdownToHtml(md) {
+  const esc = (s) => String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const lines = String(md || '').split(/\n/);
+  const out = [];
+  let inList = false;
+  const closeList = () => {
+    if (inList) {
+      out.push('</ul>');
+      inList = false;
+    }
+  };
+  for (const raw of lines) {
+    const line = raw.replace(/\s+$/, '');
+    if (/^#{1,3}\s+/.test(line)) {
+      closeList();
+      const text = esc(line.replace(/^#{1,3}\s+/, ''));
+      out.push(`<h3 style="margin:1.1em 0 0.35em;font-size:15px;color:#111">${text}</h3>`);
+      continue;
+    }
+    if (/^\*\*[^*]+\*\*\s*[—–-]/.test(line) || /^\*\*[^*]+\*\*\s*$/.test(line)) {
+      closeList();
+      const text = esc(line).replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
+      out.push(`<p style="margin:0.85em 0 0.25em;font-size:14px">${text}</p>`);
+      continue;
+    }
+    if (/^\s*[-*•]\s+/.test(line)) {
+      if (!inList) {
+        out.push('<ul style="margin:0.25em 0 0.6em;padding-left:1.2em">');
+        inList = true;
+      }
+      const text = esc(line.replace(/^\s*[-*•]\s+/, '')).replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
+      out.push(`<li style="margin:0.2em 0">${text}</li>`);
+      continue;
+    }
+    closeList();
+    if (!line.trim()) {
+      out.push('<div style="height:0.4em"></div>');
+      continue;
+    }
+    const text = esc(line).replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
+    out.push(`<p style="margin:0.35em 0;line-height:1.45">${text}</p>`);
+  }
+  closeList();
+  return out.join('\n');
+}
+
+function wrapMeetingPrepEmailHtml(title, markdownBody, factsPlain) {
+  const factsHtml = `<pre style="font-family:ui-monospace,Menlo,Consolas,monospace;font-size:11px;white-space:pre-wrap;background:#f6f7f9;border:1px solid #e5e7eb;border-radius:8px;padding:12px;margin:12px 0 20px;color:#222">${String(factsPlain || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')}</pre>`;
+  const analysis = meetingPrepMarkdownToHtml(markdownBody);
+  return `<div style="font-family:'Segoe UI',Aptos,Arial,sans-serif;font-size:13px;color:#1a1a1a;max-width:720px;line-height:1.45">
+  <h2 style="margin:0 0 0.4em;font-size:18px">${String(title || 'Meeting prep').replace(/&/g, '&amp;').replace(/</g, '&lt;')}</h2>
+  <p style="margin:0 0 1em;color:#555">Structured prep from your calendar invite, attendees, and related recent email.</p>
+  ${analysis}
+  <h3 style="margin:1.4em 0 0.4em;font-size:14px;color:#333">Source details (calendar + related email)</h3>
+  ${factsHtml}
+</div>`;
+}
+
+/** Generate prep text for a list of events (calendar + related email context). */
+async function runMeetingPrepForEvents(events, opts = {}) {
+  if (!events || events.length === 0) {
+    return { markdown: 'No meetings.', factsPlain: '', plain: 'No meetings.' };
+  }
+  const creds = opts.creds || null;
+  const ceoUpn = opts.ceoUpn || null;
+  const enriched = [];
+  for (const ev of events) {
+    enriched.push(await enrichMeetingWithRelatedEmails(ev, creds, ceoUpn));
+  }
+  const meetingsText = enriched.map((e) => buildMeetingFactsBlock(e)).join('\n\n==========\n\n');
+  const query = `Produce a full meeting-prep brief for each meeting below. Every section in the system instructions is required.\n\n${meetingsText}`;
+  let prepMarkdown = '';
+  try {
+    prepMarkdown = await askAI(query, '', { systemPrompt: MEETING_PREP_SYSTEM_PROMPT });
+  } catch (e) {
+    console.warn('Meeting prep LLM failed:', e.message);
+    prepMarkdown = enriched.map((e) => {
+      const att = (e.attendees || []).map(formatMeetingAttendeeLine).join('\n- ') || '—';
+      return `### ${e.subject}\n**When:** ${e.start} – ${e.end}\n\n**Participants**\n- ${att}\n\n**What this is about**\n${(e.bodyText || e.bodyPreview || 'Invite body was empty.').slice(0, 800)}\n\n**Prepare / bring**\n- Review the invite body and attendee list above\n- Bring clarifying questions on goals and owners\n\n**Be aware of**\n${(e.relatedEmails || []).length ? e.relatedEmails.slice(0, 3).map((m) => `- ${m.subject} (${m.fromName || m.from})`).join('\n') : '- No prior email context found'}\n\n**Suggested talking points**\n- Confirm agenda and desired outcomes\n- Align on owners and next steps`;
+    }).join('\n\n---\n\n');
+  }
+  const factsPlain = enriched.map((e) => buildMeetingFactsBlock(e)).join('\n\n----------\n\n');
+  const plain = `${prepMarkdown}\n\n---\nSOURCE DETAILS\n${factsPlain}`;
+  return { markdown: prepMarkdown, factsPlain, plain, enriched };
 }
 
 /** Run meeting prep and send via email + WhatsApp. Used by POST /api/meeting-prep (on-demand) and by 15h-before cron for each meeting. */
@@ -2833,20 +3018,24 @@ async function runMeetingPrep(nextHours = 24) {
   const toWhatsApp = getAdminWhatsAppNumber();
   if (!toEmail && !toWhatsApp) throw new Error('Set your email and/or WhatsApp in Config → General (Contact Information).');
 
+  const title = `Chanakya – Meeting prep (next ${nextHours}h)`;
   let prepPlain = '';
+  let prepHtml = '';
   if (!events || events.length === 0) {
-    prepPlain = 'Chanakya – Meeting prep\n\nNo upcoming meetings in the next ' + nextHours + ' hours.';
+    prepPlain = `Chanakya – Meeting prep\n\nNo upcoming meetings in the next ${nextHours} hours.`;
+    prepHtml = `<div style="font-family:Segoe UI,Arial,sans-serif"><p>${prepPlain.replace(/\n/g, '<br>')}</p></div>`;
   } else {
-    const prepMarkdown = await runMeetingPrepForEvents(events);
-    prepPlain = `Chanakya – Meeting prep (next ${nextHours}h)\n\n${prepMarkdown}`;
+    const out = await runMeetingPrepForEvents(events, { creds, ceoUpn: userPrincipalName });
+    prepPlain = `${title}\n\n${out.plain}`;
+    prepHtml = wrapMeetingPrepEmailHtml(title, out.markdown, out.factsPlain);
   }
 
-  const subject = `Chanakya – Meeting prep (next ${nextHours}h)`;
+  const subject = title;
   let emailSent = false;
   let whatsappSent = false;
   let whatsappError = null;
   if (toEmail && (useSendGrid || emailTransporter)) {
-    await sendEmailReply(toEmail, subject, prepPlain);
+    await sendEmailReply(toEmail, subject, prepPlain, { html: prepHtml });
     emailSent = true;
     console.log('📧 Chanakya: meeting prep sent by email to', toEmail);
   }
@@ -2866,15 +3055,20 @@ async function runMeetingPrep(nextHours = 24) {
 }
 
 /** Send meeting prep for a single meeting (used by 15-min-before cron). */
-async function sendMeetingPrepForOneMeeting(ev, minutesBefore) {
+async function sendMeetingPrepForOneMeeting(ev, minutesBefore, opts = {}) {
   const toEmail = getAdminEmail();
   const toWhatsApp = getAdminWhatsAppNumber();
   if (!toEmail && !toWhatsApp) return;
-  const prepMarkdown = await runMeetingPrepForEvents([ev]);
-  const prepPlain = `Chanakya – Meeting prep (in ~${minutesBefore} min)\n\n**${ev.subject}** · ${ev.start}\n\n${prepMarkdown}`;
-  const subject = `Chanakya – Prep: ${ev.subject} (in ~${minutesBefore} min)`;
+  const companiesCfg = loadCompaniesConfig({ silent: true });
+  const creds = opts.creds || companiesCfg?.companies?.[0]?.channels?.teams || companiesCfg?.companies?.[0]?.channels?.calendar;
+  const ceoUpn = opts.ceoUpn || creds?.userPrincipalName || companiesCfg?.companies?.[0]?.channels?.email?.adminEmail || getAdminEmail();
+  const out = await runMeetingPrepForEvents([ev], { creds, ceoUpn });
+  const title = `Chanakya – Prep: ${ev.subject} (in ~${minutesBefore} min)`;
+  const prepPlain = `${title}\n\n${out.plain}`;
+  const prepHtml = wrapMeetingPrepEmailHtml(title, out.markdown, out.factsPlain);
+  const subject = title;
   if (toEmail && (useSendGrid || emailTransporter)) {
-    await sendEmailReply(toEmail, subject, prepPlain);
+    await sendEmailReply(toEmail, subject, prepPlain, { html: prepHtml });
     console.log('📧 Chanakya: meeting prep sent by email for', ev.subject);
   }
   if (toWhatsApp && twilioClient) {
@@ -8442,7 +8636,7 @@ function startMonitoring(boundPort) {
           const toAdd = key === logicalKey ? [key] : [key, logicalKey].filter((k) => !sentKeys.includes(k));
           sentKeys = [...sentKeys, ...toAdd];
           writeMeetingPrepSent(sentKeys);
-          await sendMeetingPrepForOneMeeting(ev, minutesBefore);
+          await sendMeetingPrepForOneMeeting(ev, minutesBefore, { creds, ceoUpn: userPrincipalName });
         }
       } catch (e) {
         console.warn('Meeting prep (15 min) cron error:', e.message);
