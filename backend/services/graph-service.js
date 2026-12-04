@@ -283,18 +283,85 @@ export async function fetchMailInboxAndSentForUser(tenantId, clientId, clientSec
 }
 
 /**
+ * Fetch lean inbox+sent for one Graph user object. Includes BOTH read and unread (no isRead filter).
+ */
+async function fetchLeanMailboxForUser(client, user, messagesPerUser, receivedSince = null) {
+  const perUser = messagesPerUser;
+  const dateFilter = receivedSince ? `receivedDateTime ge '${receivedSince}'` : null;
+  const inboxReq = client.api(`/users/${user.id}/mailFolders/inbox/messages`)
+    .select('subject,from,toRecipients,ccRecipients,receivedDateTime,isRead,bodyPreview')
+    .top(perUser);
+  const sentReq = client.api(`/users/${user.id}/mailFolders/sentitems/messages`)
+    .select('subject,from,toRecipients,ccRecipients,receivedDateTime,isRead,bodyPreview')
+    .top(perUser);
+  if (dateFilter) {
+    inboxReq.filter(dateFilter);
+    sentReq.filter(dateFilter);
+  }
+  const [inboxRes, sentRes] = await Promise.all([inboxReq.get(), sentReq.get()]);
+  const inboxMsgs = (inboxRes?.value || []).map((m) => ({
+    ...mapLeanMailMessage(m, 'inbox'),
+    user: user.displayName || user.mail || user.userPrincipalName,
+    userEmail: user.mail || user.userPrincipalName,
+  }));
+  const sentMsgs = (sentRes?.value || []).map((m) => ({
+    ...mapLeanMailMessage(m, 'sent'),
+    user: user.displayName || user.mail || user.userPrincipalName,
+    userEmail: user.mail || user.userPrincipalName,
+  }));
+  const messages = [...inboxMsgs, ...sentMsgs].sort((a, b) => new Date(b.received || 0) - new Date(a.received || 0));
+  return {
+    user: user.displayName || user.mail,
+    userPrincipalName: user.userPrincipalName,
+    userEmail: user.mail || user.userPrincipalName,
+    messages,
+  };
+}
+
+/**
  * Fetch mail from ALL users in the tenant (requires Mail.Read + User.ReadBasic.All application permissions)
  * Returns combined inbox data with user attribution for CEO "what do I need to know where I'm not copied" queries
  * prioritizeUserEmails: optional array of emails/UPNs to fetch first (e.g. CEO, requested employee)
  * receivedSince: optional ISO date string; only messages received on or after this date (UTC)
+ * options.restrictToUserEmails: when set, ONLY fetch these mailboxes (stable briefing roster) — both read + unread
  */
-export async function fetchMailFromAllUsers(tenantId, clientId, clientSecret, maxUsers = 15, messagesPerUser = 5, prioritizeUserEmails = [], receivedSince = null) {
-  const result = { byUser: [], error: null };
+export async function fetchMailFromAllUsers(tenantId, clientId, clientSecret, maxUsers = 15, messagesPerUser = 5, prioritizeUserEmails = [], receivedSince = null, options = {}) {
+  const result = { byUser: [], error: null, rosterMode: false };
   try {
     const token = await getAccessToken(tenantId, clientId, clientSecret);
     if (!token) throw new Error('Failed to get access token');
 
     const client = createGraphClient(token);
+    const restrictTo = [...new Set(
+      (options.restrictToUserEmails || [])
+        .map((e) => String(e || '').toLowerCase().trim())
+        .filter((e) => e.includes('@'))
+    )];
+
+    // Stable roster mode: fetch exactly the previously successful mailboxes (read + unread).
+    if (restrictTo.length) {
+      result.rosterMode = true;
+      const targetLimit = Math.min(maxUsers, restrictTo.length);
+      let attempted = 0;
+      for (const upn of restrictTo) {
+        if (result.byUser.length >= targetLimit) break;
+        attempted++;
+        try {
+          const user = await client.api(`/users/${encodeURIComponent(upn)}`)
+            .select('id,displayName,mail,userPrincipalName')
+            .get();
+          if (!user?.id) continue;
+          const entry = await fetchLeanMailboxForUser(client, user, messagesPerUser, receivedSince);
+          result.byUser.push(entry);
+        } catch (_) {
+          // Mailbox gone / no license — skip; roster can be refreshed later
+        }
+      }
+      if (IS_CLOUD_GRAPH) {
+        console.log(`☁️ Graph roster mailboxes: ${result.byUser.length}/${targetLimit} succeeded (attempted ${attempted}, read+unread, since=${receivedSince || 'none'})`);
+      }
+      return result;
+    }
 
     // List users (exclude guests). Page the directory so briefing coverage is not stuck at the first ~100 AAD users.
     const pageSize = 100;
@@ -340,7 +407,6 @@ export async function fetchMailFromAllUsers(tenantId, clientId, clientSecret, ma
       users = [...priority, ...rest];
     }
 
-    const dateFilter = receivedSince ? `receivedDateTime ge '${receivedSince}'` : null;
     // Keep scanning the directory until we collect maxUsers SUCCESSFUL mailboxes.
     // Many AAD users have no Exchange mailbox; slicing first N alone often left briefings
     // with only the CEO + 1 shared mailbox on cloud.
@@ -350,28 +416,14 @@ export async function fetchMailFromAllUsers(tenantId, clientId, clientSecret, ma
       if (result.byUser.length >= maxUsers) break;
       attempted++;
       try {
-        const perUser = messagesPerUser;
-        const inboxReq = client.api(`/users/${user.id}/mailFolders/inbox/messages`)
-          .select('subject,from,toRecipients,ccRecipients,receivedDateTime,isRead,bodyPreview')
-          .top(perUser);
-        const sentReq = client.api(`/users/${user.id}/mailFolders/sentitems/messages`)
-          .select('subject,from,toRecipients,ccRecipients,receivedDateTime,isRead,bodyPreview')
-          .top(perUser);
-        if (dateFilter) {
-          inboxReq.filter(dateFilter);
-          sentReq.filter(dateFilter);
-        }
-        const [inboxRes, sentRes] = await Promise.all([inboxReq.get(), sentReq.get()]);
-        const inboxMsgs = (inboxRes?.value || []).map((m) => ({ ...mapLeanMailMessage(m, 'inbox'), user: user.displayName || user.mail || user.userPrincipalName, userEmail: user.mail || user.userPrincipalName }));
-        const sentMsgs = (sentRes?.value || []).map((m) => ({ ...mapLeanMailMessage(m, 'sent'), user: user.displayName || user.mail || user.userPrincipalName, userEmail: user.mail || user.userPrincipalName }));
-        const messages = [...inboxMsgs, ...sentMsgs].sort((a, b) => new Date(b.received || 0) - new Date(a.received || 0));
-        result.byUser.push({ user: user.displayName || user.mail, userPrincipalName: user.userPrincipalName, messages });
+        const entry = await fetchLeanMailboxForUser(client, user, messagesPerUser, receivedSince);
+        result.byUser.push(entry);
       } catch (_) {
         // User may not have mailbox or access denied
       }
     }
     if (IS_CLOUD_GRAPH) {
-      console.log(`☁️ Graph mailboxes: ${result.byUser.length}/${maxUsers} succeeded after trying ${attempted} directory users`);
+      console.log(`☁️ Graph mailboxes: ${result.byUser.length}/${maxUsers} succeeded after trying ${attempted} directory users (read+unread)`);
     }
 
     return result;
