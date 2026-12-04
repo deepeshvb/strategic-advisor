@@ -1,5 +1,5 @@
 /** Version marker - bump to verify new code is deployed */
-const BACKEND_VERSION = '2026-12-04-meeting-prep-rich';
+const BACKEND_VERSION = '2026-12-04-whatsapp-meeting-prep';
 
 /** Effective cloud briefing Graph caps (safe to expose on /health — not secrets). */
 function getCloudBriefingCaps() {
@@ -2994,8 +2994,15 @@ async function runMeetingPrepForEvents(events, opts = {}) {
   return { markdown: prepMarkdown, factsPlain, plain, enriched };
 }
 
-/** Run meeting prep and send via email + WhatsApp. Used by POST /api/meeting-prep (on-demand) and by 15h-before cron for each meeting. */
-async function runMeetingPrep(nextHours = 24) {
+/**
+ * Run meeting prep and optionally deliver via email + WhatsApp.
+ * opts.deliverEmail / opts.deliverWhatsApp default true.
+ * When called from the WhatsApp webhook, pass deliverWhatsApp:false and reply with prepPlain
+ * so the user does not get a duplicate message.
+ */
+async function runMeetingPrep(nextHours = 24, opts = {}) {
+  const deliverEmail = opts.deliverEmail !== false;
+  const deliverWhatsApp = opts.deliverWhatsApp !== false;
   const companiesCfg = loadCompaniesConfig({ silent: true });
   const creds = companiesCfg?.companies?.[0]?.channels?.teams || companiesCfg?.companies?.[0]?.channels?.calendar;
   const userPrincipalName = creds?.userPrincipalName || companiesCfg?.companies?.[0]?.channels?.email?.adminEmail || getAdminEmail();
@@ -3016,7 +3023,9 @@ async function runMeetingPrep(nextHours = 24) {
 
   const toEmail = getAdminEmail();
   const toWhatsApp = getAdminWhatsAppNumber();
-  if (!toEmail && !toWhatsApp) throw new Error('Set your email and/or WhatsApp in Config → General (Contact Information).');
+  if (!toEmail && !toWhatsApp && deliverEmail && deliverWhatsApp) {
+    throw new Error('Set your email and/or WhatsApp in Config → General (Contact Information).');
+  }
 
   const title = `Chanakya – Meeting prep (next ${nextHours}h)`;
   let prepPlain = '';
@@ -3034,12 +3043,12 @@ async function runMeetingPrep(nextHours = 24) {
   let emailSent = false;
   let whatsappSent = false;
   let whatsappError = null;
-  if (toEmail && (useSendGrid || emailTransporter)) {
+  if (deliverEmail && toEmail && (useSendGrid || emailTransporter)) {
     await sendEmailReply(toEmail, subject, prepPlain, { html: prepHtml });
     emailSent = true;
     console.log('📧 Chanakya: meeting prep sent by email to', toEmail);
   }
-  if (toWhatsApp && twilioClient) {
+  if (deliverWhatsApp && toWhatsApp && twilioClient) {
     const msg = prepPlain.length > 1400 ? prepPlain.slice(0, 1380) + '\n\n… Full prep in email.' : prepPlain;
     try {
       await sendWhatsApp(msg, false, `whatsapp:${String(toWhatsApp).replace(/^\+/, '').replace(/^whatsapp:/i, '')}`);
@@ -3051,7 +3060,14 @@ async function runMeetingPrep(nextHours = 24) {
       console.error('📱 Chanakya: WhatsApp send failed:', whatsappError + code);
     }
   }
-  return { meetingsCount: events?.length ?? 0, email: emailSent, whatsapp: whatsappSent, whatsappError: whatsappError || undefined };
+  return {
+    meetingsCount: events?.length ?? 0,
+    email: emailSent,
+    whatsapp: whatsappSent,
+    whatsappError: whatsappError || undefined,
+    prepPlain,
+    title,
+  };
 }
 
 /** Send meeting prep for a single meeting (used by 15-min-before cron). */
@@ -4257,7 +4273,33 @@ app.post('/webhook/whatsapp', async (req, res) => {
         lowerBody === 'evening brief' ||
         lowerBody === 'evening briefing' ||
         /^(please\s+)?(send\s+)?(me\s+)?(a\s+)?(morning\s+|evening\s+|company[- ]wide\s+)?brief(ing)?\s*!?\s*$/.test(lowerBody);
-      if (wantsBriefing) {
+      const wantsMeetingPrep =
+        lowerBody === 'meeting prep' ||
+        lowerBody === 'meetings prep' ||
+        lowerBody === 'prep' ||
+        lowerBody === 'prep me' ||
+        lowerBody === 'meeting brief' ||
+        lowerBody === 'meeting briefing' ||
+        /^(please\s+)?(send\s+)?(me\s+)?(a\s+|my\s+)?(meeting\s+)?prep(aration)?(\s+for\s+(my\s+)?meetings?)?\s*!?\s*$/.test(lowerBody) ||
+        /^(what('?s| is)?\s+)?(my\s+)?(next\s+)?meetings?\s*(prep|brief|briefing)?\s*!?\s*$/.test(lowerBody);
+      if (wantsMeetingPrep) {
+        try {
+          // Deliver email from runMeetingPrep; reply on this WhatsApp thread (avoid duplicate WA send).
+          const result = await runMeetingPrep(24, { deliverWhatsApp: false, deliverEmail: true });
+          const waMax = IS_CLOUD ? 3500 : 6000;
+          const plain = result.prepPlain || 'No meeting prep content.';
+          const waPrep = plain.length > waMax
+            ? `${plain.slice(0, waMax).trim()}\n\n…(truncated on WhatsApp — full prep is in email when delivery succeeds)`
+            : plain;
+          const emailNote = result.email
+            ? `\n\n📧 Also emailed${getAdminEmail() ? ` to ${getAdminEmail()}` : ''}.`
+            : (getAdminEmail() ? '\n\n📧 Email was not delivered — prep is above on WhatsApp.' : '');
+          response = `📋 Meeting prep (${result.meetingsCount} meeting${result.meetingsCount === 1 ? '' : 's'})\n\n${waPrep}${emailNote}`;
+        } catch (e) {
+          console.error('WhatsApp meeting prep failed:', e.message);
+          response = '📋 Meeting prep failed: ' + e.message + '. Check calendar/Azure config and try again.';
+        }
+      } else if (wantsBriefing) {
         const adminEmail = getAdminEmail();
         try {
           const out = await generateLiveBriefingHtml('morning');
@@ -4300,7 +4342,8 @@ app.post('/webhook/whatsapp', async (req, res) => {
       } else if (lowerBody === 'help' || lowerBody === 'commands') {
         response = `🤖 Available Commands:
 
-• "brief" / "briefing" - Email you a briefing
+• "brief" / "briefing" - Company-wide briefing
+• "meeting prep" / "prep" - Upcoming meeting prep (topic, attendees, what to prepare)
 • "critical" - Show urgent items
 • "call" - Voice briefing call
 • "help" - Show this menu
