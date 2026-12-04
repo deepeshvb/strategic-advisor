@@ -131,14 +131,26 @@ function createGraphClient(accessToken) {
 }
 
 /**
- * Fetch Teams data: joined teams, unread messages, mentions
+ * Fetch Teams data: joined team channels + 1:1 / group chats
  * userPrincipalName: required for app-only (e.g. strategic-monitor@company.com)
+ * opts.includeChats: pull /users/{id}/chats (needs Chat.Read.All application + admin consent)
  */
 export async function fetchTeamsData(tenantId, clientId, clientSecret, userPrincipalName = null, opts = {}) {
-  const result = { teams: [], unreadMessages: 0, mentions: [], recentMessages: [], error: null, sourceUser: userPrincipalName || null };
+  const result = {
+    teams: [],
+    unreadMessages: 0,
+    mentions: [],
+    recentMessages: [],
+    chats: [],
+    error: null,
+    sourceUser: userPrincipalName || null,
+  };
   const maxTeams = Math.min(20, Math.max(1, parseInt(opts.maxTeams, 10) || 5));
   const maxChannels = Math.min(12, Math.max(1, parseInt(opts.maxChannels, 10) || 4));
   const maxMessages = Math.min(40, Math.max(5, parseInt(opts.maxMessages, 10) || 20));
+  const includeChats = opts.includeChats !== false;
+  const maxChats = Math.min(40, Math.max(0, parseInt(opts.maxChats, 10) || (includeChats ? 15 : 0)));
+  const maxChatMessages = Math.min(30, Math.max(3, parseInt(opts.maxChatMessages, 10) || 10));
   const sourceUser = opts.sourceUser || userPrincipalName || null;
   try {
     const token = await getAccessToken(tenantId, clientId, clientSecret);
@@ -175,6 +187,7 @@ export async function fetchTeamsData(tenantId, clientId, clientSecret, userPrinc
                   from: msg.from?.user?.displayName,
                   preview: preview || msg.body?.content?.substring(0, 100),
                   sourceUser,
+                  kind: 'channel',
                 });
               }
               // Include all messages for name search (e.g. "Vishnu" in body text, not just @mentions)
@@ -185,6 +198,7 @@ export async function fetchTeamsData(tenantId, clientId, clientSecret, userPrinc
                 preview,
                 created: msg.createdDateTime,
                 sourceUser,
+                kind: 'channel',
               });
             }
           } catch (_) {
@@ -194,6 +208,79 @@ export async function fetchTeamsData(tenantId, clientId, clientSecret, userPrinc
       } catch (_) {
         // Team may not have channels
       }
+    }
+
+    // 1:1 and group chats (requires Chat.Read.All application permission + admin consent)
+    if (includeChats && maxChats > 0) {
+      try {
+        const chatsRes = await client
+          .api(`${userPath}/chats`)
+          .select('id,topic,chatType,lastUpdatedDateTime')
+          .top(Math.min(50, maxChats * 2))
+          .get();
+        const chats = (chatsRes?.value || [])
+          .filter((c) => c.chatType === 'oneOnOne' || c.chatType === 'group' || c.chatType === 'meeting')
+          .slice(0, maxChats);
+        result.chats = chats.map((c) => ({
+          id: c.id,
+          topic: c.topic || null,
+          chatType: c.chatType,
+          lastUpdated: c.lastUpdatedDateTime,
+        }));
+
+        for (const chat of chats) {
+          try {
+            let membersLabel = chat.topic || (chat.chatType === 'oneOnOne' ? '1:1 chat' : `${chat.chatType} chat`);
+            try {
+              const membersRes = await client.api(`/chats/${chat.id}/members`).top(8).get();
+              const names = (membersRes?.value || [])
+                .map((m) => m.displayName || m.email || m.userId)
+                .filter(Boolean)
+                .slice(0, 6);
+              if (names.length) {
+                membersLabel = chat.chatType === 'oneOnOne'
+                  ? `1:1: ${names.filter((n) => String(n).toLowerCase() !== String(sourceUser || '').split('@')[0].toLowerCase()).join(', ') || names.join(', ')}`
+                  : `${chat.chatType}: ${names.join(', ')}`;
+              }
+            } catch (_) { /* members optional */ }
+
+            const msgRes = await client
+              .api(`/chats/${chat.id}/messages`)
+              .top(maxChatMessages)
+              .get();
+            for (const msg of (msgRes?.value || [])) {
+              // Skip system / empty messages
+              const preview = (msg.body?.content || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().substring(0, 300);
+              if (!preview || msg.messageType === 'systemEventMessage') continue;
+              result.recentMessages.push({
+                team: 'Teams chat',
+                channel: membersLabel,
+                from: msg.from?.user?.displayName || msg.from?.application?.displayName || null,
+                preview,
+                created: msg.createdDateTime,
+                sourceUser,
+                kind: chat.chatType === 'oneOnOne' ? 'chat1to1' : 'chatGroup',
+                chatType: chat.chatType,
+              });
+            }
+          } catch (_) {
+            // Chat messages may be inaccessible for this user
+          }
+        }
+      } catch (chatErr) {
+        // Don't fail the whole Teams pull if Chat.Read.All is missing — keep channel messages
+        const hint = String(chatErr?.message || chatErr || '');
+        if (/Forbidden|Authorization_RequestDenied|AccessDenied|401|403/i.test(hint)) {
+          result.chatError = 'Chat.Read.All missing or not consented — 1:1 chats skipped; channel messages still included.';
+        } else {
+          result.chatError = hint.slice(0, 180);
+        }
+      }
+    }
+
+    // Prefer newest across channels + chats
+    if (result.recentMessages.length) {
+      result.recentMessages.sort((a, b) => new Date(b.created || 0) - new Date(a.created || 0));
     }
 
     return result;

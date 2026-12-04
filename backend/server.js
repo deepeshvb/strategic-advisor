@@ -1,5 +1,5 @@
 /** Version marker - bump to verify new code is deployed */
-const BACKEND_VERSION = '2026-12-04-briefing-wide-teams-calendar';
+const BACKEND_VERSION = '2026-12-04-briefing-teams-chats-1to1';
 
 /** Effective cloud briefing Graph caps (safe to expose on /health — not secrets). */
 function getCloudBriefingCaps() {
@@ -545,6 +545,7 @@ function buildBalancedBriefingContext(channelData, opts = {}) {
         at: m.created,
         p: preview.slice(0, 120),
         who: m.sourceUser || null,
+        kind: m.kind || (String(m.team || '').toLowerCase().includes('chat') ? 'chat1to1' : 'channel'),
       });
     }
     const calItems = [
@@ -875,6 +876,7 @@ DELTA BRIEF structure (required sections):
 1) NEW — status=new (not in prior brief)
 2) STILL OPEN / UNADDRESSED — status=stillOpen (flagged before, still present in data; need follow-up)
 3) Meetings / decisions / awareness as needed
+Teams[] includes channel posts AND 1:1/group chats (kind=channel|chat1to1|chatGroup). Call out notable 1:1 chats the CEO is not on when present.
 Do NOT rewrite the entire previous brief. Skip status=repeat noise. If there are no new items, say so and focus on still-open unaddressed items.
 State scope as mailboxesScanned. Messages include BOTH read and unread.
 If notCopiedHighlights is empty AND employeeDigests is empty, say company-wide visibility failed; do not invent threads.`;
@@ -1896,8 +1898,16 @@ async function fetchAllChannelDataForContext(employeeNameOrNames = null, options
         if (fetchTeamsCalendar) {
           const ceoUpn = ch.teams?.userPrincipalName || ch.calendar?.userPrincipalName || userEmail || ceoEmail;
           const briefingTeamsOpts = briefingMode
-            ? { maxTeams: IS_CLOUD ? 6 : 10, maxChannels: IS_CLOUD ? 4 : 6, maxMessages: IS_CLOUD ? 12 : 20, sourceUser: ceoUpn }
-            : { sourceUser: ceoUpn };
+            ? {
+                maxTeams: IS_CLOUD ? 6 : 10,
+                maxChannels: IS_CLOUD ? 4 : 6,
+                maxMessages: IS_CLOUD ? 12 : 20,
+                includeChats: true,
+                maxChats: IS_CLOUD ? 20 : 25,
+                maxChatMessages: IS_CLOUD ? 10 : 15,
+                sourceUser: ceoUpn,
+              }
+            : { includeChats: true, maxChats: 12, maxChatMessages: 8, sourceUser: ceoUpn };
           let [teams, calendar, sharepoint] = await Promise.all([
             ch.teams?.enabled
               ? fetchTeamsData(companyCreds.tenantId, companyCreds.azureAppId, companyCreds.clientSecret, ceoUpn, briefingTeamsOpts).catch((e) => ({ error: e.message }))
@@ -1930,8 +1940,8 @@ async function fetchAllChannelDataForContext(employeeNameOrNames = null, options
               const teamsTargets = employeeUpns.slice(0, teamsLimit);
               // Leaner per-user Teams pull when scanning many employees (keeps Standard RAM/time in check).
               const perUserTeams = teamsTargets.length > 80
-                ? { maxTeams: 4, maxChannels: 3, maxMessages: 8, sourceUser: null }
-                : { maxTeams: 6, maxChannels: 4, maxMessages: 12, sourceUser: null };
+                ? { maxTeams: 3, maxChannels: 2, maxMessages: 6, includeChats: true, maxChats: 12, maxChatMessages: 6, sourceUser: null }
+                : { maxTeams: 5, maxChannels: 3, maxMessages: 10, includeChats: true, maxChats: 18, maxChatMessages: 8, sourceUser: null };
               const otherTeams = await runPool(teamsTargets, concurrency, (upn) =>
                 fetchTeamsData(
                   companyCreds.tenantId,
@@ -1944,18 +1954,24 @@ async function fetchAllChannelDataForContext(employeeNameOrNames = null, options
               const seenMsg = new Set();
               teams.recentMessages = teams.recentMessages || [];
               for (const m of teams.recentMessages) {
-                seenMsg.add(`${m.team}|${m.channel}|${m.from}|${m.created}`);
+                seenMsg.add(`${m.kind || 'channel'}|${m.team}|${m.channel}|${m.from}|${m.created}`);
               }
+              let chatErrors = 0;
               for (const ot of otherTeams) {
+                if (ot?.chatError) chatErrors += 1;
                 for (const m of ot?.recentMessages || []) {
-                  const key = `${m.team}|${m.channel}|${m.from}|${m.created}`;
+                  const key = `${m.kind || 'channel'}|${m.team}|${m.channel}|${m.from}|${m.created}`;
                   if (seenMsg.has(key)) continue;
                   seenMsg.add(key);
                   teams.recentMessages.push(m);
                 }
               }
               teams.recentMessages.sort((a, b) => new Date(b.created || 0) - new Date(a.created || 0));
-              console.log(`📌 Teams: merged ${teams.recentMessages.length} messages from CEO + ${teamsTargets.length} other employees`);
+              const chat1 = (teams.recentMessages || []).filter((m) => m.kind === 'chat1to1').length;
+              const chatG = (teams.recentMessages || []).filter((m) => m.kind === 'chatGroup').length;
+              const chMsg = (teams.recentMessages || []).filter((m) => !m.kind || m.kind === 'channel').length;
+              console.log(`📌 Teams: merged ${teams.recentMessages.length} msgs (channels=${chMsg}, 1:1=${chat1}, groupChats=${chatG}) from CEO + ${teamsTargets.length} employees${chatErrors ? `; ${chatErrors} chat permission errors` : ''}`);
+              if (teams.chatError) console.warn(`⚠️ Teams CEO chat pull: ${teams.chatError}`);
             }
 
             if (ch.calendar?.enabled && employeeUpns.length) {
