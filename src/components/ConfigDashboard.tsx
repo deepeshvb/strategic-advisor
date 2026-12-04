@@ -2840,17 +2840,17 @@ export const ConfigDashboard: React.FC = () => {
               </div>
               <div className="mt-4 pt-4 border-t border-gray-700">
                 <h3 className="text-sm font-medium text-gray-300 mb-3">Meeting prep</h3>
-                <p className="text-xs text-gray-500 mb-2">Chanakya briefs you before meetings with what the meeting is about, who is on it, and what to prepare or be aware of. Automatic prep (~15 min before) goes to Contact email and WhatsApp (compact card with prep notes) — no phone call. Requires Azure/Calendar configured (same as daily briefings). On-demand &quot;Send meeting prep now&quot; or WhatsApp &quot;meeting prep&quot; covers the next 24 hours in chronological order.</p>
+                <p className="text-xs text-gray-500 mb-2">Chanakya sends a Reminder ~15 min before each meeting with the start time, attendees, purpose, and prep notes (email + WhatsApp) — never a one-line &quot;starts at&quot; nudge. No phone call. Requires Azure/Calendar configured (same as daily briefings). On-demand &quot;Send meeting prep now&quot; or WhatsApp &quot;meeting prep&quot; covers the next 24 hours.</p>
                 <div className="flex flex-col gap-3">
                   <div className="flex items-center gap-4 flex-wrap">
                     <label className="flex items-center gap-2 cursor-pointer">
                       <input
                         type="checkbox"
-                        checked={config.briefings.meetingPrepEnabled === true}
+                        checked={config.briefings.meetingPrepEnabled !== false}
                         onChange={(e) => setConfig({ ...config, briefings: { ...config.briefings, meetingPrepEnabled: e.target.checked }})}
                         className="rounded border-gray-500 bg-gray-600 text-lobster-500 focus:ring-lobster-500"
                       />
-                      <span className="text-sm text-gray-400">Send meeting prep automatically 15 minutes before each meeting</span>
+                      <span className="text-sm text-gray-400">Send full prep reminder automatically 15 minutes before each meeting</span>
                     </label>
                   </div>
                   <div>

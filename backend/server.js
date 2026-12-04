@@ -1,5 +1,5 @@
 /** Version marker - bump to verify new code is deployed */
-const BACKEND_VERSION = '2026-12-04-stark-key-status';
+const BACKEND_VERSION = '2026-12-04-meeting-reminder-full-prep';
 
 /** Effective cloud briefing Graph caps (safe to expose on /health — not secrets). */
 function getCloudBriefingCaps() {
@@ -3013,6 +3013,56 @@ function formatMeetingOrganizer(ev) {
     : (ev.organizer.address || '—');
 }
 
+/**
+ * Format a Graph calendar datetime for display in America/New_York.
+ * When Prefer: outlook.timezone="Eastern Standard Time" is set, Graph returns
+ * wall-clock Eastern without a Z — treat naive strings as already Eastern.
+ */
+function formatMeetingTimeEt(dateTimeStr) {
+  if (!dateTimeStr) return null;
+  const raw = String(dateTimeStr).trim();
+  if (!raw) return null;
+  try {
+    const hasOffset = /Z$/i.test(raw) || /[+-]\d{2}:\d{2}$/.test(raw);
+    const d = hasOffset ? new Date(raw) : new Date(raw.replace(/\.\d+$/, '') + 'Z');
+    if (Number.isNaN(d.getTime())) return raw;
+    // Naive Graph Eastern wall times were forced to Z above so getUTC* reads the wall clock.
+    if (!hasOffset) {
+      const h = d.getUTCHours();
+      const m = d.getUTCMinutes();
+      const ampm = h >= 12 ? 'PM' : 'AM';
+      const h12 = h % 12 || 12;
+      return `${h12}:${String(m).padStart(2, '0')} ${ampm} ET`;
+    }
+    const s = d.toLocaleTimeString('en-US', {
+      timeZone: 'America/New_York',
+      hour: 'numeric',
+      minute: '2-digit',
+      hour12: true,
+    });
+    return `${s} ET`;
+  } catch (_) {
+    return raw;
+  }
+}
+
+function formatMeetingWhenRangeEt(ev) {
+  const start = formatMeetingTimeEt(ev?.start);
+  const end = formatMeetingTimeEt(ev?.end);
+  if (start && end) return `${start} – ${end}`;
+  if (start) return start;
+  return `${ev?.start || '?'} – ${ev?.end || '?'}`;
+}
+
+/** One-line reminder header users already expect — always followed by full prep body. */
+function buildMeetingReminderHeadline(ev, minutesBefore = null) {
+  const subject = ev?.subject || '(No subject)';
+  const when = formatMeetingTimeEt(ev?.start);
+  if (when) return `Reminder: ${subject} starts at ${when}.`;
+  if (minutesBefore != null) return `Reminder: ${subject} starts in ~${minutesBefore} min.`;
+  return `Reminder: ${subject}.`;
+}
+
 function splitMeetingAttendees(ev) {
   const required = (ev.attendees || []).filter((a) => !a.type || a.type === 'required');
   const optional = (ev.attendees || []).filter((a) => a.type === 'optional');
@@ -3086,7 +3136,7 @@ function buildDeterministicMeetingPrepMarkdown(ev) {
   const { required, optional } = splitMeetingAttendees(ev);
   const attLines = (list) => (list.length ? list.map((a) => `- ${formatMeetingAttendeeLine(a)}`).join('\n') : '- —');
   const loc = ev.location || (ev.isOnlineMeeting ? 'Online / Teams' : '—');
-  const when = `${ev.start || '?'} – ${ev.end || '?'}`;
+  const when = formatMeetingWhenRangeEt(ev);
   const prepare = defaultPrepareBullets(ev).map((b) => `- ${b}`).join('\n');
   const aware = defaultBeAwareLines(ev).map((b) => `- ${b}`).join('\n');
   const talking = defaultTalkingPoints(ev).map((b) => `- ${b}`).join('\n');
@@ -3114,12 +3164,10 @@ function buildDeterministicMeetingPrepMarkdown(ev) {
   ].filter((line) => line != null).join('\n');
 }
 
-/** Compact WhatsApp card: topic, who, about, prepare — fits one message. */
+/** Compact WhatsApp/email reminder card: Reminder headline + who / about / prepare. */
 function buildCompactMeetingPrepWhatsApp(ev, opts = {}) {
   const minutesBefore = opts.minutesBefore;
-  const header = minutesBefore != null
-    ? `📋 Prep in ~${minutesBefore} min: ${ev.subject || '(No subject)'}`
-    : `📋 ${ev.subject || '(No subject)'}`;
+  const header = buildMeetingReminderHeadline(ev, minutesBefore);
   const org = formatMeetingOrganizer(ev);
   const { required, optional } = splitMeetingAttendees(ev);
   const names = [...required, ...optional]
@@ -3135,7 +3183,7 @@ function buildCompactMeetingPrepWhatsApp(ev, opts = {}) {
   const loc = ev.location || (ev.isOnlineMeeting ? 'Online / Teams' : null);
   const lines = [
     header,
-    `When: ${ev.start || '?'} – ${ev.end || '?'}`,
+    `When: ${formatMeetingWhenRangeEt(ev)}`,
     loc ? `Where: ${loc}` : null,
     `Who: ${who}`,
     `About: ${about}`,
@@ -3149,6 +3197,18 @@ function buildCompactMeetingPrepWhatsApp(ev, opts = {}) {
     msg = msg.slice(0, 1380).trim() + '\n\n… Full prep in email.';
   }
   return msg;
+}
+
+/** True if outbound text is the useless one-liner reminder (no attendees/purpose/prep). */
+function isThinMeetingReminderMessage(text) {
+  const t = String(text || '').trim();
+  if (!t) return true;
+  if (t.length < 160) return true;
+  const hasWho = /\bWho:|\bParticipants\b|\bOrganizer:|\bRequired:/i.test(t);
+  const hasAbout = /\bAbout:|\bWhat this is about\b|\bPurpose\b/i.test(t);
+  const hasPrepare = /\bPrepare:|\bPrepare \/ bring\b/i.test(t);
+  if (/^Reminder:\s+.+\s+starts at\s+/i.test(t) && !(hasWho && hasAbout && hasPrepare)) return true;
+  return !(hasWho && hasPrepare);
 }
 
 function isThinMeetingPrepMarkdown(md) {
@@ -3177,7 +3237,7 @@ function buildMeetingFactsBlock(ev) {
   return [
     `MEETING FACTS (from calendar)`,
     `Title: ${ev.subject || '(No subject)'}`,
-    `When: ${ev.start || '?'} – ${ev.end || '?'}`,
+    `When: ${formatMeetingWhenRangeEt(ev)}`,
     `Location: ${ev.location || (ev.isOnlineMeeting ? 'Online / Teams' : '—')}`,
     ev.joinUrl ? `Join: ${ev.joinUrl}` : null,
     `Organizer: ${org}`,
@@ -3439,8 +3499,13 @@ async function runMeetingPrep(nextHours = 24, opts = {}) {
     console.log('📧 Chanakya: meeting prep sent by email to', toEmail);
   }
   if (deliverWhatsApp && toWhatsApp && twilioClient) {
-    // Compact card leads with topic / who / prepare — never a truncated LLM dump.
-    const msg = whatsappCompact || (prepPlain.length > 1400 ? prepPlain.slice(0, 1380) + '\n\n… Full prep in email.' : prepPlain);
+    // Compact reminder card leads with Reminder + who / about / prepare — never a one-liner.
+    let msg = whatsappCompact || (prepPlain.length > 1400 ? prepPlain.slice(0, 1380) + '\n\n… Full prep in email.' : prepPlain);
+    if (isThinMeetingReminderMessage(msg) && events?.[0]) {
+      msg = buildCompactMeetingPrepWhatsApp(events[0], {
+        emailNote: emailSent || (deliverEmail && toEmail && (useSendGrid || emailTransporter)) ? 'Full detail emailed.' : null,
+      });
+    }
     try {
       await sendWhatsApp(msg, false, `whatsapp:${String(toWhatsApp).replace(/^\+/, '').replace(/^whatsapp:/i, '')}`);
       whatsappSent = true;
@@ -3477,8 +3542,11 @@ async function sendMeetingPrepForOneMeeting(ev, minutesBefore, opts = {}) {
     minutesBefore,
     emailDelivered: canEmail,
   });
-  const title = `Chanakya – Prep: ${ev.subject} (in ~${minutesBefore} min)`;
-  const prepPlain = `${title}\n\n${out.plain}`;
+  const enrichedEv = out.enriched?.[0] || ev;
+  const reminderLine = buildMeetingReminderHeadline(enrichedEv, minutesBefore);
+  const title = `Chanakya – ${reminderLine.replace(/\.$/, '')}`;
+  // Never ship a bare "Reminder: X starts at Y" — lead with reminder + full structured prep.
+  const prepPlain = `${reminderLine}\n\n${out.plain}`;
   const prepHtml = wrapMeetingPrepEmailHtml(title, out.markdown, out.factsPlain);
   const subject = title;
   if (canEmail) {
@@ -3486,8 +3554,12 @@ async function sendMeetingPrepForOneMeeting(ev, minutesBefore, opts = {}) {
     console.log('📧 Chanakya: meeting prep sent by email for', ev.subject);
   }
   if (toWhatsApp && twilioClient) {
-    const msg = out.whatsappCompact
-      || buildCompactMeetingPrepWhatsApp(out.enriched?.[0] || ev, { minutesBefore, emailNote: canEmail ? 'Full detail emailed.' : null });
+    let msg = out.whatsappCompact
+      || buildCompactMeetingPrepWhatsApp(enrichedEv, { minutesBefore, emailNote: canEmail ? 'Full detail emailed.' : null });
+    if (isThinMeetingReminderMessage(msg)) {
+      console.warn('Meeting prep WhatsApp was thin — rebuilding reminder card with attendees/purpose/prep');
+      msg = buildCompactMeetingPrepWhatsApp(enrichedEv, { minutesBefore, emailNote: canEmail ? 'Full detail emailed.' : null });
+    }
     await sendWhatsApp(msg, false, `whatsapp:${String(toWhatsApp).replace(/^\+/, '').replace(/^whatsapp:/i, '')}`);
     console.log('📱 Chanakya: meeting prep sent by WhatsApp for', ev.subject);
   }
@@ -4878,13 +4950,16 @@ app.post('/webhook/whatsapp', async (req, res) => {
           const emailNote = result.email
             ? `\n\n📧 Also emailed${getAdminEmail() ? ` to ${getAdminEmail()}` : ''}.`
             : (getAdminEmail() ? '\n\n📧 Email was not delivered — prep is above on WhatsApp.' : '');
-          // Prefer compact card (topic / who / about / prepare); fall back to full plain if needed.
+          // Prefer compact reminder card (who / about / prepare); never ship a one-liner.
           let waPrep = result.whatsappCompact || result.prepPlain || 'No meeting prep content.';
+          if (isThinMeetingReminderMessage(waPrep) && result.prepPlain && !isThinMeetingReminderMessage(result.prepPlain)) {
+            waPrep = result.prepPlain;
+          }
           const waMax = IS_CLOUD ? 3500 : 6000;
           if (waPrep.length > waMax) {
             waPrep = `${waPrep.slice(0, waMax).trim()}\n\n…(truncated on WhatsApp — full prep is in email when delivery succeeds)`;
           }
-          response = result.whatsappCompact
+          response = result.whatsappCompact && !isThinMeetingReminderMessage(result.whatsappCompact)
             ? `${waPrep}${emailNote}`
             : `📋 Meeting prep (${result.meetingsCount} meeting${result.meetingsCount === 1 ? '' : 's'})\n\n${waPrep}${emailNote}`;
         } catch (e) {
@@ -4935,7 +5010,7 @@ app.post('/webhook/whatsapp', async (req, res) => {
         response = `🤖 Available Commands:
 
 • "brief" / "briefing" - Company-wide briefing
-• "meeting prep" / "prep" - Upcoming meeting prep (topic, attendees, what to prepare)
+• "meeting prep" / "prep" - Upcoming meeting reminders with attendees, purpose, prep notes
 • "cos" / "chief of staff" - Agent health check (add "fix" to force remediations)
 • "critical" - Show urgent items
 • "call" - Voice briefing call
@@ -9415,8 +9490,9 @@ function startMonitoring(boundPort) {
 
   console.log(`📅 Chanakya schedule: morning ${String(morning.hour).padStart(2, '0')}:${String(morning.minute).padStart(2, '0')}, evening ${String(evening.hour).padStart(2, '0')}:${String(evening.minute).padStart(2, '0')} (${frequency}); outside that → meeting prep + urgent only`);
 
-  // Chanakya meeting prep (automatic): send prep 15 minutes before each meeting (email + WhatsApp only)
-  const meetingPrepEnabled = cfg?.briefings?.meetingPrepEnabled === true;
+  // Chanakya meeting prep (automatic): send full prep reminder 15 minutes before each meeting (email + WhatsApp only)
+  // Match Config UI / GET status: enabled unless explicitly turned off.
+  const meetingPrepEnabled = cfg?.briefings?.meetingPrepEnabled !== false;
   if (meetingPrepEnabled) {
     cron.schedule('* * * * *', async () => {
       try {
