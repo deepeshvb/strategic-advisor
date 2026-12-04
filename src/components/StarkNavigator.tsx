@@ -47,10 +47,18 @@ export default function StarkNavigator() {
   const [purchaseDescription, setPurchaseDescription] = useState('');
   const [purchaseResult, setPurchaseResult] = useState<{ action: string; reason: string; hot: boolean } | null>(null);
   const [evaluatingPurchase, setEvaluatingPurchase] = useState(false);
+  const [healthAlphaVantage, setHealthAlphaVantage] = useState<boolean | null>(null);
 
   const loadConfig = useCallback(async () => {
     try {
-      const res = await fetch('/api/config');
+      const [res, healthRes] = await Promise.all([
+        fetch('/api/config'),
+        fetch('/health').catch(() => null),
+      ]);
+      if (healthRes && healthRes.ok) {
+        const h = await healthRes.json();
+        setHealthAlphaVantage(h?.services?.alphaVantage === true);
+      }
       if (res.ok) {
         const data = await res.json();
         setFullConfig(data);
@@ -62,7 +70,8 @@ export default function StarkNavigator() {
           dailyScheduleEnabled: sn.dailyScheduleEnabled === true,
           dailyScheduleTime: sn.dailyScheduleTime ?? '08:00',
           hotAlertEnabled: sn.hotAlertEnabled !== false,
-          alphaVantageApiKey: sn.alphaVantageApiKey ?? '',
+          // Always start empty — do not put mask chars in the password field (looks “saved” when it isn’t).
+          alphaVantageApiKey: '',
           alphaVantageConfigured: sn.alphaVantageConfigured === true,
           alphaVantageFromEnv: sn.alphaVantageFromEnv === true,
         });
@@ -84,15 +93,27 @@ export default function StarkNavigator() {
     setSaving(true);
     setMessage(null);
     try {
-      const updated = { ...fullConfig, starkNavigator: config };
+      const typedKey = config.alphaVantageApiKey.trim();
+      const starkPayload = {
+        enabled: config.enabled,
+        criteria: config.criteria,
+        symbolsToMonitor: config.symbolsToMonitor,
+        dailyScheduleEnabled: config.dailyScheduleEnabled,
+        dailyScheduleTime: config.dailyScheduleTime,
+        hotAlertEnabled: config.hotAlertEnabled,
+        // Only send a key when the user typed one; empty keeps the previously saved value on the server.
+        alphaVantageApiKey: typedKey,
+      };
+      const updated = { ...fullConfig, starkNavigator: starkPayload };
       const res = await fetch('/api/config', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(updated),
       });
       if (res.ok) {
-        setFullConfig(updated);
-        setMessage({ type: 'success', text: 'Settings saved.' });
+        setMessage({ type: 'success', text: typedKey ? 'Settings saved (Alpha Vantage key updated).' : 'Settings saved.' });
+        setConfig((c) => ({ ...c, alphaVantageApiKey: '' }));
+        await loadConfig();
       } else {
         const err = await res.json().catch(() => ({}));
         setMessage({ type: 'error', text: err.error || 'Save failed.' });
@@ -212,21 +233,29 @@ export default function StarkNavigator() {
 
           <div>
             <label className="config-label">Alpha Vantage API key (live stock quotes)</label>
+            <div className="mb-2">
+              {(healthAlphaVantage ?? config.alphaVantageConfigured) ? (
+                <span className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-400 bg-emerald-900/30 border border-emerald-700/40 px-2 py-1 rounded">
+                  <CheckCircle size={12} /> Backend sees a key ({config.alphaVantageFromEnv ? 'Render env' : 'saved in Config'})
+                </span>
+              ) : (
+                <span className="inline-flex items-center gap-1.5 text-xs font-medium text-amber-400 bg-amber-900/30 border border-amber-700/40 px-2 py-1 rounded">
+                  <AlertCircle size={12} /> Not configured — stock scans use mock data
+                </span>
+              )}
+            </div>
             <input
               type="password"
-              autoComplete="off"
+              autoComplete="new-password"
               value={config.alphaVantageApiKey}
               onChange={(e) => setConfig((c) => ({ ...c, alphaVantageApiKey: e.target.value }))}
-              placeholder={config.alphaVantageConfigured ? '•••••••• (saved — paste a new key to replace)' : 'Paste key from alphavantage.co'}
+              placeholder="Paste key here, then click Save settings"
               className="config-input w-full"
             />
             <p className="text-xs text-gray-500 mt-1">
               Free key: <a href="https://www.alphavantage.co/support/#api-key" target="_blank" rel="noreferrer" className="text-lobster-400 underline">alphavantage.co</a>.
-              {config.alphaVantageConfigured
-                ? (config.alphaVantageFromEnv
-                  ? ' Backend already sees a key from Render env ALPHA_VANTAGE_API_KEY.'
-                  : ' Key is saved in Config (this field).')
-                : ' Without a key, stock scans use mock data. You can also set ALPHA_VANTAGE_API_KEY on the Render backend service.'}
+              {' '}A masked value on Render does not count until <code className="text-gray-300">/health</code> shows <code className="text-gray-300">services.alphaVantage: true</code>.
+              Paste the key below and Save — that writes it into Config on this backend.
             </p>
           </div>
 
