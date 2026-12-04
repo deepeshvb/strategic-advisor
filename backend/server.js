@@ -318,6 +318,180 @@ function htmlBriefingToPlainText(html) {
     .trim();
 }
 
+/** Compact one mail item for briefing prompts (keeps more mailboxes inside the char budget). */
+function compactBriefingMail(m, ceoEmailsLower) {
+  const to = (m.toRecipients || []).map((x) => String(x || '').toLowerCase());
+  const cc = (m.ccRecipients || []).map((x) => String(x || '').toLowerCase());
+  const ceoCopied = ceoEmailsLower.some((e) => to.includes(e) || cc.includes(e));
+  return {
+    subject: m.subject,
+    from: m.fromName ? `${m.fromName} <${m.from || ''}>` : m.from,
+    to: (m.toRecipients || []).slice(0, 6),
+    cc: (m.ccRecipients || []).slice(0, 4),
+    received: m.received,
+    isRead: m.isRead,
+    folder: m.folder,
+    preview: (m.preview || '').slice(0, 120),
+    ceoCopied,
+  };
+}
+
+/**
+ * Build briefing context that FAIRLY covers all mailboxes instead of JSON-slicing after the CEO inbox.
+ * Prioritizes not-copied threads from employee mailboxes — the main CEO ask.
+ */
+function buildBalancedBriefingContext(channelData, opts = {}) {
+  const ctxLimit = opts.ctxLimit || 70000;
+  const ceoEmailsLower = (opts.ceoEmails || [])
+    .map((e) => String(e || '').toLowerCase().trim())
+    .filter(Boolean);
+
+  const mailboxUsers = [];
+  const mailboxBuckets = []; // { company, label, key, isCeo, messages }
+  for (const c of channelData.companies || []) {
+    for (const u of c.channels?.email?.byUser || []) {
+      const label = u.user || u.userPrincipalName || u.userEmail || 'unknown';
+      const key = String(u.userPrincipalName || u.userEmail || label).toLowerCase();
+      mailboxUsers.push(label);
+      const isCeo = ceoEmailsLower.some((e) => key.includes(e) || e.includes(key));
+      const msgs = (u.messages || []).map((m) => compactBriefingMail(m, ceoEmailsLower));
+      // Prefer not-copied items in employee mailboxes
+      msgs.sort((a, b) => {
+        if (!isCeo) {
+          if (a.ceoCopied !== b.ceoCopied) return a.ceoCopied ? 1 : -1;
+        }
+        return new Date(b.received || 0) - new Date(a.received || 0);
+      });
+      mailboxBuckets.push({ company: c.company || c.name || c.companyId, label, key, isCeo, messages: msgs });
+    }
+  }
+  const uniqueMailboxes = [...new Set(mailboxUsers)];
+
+  const teamsMsgs = [];
+  const calendarEvents = [];
+  for (const c of channelData.companies || []) {
+    for (const m of c.channels?.teams?.recentMessages || []) {
+      teamsMsgs.push({
+        company: c.company || c.name,
+        team: m.team,
+        channel: m.channel,
+        from: m.from,
+        created: m.created,
+        preview: (m.preview || m.bodyPreview || m.text || '').toString().slice(0, 120),
+      });
+    }
+    for (const e of c.channels?.calendar?.events || c.channels?.calendar?.upcoming || []) {
+      calendarEvents.push({
+        company: c.company || c.name,
+        subject: e.subject,
+        start: e.start,
+        end: e.end,
+        organizer: e.organizer,
+        attendees: (e.attendees || []).slice(0, 8),
+      });
+    }
+  }
+
+  const rosterLine = `[BRIEFING SCOPE: ${uniqueMailboxes.length} mailboxes: ${uniqueMailboxes.slice(0, 80).join('; ')}${uniqueMailboxes.length > 80 ? '; …' : ''}.
+Teams messages in dataset: ${teamsMsgs.length}. Calendar events: ${calendarEvents.length}.
+Cover the WHOLE company. Highlight threads where ceoCopied=false (CEO not on to/cc). Do not pretend only the CEO mailbox exists.]`;
+
+  // Budget: header + teams/calendar + fair split across mailboxes
+  let remaining = Math.max(8000, ctxLimit - rosterLine.length - 500);
+  const sideBudget = Math.min(12000, Math.floor(remaining * 0.18));
+  const teamsSlice = [];
+  let sideUsed = 2;
+  for (const t of teamsMsgs.slice(0, 40)) {
+    const piece = JSON.stringify(t);
+    if (sideUsed + piece.length + 1 > sideBudget) break;
+    teamsSlice.push(t);
+    sideUsed += piece.length + 1;
+  }
+  const calSlice = [];
+  for (const e of calendarEvents.slice(0, 30)) {
+    const piece = JSON.stringify(e);
+    if (sideUsed + piece.length + 1 > sideBudget) break;
+    calSlice.push(e);
+    sideUsed += piece.length + 1;
+  }
+  remaining -= sideUsed;
+
+  const ceoBuckets = mailboxBuckets.filter((b) => b.isCeo);
+  const otherBuckets = mailboxBuckets.filter((b) => !b.isCeo);
+  const ceoBudget = Math.min(Math.floor(remaining * 0.22), 18000);
+  const otherBudget = remaining - ceoBudget;
+
+  function packBuckets(buckets, budget) {
+    const out = buckets.map((b) => ({
+      company: b.company,
+      mailbox: b.label,
+      isCeoMailbox: b.isCeo,
+      messages: [],
+      notCopiedCount: 0,
+    }));
+    if (!buckets.length || budget < 200) return out;
+    const per = Math.max(400, Math.floor(budget / buckets.length));
+    let used = 2;
+    // Round-robin so early CEO truncation cannot wipe employee mailboxes
+    let added = true;
+    const idx = buckets.map(() => 0);
+    while (added && used < budget) {
+      added = false;
+      for (let i = 0; i < buckets.length; i++) {
+        const b = buckets[i];
+        if (idx[i] >= b.messages.length) continue;
+        const msg = b.messages[idx[i]];
+        const piece = JSON.stringify(msg);
+        const mailboxOverhead = out[i].messages.length === 0 ? JSON.stringify({ company: b.company, mailbox: b.label }).length + 40 : 0;
+        if (used + piece.length + mailboxOverhead + 1 > budget) continue;
+        // Soft per-mailbox cap, then allow leftovers in a second pass via round-robin
+        const mailboxUsed = JSON.stringify(out[i].messages).length;
+        if (mailboxUsed + piece.length > per * 1.35 && out.some((o, j) => j !== i && idx[j] < buckets[j].messages.length)) {
+          continue;
+        }
+        out[i].messages.push(msg);
+        if (msg.ceoCopied === false) out[i].notCopiedCount += 1;
+        idx[i] += 1;
+        used += piece.length + 1;
+        added = true;
+      }
+    }
+    return out.filter((o) => o.messages.length > 0 || buckets.length <= 3);
+  }
+
+  const packedCeo = packBuckets(ceoBuckets, ceoBudget);
+  const packedOthers = packBuckets(otherBuckets, otherBudget);
+  const notCopiedTotal = [...packedCeo, ...packedOthers].reduce((s, b) => s + (b.notCopiedCount || 0), 0);
+
+  const payload = {
+    mailboxesIncluded: uniqueMailboxes.length,
+    notCopiedMessagesIncluded: notCopiedTotal,
+    teamsMessageCount: teamsSlice.length,
+    calendarEventCount: calSlice.length,
+    ceoMailboxes: packedCeo,
+    employeeMailboxes: packedOthers,
+    teams: teamsSlice,
+    calendar: calSlice,
+  };
+
+  const jsonStr = JSON.stringify(payload, null, 2);
+  const contextStr = `${rosterLine}\n\n${jsonStr.length > ctxLimit ? jsonStr.slice(0, ctxLimit) + '\n...[truncated after balanced pack]' : jsonStr}`;
+  console.log(
+    `📊 Briefing context pack: ${uniqueMailboxes.length} mailboxes, ` +
+    `${packedCeo.reduce((s, b) => s + b.messages.length, 0)} CEO msgs, ` +
+    `${packedOthers.reduce((s, b) => s + b.messages.length, 0)} employee msgs, ` +
+    `${notCopiedTotal} not-copied, ${teamsSlice.length} Teams, ${calSlice.length} calendar, ${contextStr.length} chars`
+  );
+  return {
+    contextStr,
+    uniqueMailboxes,
+    totalMessages: mailboxBuckets.reduce((s, b) => s + b.messages.length, 0),
+    totalTeams: teamsMsgs.length,
+    packedEmployeeMailboxes: packedOthers.length,
+    notCopiedTotal,
+  };
+}
+
 // Generate live briefing HTML (and optional short voice script) from real channel data.
 // mode: 'morning' | 'evening'. opts.includeVoiceSummary: true to also return a 1-2 sentence TTS script.
 // Returns { html, voiceSummary? } or string (legacy) or null on failure.
@@ -353,24 +527,20 @@ async function generateLiveBriefingHtml(mode, opts = {}) {
     }
     let contextStr = '';
     if (channelData?.companies?.length) {
-      const mailboxUsers = [];
-      for (const c of channelData.companies || []) {
-        for (const u of c.channels?.email?.byUser || []) {
-          mailboxUsers.push(u.user || u.userPrincipalName || u.userEmail || 'unknown');
-        }
-      }
-      const uniqueMailboxes = [...new Set(mailboxUsers)];
-      const rosterLine = `[BRIEFING SCOPE: ${uniqueMailboxes.length} mailboxes in this dataset: ${uniqueMailboxes.slice(0, 60).join('; ')}${uniqueMailboxes.length > 60 ? '; …' : ''}. Cover the company — do not pretend only the CEO mailbox exists. Recent messages are included whether read or unread.]\n\n`;
-      const jsonStr = JSON.stringify(channelData, null, 2);
-      // Briefings need more room than chat acks; still capped so Claude/prompt fit in memory.
-      const ctxLimit = IS_CLOUD ? Math.max(45000, parseInt(process.env.CLOUD_BRIEFING_CTX_CHARS, 10) || 70000) : 120000;
-      contextStr = rosterLine + (jsonStr.length > ctxLimit ? jsonStr.slice(0, ctxLimit) + '\n...[truncated — prefer summarizing all mailboxes already listed above]' : jsonStr);
-      const totalMessages = (channelData.companies || []).reduce((sum, c) => {
-        const byUser = c.channels?.email?.byUser || [];
-        return sum + byUser.reduce((s, u) => s + (u.messages?.length || 0), 0);
-      }, 0);
-      const totalTeams = (channelData.companies || []).reduce((sum, c) => sum + (c.channels?.teams?.recentMessages?.length || 0), 0);
-      console.log(`Live briefing: using channel data for ${channelData.companies.length} company/companies (${contextStr.length} chars) — ${uniqueMailboxes.length} mailboxes, ${totalMessages} emails, ${totalTeams} Teams messages`);
+      const cfg = loadConfig();
+      const ceoEmails = [
+        cfg?.ceo?.email,
+        process.env.CEO_EMAIL,
+        ...(channelData.companies || []).map((c) => c.channels?.email?.adminEmail),
+        'deepesh.vellore@jerseytechpartners.com',
+      ].filter(Boolean);
+      const ctxLimit = IS_CLOUD ? Math.max(55000, parseInt(process.env.CLOUD_BRIEFING_CTX_CHARS, 10) || 90000) : 120000;
+      const packed = buildBalancedBriefingContext(channelData, { ctxLimit, ceoEmails });
+      contextStr = packed.contextStr;
+      const uniqueMailboxes = packed.uniqueMailboxes;
+      const totalMessages = packed.totalMessages;
+      const totalTeams = packed.totalTeams;
+      console.log(`Live briefing: using channel data for ${channelData.companies.length} company/companies (${contextStr.length} chars) — ${uniqueMailboxes.length} mailboxes, ${totalMessages} emails, ${totalTeams} Teams messages, ${packed.packedEmployeeMailboxes} employee mailboxes in prompt, ${packed.notCopiedTotal} not-copied`);
       if (totalMessages === 0 && totalTeams === 0) {
         contextStr = `[The following JSON is the live fetch result. It has ZERO emails and ZERO Teams messages. Tell the CEO: "Live data was fetched from your configured channels but no emails or Teams messages were returned. This may be due to permissions, date range, or the mailboxes being empty. Check Azure app permissions (Mail.Read, etc.) and admin consent."]\n\n` + contextStr;
       }
@@ -383,14 +553,16 @@ async function generateLiveBriefingHtml(mode, opts = {}) {
       contextStr = `[Data fetch failed: ${reason}. Tell the user: We couldn't pull data from your channels.${timeoutHint} To see the exact error, open http://localhost:3000/api/briefing-health in your browser (backend must be running). Then fix Azure/M365 credentials in Config Dashboard and ensure monitorAllUserMailboxes is enabled for at least one company.]`;
     }
     const companyWideFocus = `CRITICAL: This is a COMPANY-WIDE briefing across employee mailboxes (monitorAllUserMailboxes), not a CEO-inbox-only digest.
-State the mailbox scope up front (how many mailboxes / which people appear in byUser).
+The JSON is already balanced: use employeeMailboxes AND ceoMailboxes. Messages have ceoCopied true/false — treat ceoCopied=false as "CEO not copied / not on to/cc".
+State mailbox scope up front (mailboxesIncluded, how many employee vs CEO mailboxes have messages in this prompt).
 Include RECENT activity from employees whether messages are read or unread — do NOT limit the briefing to isRead:false only.
 Still call out:
 - Unread items the CEO may have missed
-- Threads where the CEO is NOT in toRecipients/ccRecipients (not copied)
+- Threads with ceoCopied=false (the main "not copied on" signal — these come from other employees' mailboxes)
 - Direct emails to the CEO that need attention
+- Important Teams/calendar items when present
 - Important recent sent/received items across the company that affect strategy, customers, hiring, ops, or risk
-Do not give a generic "all good" summary when the JSON has real content. If data was truncated mid-stream, say which mailboxes you covered and which looked incomplete.`;
+Do not give a generic "all good" summary when the JSON has real content. If employeeMailboxes is empty, say company-wide visibility failed; do not invent not-copied threads.`;
     const noHallucination = `STRICT: Only mention people, email addresses, subjects, and message content that appear EXACTLY in the JSON data below. Do NOT invent, infer, or add any names, emails, or threads that are not present in the data. If the data is empty or has no items in a category, say so; do not fill with made-up examples.`;
     const instruction = isMorning
       ? `Using the live data below (recent emails and Teams across monitored employee mailboxes), produce a concise START-OF-DAY briefing for the CEO. ${noHallucination} ${companyWideFocus} Include: company-wide awareness, urgent items, key threads they are not copied on, and important direct emails. Output valid HTML only (no markdown): use <h3>, <ul>, <li>, <p>, <strong>. Keep it scannable and actionable.`
@@ -1342,12 +1514,20 @@ async function fetchAllChannelDataForContext(employeeNameOrNames = null, options
           }
         }
         const channels = { email };
-        const fetchTeamsCalendar = (!hasOutlookMonitorAll || (employeeNames.length && idx === 0)) && creds?.azureAppId; // Teams/Calendar require Azure
+        // Briefings must include Teams/Calendar even when monitorAll mail is on (previously skipped → "missing channels").
+        const companyCreds = ch.teams?.azureAppId ? ch.teams : (ch.calendar?.azureAppId ? ch.calendar : creds);
+        const fetchTeamsCalendar = (
+          !hasOutlookMonitorAll ||
+          briefingMode ||
+          (employeeNames.length && idx === 0)
+        ) && companyCreds?.azureAppId;
         if (fetchTeamsCalendar) {
           let [teams, calendar, sharepoint] = await Promise.all([
-            ch.teams?.enabled ? fetchTeamsData(creds.tenantId, creds.azureAppId, creds.clientSecret, ch.teams.userPrincipalName || userEmail).catch((e) => ({ error: e.message })) : {},
-            ch.calendar?.enabled ? fetchCalendarData(creds.tenantId, creds.azureAppId, creds.clientSecret, ch.calendar.userPrincipalName || userEmail).catch((e) => ({ error: e.message })) : {},
-            (!hasOutlookMonitorAll && ch.sharepoint?.enabled) ? fetchSharePointData(creds.tenantId, creds.azureAppId, creds.clientSecret, ch.sharepoint?.sharePointUrl).catch((e) => ({ error: e.message })) : {},
+            ch.teams?.enabled ? fetchTeamsData(companyCreds.tenantId, companyCreds.azureAppId, companyCreds.clientSecret, ch.teams.userPrincipalName || userEmail).catch((e) => ({ error: e.message })) : {},
+            ch.calendar?.enabled ? fetchCalendarData(companyCreds.tenantId, companyCreds.azureAppId, companyCreds.clientSecret, ch.calendar.userPrincipalName || userEmail).catch((e) => ({ error: e.message })) : {},
+            (briefingMode || !hasOutlookMonitorAll) && ch.sharepoint?.enabled
+              ? fetchSharePointData(companyCreds.tenantId, companyCreds.azureAppId, companyCreds.clientSecret, ch.sharepoint?.sharePointUrl).catch((e) => ({ error: e.message }))
+              : {},
           ]);
           // For employee queries: skip extra Teams fetch (6 more API calls) to avoid timeout - CEO Teams only
           if (employeeNames.length && ch.teams?.enabled && email?.byUser?.length > 1 && false) {
@@ -1375,7 +1555,7 @@ async function fetchAllChannelDataForContext(employeeNameOrNames = null, options
           }
           channels.teams = teams;
           channels.calendar = calendar;
-          if (!hasOutlookMonitorAll) channels.sharepoint = sharepoint;
+          if (sharepoint && Object.keys(sharepoint).length) channels.sharepoint = sharepoint;
         }
         return {
           company: company.name,
