@@ -1,5 +1,5 @@
 /** Version marker - bump to verify new code is deployed */
-const BACKEND_VERSION = '2026-12-04-meeting-reminder-full-prep';
+const BACKEND_VERSION = '2026-12-04-cos-capability-improve';
 
 /** Effective cloud briefing Graph caps (safe to expose on /health — not secrets). */
 function getCloudBriefingCaps() {
@@ -121,6 +121,7 @@ if (!backendHadVars) {
 import { transcribeVoiceNote, getFfmpegPath } from './voice-transcription.js';
 import { createEmailCompliance } from './communications/email-compliance.js';
 import { createChiefOfStaff } from './services/chief-of-staff.js';
+import { createChiefOfStaffImprove } from './services/chief-of-staff-improve.js';
 // Cloud: mount a persistent disk at DATA_DIR (default /data). Local: backend/.
 const DATA_DIR = process.env.DATA_DIR
   ? path.resolve(process.env.DATA_DIR)
@@ -2546,6 +2547,25 @@ const chiefOfStaff = createChiefOfStaff({
   channelCacheMaxAgeMs: CHANNEL_CACHE_MAX_AGE_MS,
 });
 
+function saveConfigFile(cfg) {
+  fs.writeFileSync(CONFIG_PATH, JSON.stringify(cfg, null, 2), 'utf8');
+}
+
+/** Chief of Staff — continuous capability improvement (org + web research → proposals). */
+const chiefOfStaffImprove = createChiefOfStaffImprove({
+  dataDir: DATA_DIR,
+  loadConfig,
+  saveConfig: saveConfigFile,
+  askAI,
+  getCachedChannelData,
+  loadBriefingMemory,
+  loadCompaniesConfig,
+  getAdminEmail,
+  sendEmailReply,
+  sendWhatsApp,
+  twilioReady: () => !!twilioClient,
+});
+
 async function runChiefOfStaffCycle() {
   const cfg = loadConfig();
   if (cfg?.chiefOfStaff?.enabled === false) {
@@ -2586,6 +2606,31 @@ async function runChiefOfStaffCycle() {
     }
   }
   return report;
+}
+
+async function runChiefOfStaffImproveCycle(opts = {}) {
+  const cfg = loadConfig();
+  if (cfg?.chiefOfStaff?.enabled === false) {
+    console.log('👔 CoS improve: Chief of Staff disabled — skipping');
+    return null;
+  }
+  if (cfg?.chiefOfStaff?.improvementEnabled === false && opts.force !== true) {
+    console.log('👔 CoS improve: capability improvement disabled — skipping');
+    return null;
+  }
+  console.log('👔 CoS improve: auditing agent capabilities…');
+  const result = await chiefOfStaffImprove.runImprovementCycle({
+    forceNotify: opts.forceNotify === true,
+    notifyWhatsApp: opts.notifyWhatsApp,
+    notifyEmail: opts.notifyEmail,
+    autoApplyConfig: opts.autoApplyConfig,
+    useWebResearch: opts.useWebResearch,
+    useOrgData: opts.useOrgData,
+  });
+  console.log(
+    `👔 CoS improve: open=${result?.openCount ?? 0} applied=${result?.applied?.length || 0} web=${result?.usedWeb ? 'yes' : 'no'}`
+  );
+  return result;
 }
 
 /** Split a captured string into multiple names: "Shruti Dogra and Paul Suresh" or "Shruti, Paul, Mohammed" -> array */
@@ -4793,6 +4838,35 @@ app.post('/webhook/whatsapp', async (req, res) => {
         }
       }
 
+      // Chief of Staff: capability improvement cycle
+      const wantsCosImprove =
+        lowerBody === 'cos improve' ||
+        lowerBody === 'cos ideas' ||
+        lowerBody === 'improve agents' ||
+        lowerBody === 'improve my agents' ||
+        /^cos\s+improve\b/.test(lowerBody) ||
+        /^chief\s+of\s+staff\s+improve\b/.test(lowerBody);
+      if (wantsCosImprove && isWhatsApp) {
+        try {
+          await sendWhatsApp('👔 Chief of Staff reviewing agent capabilities (org + web)…', false, From);
+          const result = await runChiefOfStaffImproveCycle({
+            force: true,
+            forceNotify: false,
+            notifyWhatsApp: false,
+            notifyEmail: false,
+          });
+          if (!result) {
+            await sendWhatsApp('👔 Capability improvement is disabled. Enable it in Console → Chief of Staff.', false, From);
+          } else {
+            await sendWhatsApp(chiefOfStaffImprove.formatImproveWhatsApp(result), false, From);
+          }
+        } catch (e) {
+          console.error('Chief of Staff improve WhatsApp failed:', e.message);
+          await sendWhatsApp(`👔 Capability review failed: ${e.message}`, false, From);
+        }
+        return;
+      }
+
       // Chief of Staff: oversee all agents
       const wantsCos =
         lowerBody === 'cos' ||
@@ -5012,6 +5086,7 @@ app.post('/webhook/whatsapp', async (req, res) => {
 • "brief" / "briefing" - Company-wide briefing
 • "meeting prep" / "prep" - Upcoming meeting reminders with attendees, purpose, prep notes
 • "cos" / "chief of staff" - Agent health check (add "fix" to force remediations)
+• "cos improve" / "improve agents" - Capability review + improvement ideas
 • "critical" - Show urgent items
 • "call" - Voice briefing call
 • "help" - Show this menu
@@ -5566,6 +5641,13 @@ app.get('/api/config', (req, res) => {
       intervalMinutes: Math.max(15, Math.min(120, parseInt(cfg?.chiefOfStaff?.intervalMinutes, 10) || 30)),
       alertWhatsApp: cfg?.chiefOfStaff?.alertWhatsApp !== false,
       autoRemediate: cfg?.chiefOfStaff?.autoRemediate !== false,
+      improvementEnabled: cfg?.chiefOfStaff?.improvementEnabled !== false,
+      improvementIntervalHours: Math.max(6, Math.min(168, parseInt(cfg?.chiefOfStaff?.improvementIntervalHours, 10) || 24)),
+      improvementUseOrgData: cfg?.chiefOfStaff?.improvementUseOrgData !== false,
+      improvementUseWebResearch: cfg?.chiefOfStaff?.improvementUseWebResearch !== false,
+      improvementAutoApplyConfig: cfg?.chiefOfStaff?.improvementAutoApplyConfig === true,
+      improvementAlertWhatsApp: cfg?.chiefOfStaff?.improvementAlertWhatsApp !== false,
+      improvementAlertEmail: cfg?.chiefOfStaff?.improvementAlertEmail === true,
     },
     notion: (() => {
       const token = String(cfg?.notion?.apiKey || process.env.NOTION_API_KEY || '').trim();
@@ -5585,16 +5667,33 @@ app.get('/api/config', (req, res) => {
 app.get('/api/chief-of-staff/status', (req, res) => {
   try {
     const state = chiefOfStaff.loadState();
+    const cosCfg = loadConfig()?.chiefOfStaff || {};
+    const improveStore = chiefOfStaffImprove.loadStore();
+    const openProposals = (improveStore.proposals || []).filter((p) => p.status === 'open' || p.status === 'sent');
     res.json({
       success: true,
       lastRunAt: state.lastRunAt || null,
       lastAlertAt: state.lastAlertAt || null,
       lastReport: state.lastReport || null,
+      improvements: {
+        lastRunAt: improveStore.lastRunAt || null,
+        lastDigestAt: improveStore.lastDigestAt || null,
+        openCount: openProposals.length,
+        proposals: openProposals.slice(0, 20),
+        appliedCount: (improveStore.appliedConfigPatches || []).length,
+      },
       config: {
-        enabled: loadConfig()?.chiefOfStaff?.enabled !== false,
-        intervalMinutes: Math.max(15, Math.min(120, parseInt(loadConfig()?.chiefOfStaff?.intervalMinutes, 10) || 30)),
-        alertWhatsApp: loadConfig()?.chiefOfStaff?.alertWhatsApp !== false,
-        autoRemediate: loadConfig()?.chiefOfStaff?.autoRemediate !== false,
+        enabled: cosCfg.enabled !== false,
+        intervalMinutes: Math.max(15, Math.min(120, parseInt(cosCfg.intervalMinutes, 10) || 30)),
+        alertWhatsApp: cosCfg.alertWhatsApp !== false,
+        autoRemediate: cosCfg.autoRemediate !== false,
+        improvementEnabled: cosCfg.improvementEnabled !== false,
+        improvementIntervalHours: Math.max(6, Math.min(168, parseInt(cosCfg.improvementIntervalHours, 10) || 24)),
+        improvementUseOrgData: cosCfg.improvementUseOrgData !== false,
+        improvementUseWebResearch: cosCfg.improvementUseWebResearch !== false,
+        improvementAutoApplyConfig: cosCfg.improvementAutoApplyConfig === true,
+        improvementAlertWhatsApp: cosCfg.improvementAlertWhatsApp !== false,
+        improvementAlertEmail: cosCfg.improvementAlertEmail === true,
       },
     });
   } catch (e) {
@@ -5609,6 +5708,64 @@ app.post('/api/chief-of-staff/run', express.json(), async (req, res) => {
     res.json({ success: true, report, whatsapp: chiefOfStaff.formatWhatsAppReport(report) });
   } catch (e) {
     console.error('Chief of Staff run failed:', e.message);
+    res.status(500).json({ success: false, error: e.message });
+  }
+});
+
+app.post('/api/chief-of-staff/improve', express.json(), async (req, res) => {
+  try {
+    const result = await runChiefOfStaffImproveCycle({
+      force: true,
+      forceNotify: req.body?.notify === true,
+      notifyWhatsApp: req.body?.notifyWhatsApp === true,
+      notifyEmail: req.body?.notifyEmail === true,
+      autoApplyConfig: req.body?.autoApplyConfig,
+      useWebResearch: req.body?.useWebResearch,
+      useOrgData: req.body?.useOrgData,
+    });
+    if (!result) {
+      return res.status(400).json({ success: false, error: 'Capability improvement is disabled' });
+    }
+    res.json({
+      success: true,
+      result: {
+        at: result.at,
+        usedWeb: result.usedWeb,
+        usedOrg: result.usedOrg,
+        openCount: result.openCount,
+        applied: result.applied,
+        proposals: (result.proposals || []).filter((p) => p.status === 'open' || p.status === 'sent' || p.status === 'applied').slice(0, 30),
+        inventory: result.inventory,
+        webResearchSummary: result.webResearchSummary,
+      },
+      whatsapp: chiefOfStaffImprove.formatImproveWhatsApp(result),
+    });
+  } catch (e) {
+    console.error('Chief of Staff improve failed:', e.message);
+    res.status(500).json({ success: false, error: e.message });
+  }
+});
+
+app.post('/api/chief-of-staff/improvements/dismiss', express.json(), async (req, res) => {
+  try {
+    const id = String(req.body?.id || '').trim();
+    const fingerprint = String(req.body?.fingerprint || '').trim();
+    if (!id && !fingerprint) {
+      return res.status(400).json({ success: false, error: 'id or fingerprint required' });
+    }
+    const store = chiefOfStaffImprove.loadStore();
+    let changed = 0;
+    for (const p of store.proposals || []) {
+      if ((id && p.id === id) || (fingerprint && p.fingerprint === fingerprint)) {
+        p.status = 'dismissed';
+        p.updatedAt = new Date().toISOString();
+        changed += 1;
+      }
+    }
+    if (!changed) return res.status(404).json({ success: false, error: 'proposal not found' });
+    chiefOfStaffImprove.saveStore(store);
+    res.json({ success: true, dismissed: changed });
+  } catch (e) {
     res.status(500).json({ success: false, error: e.message });
   }
 });
@@ -9374,6 +9531,26 @@ function startMonitoring(boundPort) {
     setTimeout(() => {
       runChiefOfStaffCycle().catch((e) => console.warn('Chief of Staff startup check error:', e.message));
     }, firstCosDelayMs);
+
+    if (cfg?.chiefOfStaff?.improvementEnabled !== false) {
+      const improveHours = Math.max(6, Math.min(168, parseInt(cfg?.chiefOfStaff?.improvementIntervalHours, 10) || 24));
+      // Hourly tick; skip until interval since last improve run (node-cron hour steps max out at 23).
+      cron.schedule('17 * * * *', () => {
+        try {
+          const store = chiefOfStaffImprove.loadStore();
+          const last = store.lastRunAt ? Date.parse(store.lastRunAt) : 0;
+          if (last && Date.now() - last < improveHours * 60 * 60 * 1000) return;
+        } catch (_) {}
+        runChiefOfStaffImproveCycle().catch((e) => console.warn('Chief of Staff improve cron error:', e.message));
+      });
+      const firstImproveDelayMs = IS_CLOUD
+        ? Math.max(300_000, parseInt(process.env.CHIEF_OF_STAFF_IMPROVE_START_DELAY_MS, 10) || 600_000)
+        : 120_000;
+      console.log(`👔 CoS capability improve: every ${improveHours}h (first run in ${Math.round(firstImproveDelayMs / 1000)}s)`);
+      setTimeout(() => {
+        runChiefOfStaffImproveCycle().catch((e) => console.warn('Chief of Staff improve startup error:', e.message));
+      }, firstImproveDelayMs);
+    }
   } else if (!isPrimaryPort) {
     console.log('👔 Chief of Staff runs only on primary port', PORT);
   } else {

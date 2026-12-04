@@ -3,7 +3,7 @@
 ## Cursor Cloud specific instructions
 
 ### Project overview
-Strategic Advisor is a React + TypeScript SPA (Vite) with an optional Express voice API server. Data is stored in browser localStorage — no database required.
+Strategic Advisor is a React + TypeScript SPA (Vite) with an optional Express voice API server. Data is stored in browser localStorage — no database required. The backend also runs multi-agent ops (Chanakya, Henry, StarkNavigator, Beer Mule, Kandidly) plus a Chief of Staff that health-checks the fleet and runs a capability-improvement loop (org signals + optional web research → proposals / safe config upgrades).
 
 ### Services
 
