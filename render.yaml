@@ -106,6 +106,13 @@ services:
         sync: false
       - key: SENDGRID_FROM
         sync: false
+      # CAN-SPAM — required for commercial email / SendGrid marketing appeals
+      - key: COMPANY_LEGAL_NAME
+        value: "Jersey Technology Partners LLC"
+      - key: COMPANY_PHYSICAL_ADDRESS
+        value: "44 Milltown Rd., 2nd Floor, East Brunswick, NJ 08816, USA"
+      - key: EMAIL_UNSUBSCRIBE_BASE_URL
+        value: "https://webhook.lobstermoltys.com"
       - key: GROQ_API_KEY
         sync: false
       - key: OPENAI_API_KEY
