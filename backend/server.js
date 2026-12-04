@@ -1,5 +1,5 @@
 /** Version marker - bump to verify new code is deployed */
-const BACKEND_VERSION = '2026-12-04-briefing-full-prompt-pack';
+const BACKEND_VERSION = '2026-12-04-briefing-dedupe-mailboxes';
 
 /** Effective cloud briefing Graph caps (safe to expose on /health — not secrets). */
 function getCloudBriefingCaps() {
@@ -407,34 +407,74 @@ function buildBalancedBriefingContext(channelData, opts = {}) {
     .map((e) => String(e || '').toLowerCase().trim())
     .filter(Boolean);
 
-  const mailboxUsers = [];
-  const mailboxBuckets = []; // { company, label, key, isCeo, messages }
+  // Companies often share one Azure tenant + the same monitor-all byUser list is attached to each
+  // company row — without dedupe that triples digests (e.g. 239 unique → ~900 rows).
+  const bucketByKey = new Map();
   for (const c of channelData.companies || []) {
+    const companyName = c.company || c.name || c.companyId;
     for (const u of c.channels?.email?.byUser || []) {
       const label = u.user || u.userPrincipalName || u.userEmail || 'unknown';
-      const key = String(u.userPrincipalName || u.userEmail || label).toLowerCase();
-      mailboxUsers.push(label);
+      const key = String(u.userPrincipalName || u.userEmail || label).toLowerCase().trim();
+      if (!key) continue;
       const isCeo = ceoEmailsLower.some((e) => key.includes(e) || e.includes(key));
       const msgs = (u.messages || []).map((m) => compactBriefingMail(m, ceoEmailsLower, { slim: !isCeo }));
-      msgs.sort((a, b) => {
-        if (!isCeo) {
-          if (a.ceoCopied !== b.ceoCopied) return a.ceoCopied ? 1 : -1;
+      if (bucketByKey.has(key)) {
+        const existing = bucketByKey.get(key);
+        if (companyName && !existing.companies.includes(companyName)) existing.companies.push(companyName);
+        const seen = new Set(
+          (existing.messages || []).map((m) => `${m.f || m.from}|${m.s || m.subject}|${m.r || m.received}`)
+        );
+        for (const m of msgs) {
+          const mk = `${m.f || m.from}|${m.s || m.subject}|${m.r || m.received}`;
+          if (!seen.has(mk)) {
+            existing.messages.push(m);
+            seen.add(mk);
+          }
         }
-        return new Date(b.r || b.received || 0) - new Date(a.r || a.received || 0);
-      });
-      mailboxBuckets.push({ company: c.company || c.name || c.companyId, label, key, isCeo, messages: msgs });
+        if (isCeo) existing.isCeo = true;
+      } else {
+        bucketByKey.set(key, {
+          company: companyName,
+          companies: companyName ? [companyName] : [],
+          label,
+          key,
+          isCeo,
+          messages: msgs,
+        });
+      }
     }
   }
-  const uniqueMailboxes = [...new Set(mailboxUsers)];
+  const mailboxBuckets = [...bucketByKey.values()].map((b) => {
+    b.messages.sort((a, bmsg) => {
+      if (!b.isCeo) {
+        if (a.ceoCopied !== bmsg.ceoCopied) return a.ceoCopied ? 1 : -1;
+      }
+      return new Date(bmsg.r || bmsg.received || 0) - new Date(a.r || a.received || 0);
+    });
+    return b;
+  });
+  const uniqueMailboxes = mailboxBuckets.map((b) => b.label);
 
   const teamsMsgs = [];
+  const seenTeams = new Set();
   const calendarEvents = [];
+  const seenCal = new Set();
   let calendarUsersScanned = 0;
+  const seenCalUsers = new Set();
   for (const c of channelData.companies || []) {
-    calendarUsersScanned += Number(c.channels?.calendar?.calendarUsersScanned || 0) || 0;
+    const calScan = Number(c.channels?.calendar?.calendarUsersScanned || 0) || 0;
+    // Prefer max across companies (same tenant rescanned) rather than summing duplicates.
+    if (calScan > calendarUsersScanned) calendarUsersScanned = calScan;
+    for (const u of c.channels?.calendar?.sourceUsers || []) {
+      const uk = String(u || '').toLowerCase();
+      if (uk) seenCalUsers.add(uk);
+    }
     for (const m of c.channels?.teams?.recentMessages || []) {
       const preview = (m.preview || m.bodyPreview || m.text || m.body || '').toString().replace(/\s+/g, ' ').trim();
       if (!preview && !m.subject) continue;
+      const tKey = `${m.team}|${m.channel}|${m.from || m.fromName}|${m.created}|${preview.slice(0, 40)}`;
+      if (seenTeams.has(tKey)) continue;
+      seenTeams.add(tKey);
       teamsMsgs.push({
         co: c.company || c.name,
         team: m.team,
@@ -450,7 +490,6 @@ function buildBalancedBriefingContext(channelData, opts = {}) {
       ...(c.channels?.calendar?.upcoming || []).map((e) => ({ ...e, when: e.when || 'upcoming' })),
       ...(c.channels?.calendar?.events || []).map((e) => ({ ...e, when: e.when || 'upcoming' })),
     ];
-    const seenCal = new Set();
     for (const e of calItems) {
       const dedupeKey = `${String(e.subject || '').toLowerCase()}|${e.start || ''}|${e.end || ''}`;
       if (seenCal.has(dedupeKey)) continue;
@@ -468,15 +507,20 @@ function buildBalancedBriefingContext(channelData, opts = {}) {
       });
     }
   }
+  if (seenCalUsers.size > calendarUsersScanned) calendarUsersScanned = seenCalUsers.size;
 
   const ceoBuckets = mailboxBuckets.filter((b) => b.isCeo);
   const otherBuckets = mailboxBuckets.filter((b) => !b.isCeo);
 
-  // Global not-copied pool from the FULL scan (not only mailboxes that later fit in detail).
+  // Global not-copied pool from the FULL unique-mailbox scan.
   const notCopiedHighlights = [];
+  const seenNotCopied = new Set();
   for (const b of otherBuckets) {
     for (const m of b.messages) {
       if (m.ceoCopied !== false) continue;
+      const nk = `${String(m.s || m.subject || '').toLowerCase()}|${String(m.f || m.from || '').toLowerCase()}|${m.r || m.received || ''}`;
+      if (seenNotCopied.has(nk)) continue;
+      seenNotCopied.add(nk);
       notCopiedHighlights.push({
         co: b.company,
         mb: b.label,
@@ -1631,6 +1675,13 @@ async function fetchAllChannelDataForContext(employeeNameOrNames = null, options
           })()
         : null;
 
+      // Shared monitor-all Graph pull — attach the full byUser list once. Re-attaching it to every
+      // company row tripled briefing digests (same UPNs under Othain/OthainSoft/JTP).
+      const firstMonitorAllIdx = toFetch.findIndex((c) => {
+        const e = c.channels?.email;
+        return e?.enabled && (e.provider || 'outlook').toLowerCase() === 'outlook' && e.monitorAllUserMailboxes === true;
+      });
+
       // For enterprise-wide (monitorAll): fetch email; when employee-specific, fetch CEO's Teams+Calendar. Gmail/IMAP: per-company fetch.
       const companyPromises = toFetch.map(async (company, idx) => {
         const ch = company.channels || {};
@@ -1644,7 +1695,14 @@ async function fetchAllChannelDataForContext(employeeNameOrNames = null, options
             email = await fetchMailViaImap(ch.email, { messagesPerFolder: imapLimit, receivedSince });
           } else if (creds?.azureAppId) {
             if (emailPromise) {
-              email = await emailPromise;
+              if (idx === firstMonitorAllIdx) {
+                email = await emailPromise;
+              } else if (ch.email?.monitorAllUserMailboxes) {
+                email = { byUser: [], sharedMonitorAll: true };
+              } else {
+                const mailbox = ch.email?.userPrincipalName || userEmail;
+                email = await fetchMailData(creds.tenantId, creds.azureAppId, creds.clientSecret, mailbox).catch((e) => ({ error: e.message }));
+              }
             } else {
               const mailbox = ch.email?.userPrincipalName || userEmail;
               email = await fetchMailData(creds.tenantId, creds.azureAppId, creds.clientSecret, mailbox).catch((e) => ({ error: e.message }));
