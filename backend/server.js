@@ -2901,7 +2901,7 @@ app.get('/api/test/email-briefing', async (req, res) => {
   }
 });
 
-// ----- Chanakya: Meeting prep — brief before calls (attendees, agenda, talking points); send via email + WhatsApp (on-demand + automatic) -----
+// ----- Chanakya: Meeting prep — topic, attendees, prepare/aware; email + WhatsApp (+ voice on automatic 15-min send) -----
 const MEETING_PREP_SYSTEM_PROMPT = `You are Chanakya, a CEO meeting-prep assistant. You receive calendar facts PLUS related email snippets for each meeting.
 
 For EACH meeting produce a scannable markdown brief with ALL of these sections (never skip a section):
@@ -9247,7 +9247,7 @@ function startMonitoring(boundPort) {
 
   console.log(`📅 Chanakya schedule: morning ${String(morning.hour).padStart(2, '0')}:${String(morning.minute).padStart(2, '0')}, evening ${String(evening.hour).padStart(2, '0')}:${String(evening.minute).padStart(2, '0')} (${frequency}); outside that → meeting prep + urgent only`);
 
-  // Chanakya meeting prep (automatic): send prep 15 minutes before each meeting (email + WhatsApp)
+  // Chanakya meeting prep (automatic): send prep 15 minutes before each meeting (email + WhatsApp + voice)
   const meetingPrepEnabled = cfg?.briefings?.meetingPrepEnabled === true;
   if (meetingPrepEnabled) {
     cron.schedule('* * * * *', async () => {
