@@ -1,5 +1,5 @@
 /** Version marker - bump to verify new code is deployed */
-const BACKEND_VERSION = '2026-12-04-briefing-delta-not-roster';
+const BACKEND_VERSION = '2026-12-04-briefing-delta-plus-open';
 
 /** Effective cloud briefing Graph caps (safe to expose on /health — not secrets). */
 function getCloudBriefingCaps() {
@@ -109,7 +109,7 @@ const HENRY_PRICE_MONITOR_PATH = path.join(DATA_DIR, 'henry-price-monitor.json')
 const HENRY_RESTAURANT_ALERTS_PATH = path.join(DATA_DIR, 'henry-restaurant-alerts.json');
 const BEER_MULE_STATE_PATH = path.join(DATA_DIR, 'beer-mule-state.json');
 
-/** What the last brief already covered — used so the next brief leads with NEW items only. Full mailbox scan still runs every time. */
+/** Prior brief memory: full scan every time; next brief leads with NEW + still-open items. */
 function briefingItemKey(item = {}) {
   const type = String(item.type || 'mail').toLowerCase();
   const subject = String(item.s || item.subject || '').toLowerCase().replace(/\s+/g, ' ').trim().slice(0, 120);
@@ -123,11 +123,14 @@ function loadBriefingMemory() {
     if (!fs.existsSync(BRIEFING_MEMORY_PATH)) return null;
     const raw = JSON.parse(fs.readFileSync(BRIEFING_MEMORY_PATH, 'utf8'));
     const coveredKeys = [...new Set((raw?.coveredKeys || []).map((k) => String(k || '').toLowerCase().trim()).filter(Boolean))];
+    const openConcernKeys = [...new Set((raw?.openConcernKeys || []).map((k) => String(k || '').toLowerCase().trim()).filter(Boolean))];
     return {
       lastBriefingAt: raw?.lastBriefingAt || null,
       updatedAt: raw?.updatedAt || null,
       coveredKeys,
+      openConcernKeys,
       coveredCount: coveredKeys.length,
+      openConcernCount: openConcernKeys.length,
       lastScope: raw?.lastScope || null,
     };
   } catch (e) {
@@ -136,23 +139,25 @@ function loadBriefingMemory() {
   }
 }
 
-function saveBriefingMemory({ coveredKeys = [], lastScope = null, lastBriefingAt = null } = {}) {
+function saveBriefingMemory({ coveredKeys = [], openConcernKeys = [], lastScope = null, lastBriefingAt = null } = {}) {
   try {
     const prev = loadBriefingMemory();
-    const merged = [...new Set([
+    const mergedCovered = [...new Set([
       ...coveredKeys.map((k) => String(k || '').toLowerCase().trim()).filter(Boolean),
-      // Keep a rolling window of prior keys so multi-day repeats stay suppressed
       ...((prev?.coveredKeys || []).slice(0, 400)),
     ])].slice(0, 800);
+    // Open concerns = current concern keys from this brief (replace, don't forever-grow resolved ones).
+    const open = [...new Set(openConcernKeys.map((k) => String(k || '').toLowerCase().trim()).filter(Boolean))].slice(0, 300);
     const payload = {
-      version: 2,
+      version: 3,
       updatedAt: new Date().toISOString(),
       lastBriefingAt: lastBriefingAt || new Date().toISOString(),
-      coveredKeys: merged,
+      coveredKeys: mergedCovered,
+      openConcernKeys: open,
       lastScope: lastScope || prev?.lastScope || null,
     };
     fs.writeFileSync(BRIEFING_MEMORY_PATH, JSON.stringify(payload, null, 2), 'utf8');
-    console.log(`💾 Briefing memory saved: ${merged.length} covered keys (delta briefs will skip repeats)`);
+    console.log(`💾 Briefing memory saved: ${mergedCovered.length} covered keys, ${open.length} open concerns`);
     return payload;
   } catch (e) {
     console.warn('Briefing memory save failed:', e.message);
@@ -591,36 +596,43 @@ function buildBalancedBriefingContext(channelData, opts = {}) {
   }
   notCopiedHighlights.sort((a, b) => new Date(b.r || 0) - new Date(a.r || 0));
 
-  // Delta vs prior brief: still SCAN everything; mark what was already covered so the model leads with NEW.
+  // Delta vs prior brief: full SCAN every time. Tag NEW vs STILL OPEN (previously flagged, still present).
+  const previousOpen = new Set(
+    (opts.previousOpenConcernKeys || []).map((k) => String(k || '').toLowerCase().trim()).filter(Boolean)
+  );
   const annotateDelta = (item, type) => {
     const key = briefingItemKey({ ...item, type });
     const alreadyBriefed = previousCovered.has(key);
-    return { ...item, alreadyBriefed, _key: key };
+    const stillOpen = alreadyBriefed && (previousOpen.has(key) || type === 'mail');
+    const status = !alreadyBriefed ? 'new' : (stillOpen ? 'stillOpen' : 'repeat');
+    return { ...item, alreadyBriefed, stillOpen: status === 'stillOpen', status, _key: key };
   };
   const notCopiedAnnotated = notCopiedHighlights.map((h) => annotateDelta(h, 'mail'));
-  const notCopiedNew = notCopiedAnnotated.filter((h) => !h.alreadyBriefed);
-  const notCopiedOld = notCopiedAnnotated.filter((h) => h.alreadyBriefed);
-  const notCopiedOrdered = [...notCopiedNew, ...notCopiedOld];
+  const notCopiedNew = notCopiedAnnotated.filter((h) => h.status === 'new');
+  const notCopiedStillOpen = notCopiedAnnotated.filter((h) => h.status === 'stillOpen');
+  const notCopiedRepeat = notCopiedAnnotated.filter((h) => h.status === 'repeat');
+  const notCopiedOrdered = [...notCopiedNew, ...notCopiedStillOpen, ...notCopiedRepeat];
 
   const teamsAnnotated = teamsMsgs.map((t) => annotateDelta({ ...t, s: t.p, f: t.from }, 'teams'));
   const teamsOrdered = [
-    ...teamsAnnotated.filter((t) => !t.alreadyBriefed),
-    ...teamsAnnotated.filter((t) => t.alreadyBriefed),
+    ...teamsAnnotated.filter((t) => t.status === 'new'),
+    ...teamsAnnotated.filter((t) => t.status === 'stillOpen'),
+    ...teamsAnnotated.filter((t) => t.status === 'repeat'),
   ];
   const calAnnotated = calendarEvents.map((e) => annotateDelta({ ...e, s: e.s, f: e.org }, 'cal'));
   const calOrdered = [
-    ...calAnnotated.filter((e) => e.when === 'today' && !e.alreadyBriefed),
-    ...calAnnotated.filter((e) => e.when === 'today' && e.alreadyBriefed),
-    ...calAnnotated.filter((e) => e.when !== 'today' && !e.alreadyBriefed),
-    ...calAnnotated.filter((e) => e.when !== 'today' && e.alreadyBriefed),
+    ...calAnnotated.filter((e) => e.when === 'today' && e.status === 'new'),
+    ...calAnnotated.filter((e) => e.when === 'today' && e.status !== 'new'),
+    ...calAnnotated.filter((e) => e.when !== 'today' && e.status === 'new'),
+    ...calAnnotated.filter((e) => e.when !== 'today' && e.status !== 'new'),
   ];
 
   const rosterLine = `[BRIEFING SCOPE]
 mailboxesScanned=${uniqueMailboxes.length} (FULL Graph pull every run). employeeMailboxes=${otherBuckets.length}.
-notCopiedInScan=${notCopiedHighlights.length} (newSinceLastBrief=${notCopiedNew.length}, alreadyBriefed=${notCopiedOld.length}).
+notCopiedInScan=${notCopiedHighlights.length} (new=${notCopiedNew.length}, stillOpenUnaddressed=${notCopiedStillOpen.length}, repeatNoise=${notCopiedRepeat.length}).
 teamsInScan=${teamsMsgs.length}. calendarInScan=${calendarEvents.length}${calendarUsersScanned ? ` (from ~${calendarUsersScanned} employee calendars)` : ''}.
 lastBriefingAt=${lastBriefingAt || 'none'}.
-DELTA RULE: Lead with items where alreadyBriefed=false (not covered in the previous brief). Do NOT rehash alreadyBriefed=true items unless status clearly changed. Still scan/consider the full company — this is content delta, not a smaller mailbox set.
+DELTA RULE: (1) Lead with status=new. (2) Then include status=stillOpen — previously briefed concerns that are STILL present / unaddressed. (3) Skip status=repeat noise. Full company is still scanned; this only shapes what you write.
 IMPORTANT: mailboxesScanned is the real coverage. If employeeDigests has fewer rows, that is prompt packing — still use notCopiedHighlights (drawn from the FULL scan).`;
 
   let remaining = Math.max(12000, ctxLimit - rosterLine.length - 600);
@@ -700,7 +712,7 @@ IMPORTANT: mailboxesScanned is the real coverage. If employeeDigests has fewer r
     employeeDigestsInPrompt: digestPack.items.length,
     notCopiedInScan: notCopiedHighlights.length,
     notCopiedNewInScan: notCopiedNew.length,
-    notCopiedAlreadyBriefedInScan: notCopiedOld.length,
+    notCopiedStillOpenInScan: notCopiedStillOpen.length,
     notCopiedHighlightsInPrompt: highlightPack.items.length,
     teamsInScan: teamsMsgs.length,
     teamsInPrompt: teamsPack.items.length,
@@ -709,8 +721,8 @@ IMPORTANT: mailboxesScanned is the real coverage. If employeeDigests has fewer r
     lastBriefingAt: lastBriefingAt || null,
     coverageNote:
       digestPack.items.length < otherBuckets.length
-        ? `Prompt includes ${digestPack.items.length}/${otherBuckets.length} employee digests; notCopiedHighlights still sample the FULL scan (${notCopiedHighlights.length} not-copied, ${notCopiedNew.length} new vs last brief).`
-        : `Full Graph scan of ${otherBuckets.length} employee mailboxes. Lead with alreadyBriefed=false items (${notCopiedNew.length} new not-copied).`,
+        ? `Prompt includes ${digestPack.items.length}/${otherBuckets.length} digests; highlights sample FULL scan (${notCopiedNew.length} new, ${notCopiedStillOpen.length} still-open).`
+        : `Full Graph scan of ${otherBuckets.length} employee mailboxes. Write NEW (${notCopiedNew.length}) then STILL-OPEN unaddressed (${notCopiedStillOpen.length}).`,
     notCopiedHighlights: highlightPack.items,
     employeeDigests: digestPack.items,
     ceoMailboxes: packedCeo,
@@ -723,6 +735,8 @@ IMPORTANT: mailboxesScanned is the real coverage. If employeeDigests has fewer r
     ...teamsPack.items.map((t) => briefingItemKey({ ...t, s: t.p, f: t.from, type: 'teams' })),
     ...calPack.items.map((e) => briefingItemKey({ ...e, s: e.s, f: e.org, type: 'cal' })),
   ];
+  // Open concerns for next run: not-copied highlights shown this brief. Drop off when they leave a future scan.
+  const openConcernKeysThisPack = highlightPack.items.map((h) => briefingItemKey({ ...h, type: 'mail' }));
 
   let jsonStr = JSON.stringify(payload);
   // Trim highlights first if over limit, then digests (never drop coverageNote / counts).
@@ -752,7 +766,7 @@ IMPORTANT: mailboxesScanned is the real coverage. If employeeDigests has fewer r
   console.log(
     `📊 Briefing context pack: scanned ${uniqueMailboxes.length} mailboxes, ` +
     `digests ${payload.employeeDigestsInPrompt}/${otherBuckets.length}, ` +
-    `notCopied ${payload.notCopiedHighlightsInPrompt}/${notCopiedHighlights.length} (${notCopiedNew.length} new), ` +
+    `notCopied ${payload.notCopiedHighlightsInPrompt}/${notCopiedHighlights.length} (${notCopiedNew.length} new, ${notCopiedStillOpen.length} still-open), ` +
     `CEO rows ${packedCeo.length}, teams ${payload.teamsInPrompt}, calendar ${payload.calendarInPrompt}, ` +
     `${contextStr.length} chars`
   );
@@ -764,11 +778,15 @@ IMPORTANT: mailboxesScanned is the real coverage. If employeeDigests has fewer r
     packedEmployeeMailboxes: payload.employeeDigestsInPrompt,
     notCopiedTotal: notCopiedHighlights.length,
     notCopiedNew: notCopiedNew.length,
+    notCopiedStillOpen: notCopiedStillOpen.length,
     coveredKeysThisPack,
+    openConcernKeysThisPack,
     lastScope: {
       mailboxesScanned: uniqueMailboxes.length,
       employeeMailboxes: otherBuckets.length,
       notCopied: notCopiedHighlights.length,
+      notCopiedNew: notCopiedNew.length,
+      notCopiedStillOpen: notCopiedStillOpen.length,
     },
   };
 }
@@ -821,18 +839,20 @@ async function generateLiveBriefingHtml(mode, opts = {}) {
         ctxLimit,
         ceoEmails,
         previousCoveredKeys: memory?.coveredKeys || [],
+        previousOpenConcernKeys: memory?.openConcernKeys || [],
         lastBriefingAt: memory?.lastBriefingAt || null,
       });
       contextStr = packed.contextStr;
       // Stash for save after a successful HTML brief
       generateLiveBriefingHtml._lastPackMeta = {
         coveredKeysThisPack: packed.coveredKeysThisPack || [],
+        openConcernKeysThisPack: packed.openConcernKeysThisPack || [],
         lastScope: packed.lastScope || null,
       };
       const uniqueMailboxes = packed.uniqueMailboxes;
       const totalMessages = packed.totalMessages;
       const totalTeams = packed.totalTeams;
-      console.log(`Live briefing: using channel data for ${channelData.companies.length} company/companies (${contextStr.length} chars) — ${uniqueMailboxes.length} mailboxes, ${totalMessages} emails, ${totalTeams} Teams messages, ${packed.packedEmployeeMailboxes} employee mailboxes in prompt, ${packed.notCopiedTotal} not-copied (${packed.notCopiedNew || 0} new vs last brief)`);
+      console.log(`Live briefing: using channel data for ${channelData.companies.length} company/companies (${contextStr.length} chars) — ${uniqueMailboxes.length} mailboxes, ${totalMessages} emails, ${totalTeams} Teams messages, ${packed.packedEmployeeMailboxes} employee mailboxes in prompt, ${packed.notCopiedTotal} not-copied (${packed.notCopiedNew || 0} new, ${packed.notCopiedStillOpen || 0} still-open)`);
       if (totalMessages === 0 && totalTeams === 0) {
         contextStr = `[The following JSON is the live fetch result. It has ZERO emails and ZERO Teams messages. Tell the CEO: "Live data was fetched from your configured channels but no emails or Teams messages were returned. This may be due to permissions, date range, or the mailboxes being empty. Check Azure app permissions (Mail.Read, etc.) and admin consent."]\n\n` + contextStr;
       }
@@ -847,18 +867,20 @@ async function generateLiveBriefingHtml(mode, opts = {}) {
     }
     const companyWideFocus = `CRITICAL: This is a COMPANY-WIDE briefing across employee mailboxes (monitorAllUserMailboxes), Teams channels, and employee calendars — not a CEO-inbox-only digest.
 JSON fields:
-- mailboxesScanned / employeeMailboxesScanned = real Graph coverage (FULL scan every run)
-- notCopiedHighlights[] = CEO-not-copied threads (alreadyBriefed=true means covered in a prior brief)
+- mailboxesScanned = FULL Graph coverage every run
+- notCopiedHighlights[] have status: new | stillOpen | repeat
 - employeeDigests[] / ceoMailboxes[] / teams[] / calendar[] = supporting detail
-DELTA BRIEF: Prioritize alreadyBriefed=false. Do not repeat the previous brief. Only mention alreadyBriefed=true items if there is a clear status change. If almost everything is alreadyBriefed, say so briefly and focus on any net-new risk.
+DELTA BRIEF structure (required sections):
+1) NEW — status=new (not in prior brief)
+2) STILL OPEN / UNADDRESSED — status=stillOpen (flagged before, still present in data; need follow-up)
+3) Meetings / decisions / awareness as needed
+Do NOT rewrite the entire previous brief. Skip status=repeat noise. If there are no new items, say so and focus on still-open unaddressed items.
 State scope as mailboxesScanned. Messages include BOTH read and unread.
-REQUIRED — Not-copied NEW items first (risk, attrition, payroll, client, blocked work, negative tone).
-REQUIRED — Meetings employees are in today/near-term; Teams when present.
 If notCopiedHighlights is empty AND employeeDigests is empty, say company-wide visibility failed; do not invent threads.`;
-    const noHallucination = `STRICT: Only mention people, email addresses, subjects, and message content that appear EXACTLY in the JSON data below. Field shortcuts: s=subject, f=from, p=preview, mb=mailbox, nc=notCopiedCount. Do NOT invent names/emails/threads. Sentiment must be grounded in wording in the data.`;
+    const noHallucination = `STRICT: Only mention people, email addresses, subjects, and message content that appear EXACTLY in the JSON data below. Field shortcuts: s=subject, f=from, p=preview, mb=mailbox, nc=notCopiedCount, status=new|stillOpen|repeat. Do NOT invent names/emails/threads. Sentiment must be grounded in wording in the data.`;
     const instruction = isMorning
-      ? `Using the live data below (recent emails, Teams, and employee calendars across monitored mailboxes), produce a concise START-OF-DAY briefing for the CEO. ${noHallucination} ${companyWideFocus} Lead with NEW concerns and not-copied items, then meetings, then decisions. Output valid HTML only (no markdown): use <h3>, <ul>, <li>, <p>, <strong>. Keep it scannable and actionable.`
-      : `Using the live data below (emails, Teams, and employee calendars across monitored mailboxes), produce a concise END-OF-DAY summary for the CEO. ${noHallucination} ${companyWideFocus} Lead with NEW concerns and not-copied items, then meetings, then follow-ups. Output valid HTML only (no markdown): use <h3>, <ul>, <li>, <p>, <strong>. Keep it scannable.`;
+      ? `Using the live data below (recent emails, Teams, and employee calendars across monitored mailboxes), produce a concise START-OF-DAY briefing for the CEO. ${noHallucination} ${companyWideFocus} Lead with NEW, then STILL OPEN/unaddressed, then meetings/decisions. Output valid HTML only (no markdown): use <h3>, <ul>, <li>, <p>, <strong>. Keep it scannable and actionable.`
+      : `Using the live data below (emails, Teams, and employee calendars across monitored mailboxes), produce a concise END-OF-DAY summary for the CEO. ${noHallucination} ${companyWideFocus} Lead with NEW, then STILL OPEN/unaddressed, then follow-ups. Output valid HTML only (no markdown): use <h3>, <ul>, <li>, <p>, <strong>. Keep it scannable.`;
     let response = await askAI(instruction, contextStr);
     let raw = (response || '').trim();
     let html = raw.replace(/^```html?\s*/i, '').replace(/\s*```\s*$/i, '').trim();
@@ -878,11 +900,12 @@ If notCopiedHighlights is empty AND employeeDigests is empty, say company-wide v
         return null;
       }
     }
-    // Remember what this brief covered so the next run can lead with NEW items (full scan still happens).
+    // Remember covered + open concerns so next run can do NEW + STILL OPEN (full scan still happens).
     const packMeta = generateLiveBriefingHtml._lastPackMeta;
-    if (packMeta?.coveredKeysThisPack?.length) {
+    if (packMeta?.coveredKeysThisPack?.length || packMeta?.openConcernKeysThisPack?.length) {
       saveBriefingMemory({
-        coveredKeys: packMeta.coveredKeysThisPack,
+        coveredKeys: packMeta.coveredKeysThisPack || [],
+        openConcernKeys: packMeta.openConcernKeysThisPack || [],
         lastScope: packMeta.lastScope,
         lastBriefingAt: new Date().toISOString(),
       });
@@ -3051,7 +3074,13 @@ app.get('/health', (req, res) => {
     briefingMemory: (() => {
       const m = loadBriefingMemory();
       return m
-        ? { coveredCount: m.coveredCount, lastBriefingAt: m.lastBriefingAt, updatedAt: m.updatedAt, lastScope: m.lastScope || null }
+        ? {
+            coveredCount: m.coveredCount,
+            openConcernCount: m.openConcernCount,
+            lastBriefingAt: m.lastBriefingAt,
+            updatedAt: m.updatedAt,
+            lastScope: m.lastScope || null,
+          }
         : null;
     })(),
     channelCache: {
