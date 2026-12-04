@@ -35,6 +35,7 @@ class ClaudeService {
 
       const systemPrompt = this.getAGISystemPrompt();
 
+      // Claude Sonnet 4 retired 2026-06-15; Sonnet 5.5 rejects temperature/top_p/top_k.
       const response = await this.client.messages.create({
         model: process.env.ANTHROPIC_MODEL || 'claude-sonnet-5-5',
         max_tokens: 16384,
@@ -48,7 +49,7 @@ class ClaudeService {
               : query,
           },
         ],
-      });
+      } as never);
 
       const blocks = Array.isArray(response.content) ? response.content : [];
       const text = blocks

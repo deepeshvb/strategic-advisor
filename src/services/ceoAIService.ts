@@ -323,8 +323,10 @@ export async function generateCEOResponse(
         'anthropic-dangerous-direct-browser-access': 'true', // Required for browser requests
       },
       body: JSON.stringify({
+        // Claude Sonnet 4 retired 2026-06-15; Sonnet 5.5 rejects temperature/top_p/top_k.
         model: 'claude-sonnet-5-5',
-        max_tokens: 4000,
+        max_tokens: 16000,
+        output_config: { effort: 'medium' },
         system: CEO_SYSTEM_PROMPT,
         messages: [
           {
@@ -347,7 +349,7 @@ export async function generateCEOResponse(
     const message = await response.json();
     console.log('📦 Full API response structure:', JSON.stringify(message, null, 2));
 
-    // Safe content extraction with proper error handling
+    // Safe content extraction — Sonnet 5.5 may return thinking blocks before text.
     let responseContent = '';
     let debugInfo = '';
     
@@ -367,22 +369,23 @@ export async function generateCEOResponse(
     debugInfo += `- message.content length: ${message.content?.length || 0}\n`;
     
     if (message.content && Array.isArray(message.content) && message.content.length > 0) {
-      const firstContent = message.content[0];
-      console.log('  - firstContent type:', firstContent?.type);
-      console.log('  - firstContent has text:', !!firstContent?.text);
+      const textBlocks = message.content.filter(
+        (block: { type?: string; text?: string }) =>
+          block?.type === 'text' && typeof block.text === 'string' && block.text.trim()
+      );
+      const joinedText = textBlocks.map((block: { text: string }) => block.text).join('\n').trim();
+      console.log('  - text block count:', textBlocks.length);
+      debugInfo += `- text block count: ${textBlocks.length}\n`;
       
-      debugInfo += `- firstContent type: ${firstContent?.type}\n`;
-      debugInfo += `- firstContent has text: ${!!firstContent?.text}\n`;
-      
-      if (firstContent && firstContent.type === 'text' && firstContent.text) {
-        responseContent = firstContent.text;
+      if (joinedText) {
+        responseContent = joinedText;
         console.log('✅ Successfully extracted response text');
         debugInfo += `- ✅ Text extracted successfully!\n`;
       } else {
-        console.warn('⚠️ Content exists but not in expected format');
-        console.warn('  firstContent:', JSON.stringify(firstContent));
-        debugInfo += `- ⚠️ Content format unexpected\n`;
-        debugInfo += `- firstContent: ${JSON.stringify(firstContent, null, 2)}\n`;
+        console.warn('⚠️ Content exists but no text blocks found');
+        console.warn('  content:', JSON.stringify(message.content));
+        debugInfo += `- ⚠️ No text blocks in content\n`;
+        debugInfo += `- content: ${JSON.stringify(message.content, null, 2)}\n`;
         responseContent = `No response - Content format issue.\n${debugInfo}`;
       }
     } else {

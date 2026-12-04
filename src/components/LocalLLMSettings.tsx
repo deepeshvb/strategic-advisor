@@ -356,7 +356,7 @@ export default function LocalLLMSettings() {
                   </div>
                   <div className="bg-slate-700/30 border border-slate-600/50 rounded px-2 py-1">
                     <p className="text-blue-400 font-medium">☁️ General Queries</p>
-                    <p className="text-blue-300">Claude Sonnet 4.5</p>
+                    <p className="text-blue-300">Claude Sonnet 5.5</p>
                     <p className="text-blue-200 text-[10px]">Anthropic Cloud</p>
                   </div>
                 </div>

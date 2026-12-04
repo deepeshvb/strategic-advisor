@@ -3879,6 +3879,9 @@ app.post('/api/config', express.json(), (req, res) => {
         incoming.travelAgent.resyPassword = cfg.travelAgent.resyPassword || '';
       }
     }
+    if (incoming.llm) {
+      incoming.llm.cloudModel = resolveCloudModel(incoming.llm.cloudModel);
+    }
     fs.writeFileSync(CONFIG_PATH, JSON.stringify(incoming, null, 2), 'utf8');
     console.log('📝 Configuration saved to', CONFIG_PATH);
     res.json({ success: true, message: 'Configuration saved. Admin email will be used for briefings.' });
