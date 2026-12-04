@@ -123,6 +123,13 @@ interface Config {
     intervalMinutes: number;
     alertWhatsApp: boolean;
     autoRemediate: boolean;
+    improvementEnabled?: boolean;
+    improvementIntervalHours?: number;
+    improvementUseOrgData?: boolean;
+    improvementUseWebResearch?: boolean;
+    improvementAutoApplyConfig?: boolean;
+    improvementAlertWhatsApp?: boolean;
+    improvementAlertEmail?: boolean;
   };
   notion?: {
     enabled?: boolean;
@@ -1671,6 +1678,7 @@ export const ConfigDashboard: React.FC = () => {
   const [sendingWeeklyReview, setSendingWeeklyReview] = useState(false);
   const [weeklyReviewResult, setWeeklyReviewResult] = useState<{ success?: boolean; message?: string; email?: boolean; whatsapp?: boolean; error?: string } | null>(null);
   const [cosRunning, setCosRunning] = useState(false);
+  const [cosImproveRunning, setCosImproveRunning] = useState(false);
   const [cosReport, setCosReport] = useState<{
     overall?: string;
     at?: string;
@@ -1678,7 +1686,40 @@ export const ConfigDashboard: React.FC = () => {
     remediationsApplied?: Array<{ code: string; ok: boolean; detail: string }>;
     openIssues?: unknown[];
   } | null>(null);
-  const [cosStatus, setCosStatus] = useState<{ lastRunAt?: string | null; lastReport?: { overall?: string; issueCount?: number } | null } | null>(null);
+  const [cosStatus, setCosStatus] = useState<{
+    lastRunAt?: string | null;
+    lastReport?: { overall?: string; issueCount?: number } | null;
+    improvements?: {
+      lastRunAt?: string | null;
+      openCount?: number;
+      proposals?: Array<{
+        id: string;
+        agentId: string;
+        title: string;
+        rationale?: string;
+        priority?: string;
+        actionType?: string;
+        source?: string;
+        status?: string;
+      }>;
+    } | null;
+  } | null>(null);
+  const [cosImproveResult, setCosImproveResult] = useState<{
+    at?: string;
+    openCount?: number;
+    usedWeb?: boolean;
+    applied?: Array<{ title: string }>;
+    proposals?: Array<{
+      id: string;
+      agentId: string;
+      title: string;
+      rationale?: string;
+      priority?: string;
+      actionType?: string;
+      source?: string;
+      status?: string;
+    }>;
+  } | null>(null);
   const [henryHasPaymentMethod, setHenryHasPaymentMethod] = useState(false);
   const [henryPmIdInput, setHenryPmIdInput] = useState('');
   const [henryPmSaving, setHenryPmSaving] = useState(false);
@@ -1719,7 +1760,13 @@ export const ConfigDashboard: React.FC = () => {
       fetch('/api/chief-of-staff/status')
         .then((r) => r.json())
         .then((d) => {
-          if (d?.success) setCosStatus({ lastRunAt: d.lastRunAt, lastReport: d.lastReport });
+          if (d?.success) {
+            setCosStatus({
+              lastRunAt: d.lastRunAt,
+              lastReport: d.lastReport,
+              improvements: d.improvements || null,
+            });
+          }
         })
         .catch(() => setCosStatus(null));
     }
@@ -1798,7 +1845,19 @@ export const ConfigDashboard: React.FC = () => {
       },
       starkNavigator: { enabled: false, criteria: '', symbolsToMonitor: '', dailyScheduleEnabled: false, dailyScheduleTime: '08:00', hotAlertEnabled: false },
       kandidly: { enabled: false },
-      chiefOfStaff: { enabled: true, intervalMinutes: 30, alertWhatsApp: true, autoRemediate: true },
+      chiefOfStaff: {
+        enabled: true,
+        intervalMinutes: 30,
+        alertWhatsApp: true,
+        autoRemediate: true,
+        improvementEnabled: true,
+        improvementIntervalHours: 24,
+        improvementUseOrgData: true,
+        improvementUseWebResearch: true,
+        improvementAutoApplyConfig: false,
+        improvementAlertWhatsApp: true,
+        improvementAlertEmail: false,
+      },
     };
     const defaultNumbers: AuthorizedNumber[] = [];
     const defaultChannels = [
@@ -2320,7 +2379,7 @@ export const ConfigDashboard: React.FC = () => {
           <div className="flex gap-1.5 overflow-x-auto rounded-xl bg-white/[0.03] p-1.5 border border-white/[0.06] flex-1 min-w-0">
             {[
               { id: 'general', label: 'General', icon: Settings, desc: 'Contact, companies, users' },
-              { id: 'chief-of-staff', label: 'Chief of Staff', icon: Shield, desc: 'Oversees all agents — health, alerts, remediations' },
+              { id: 'chief-of-staff', label: 'Chief of Staff', icon: Shield, desc: 'Health, remediations, and continuous capability improvements' },
               { id: 'strategic-advisor', label: 'Chanakya', icon: Sparkles, desc: 'Monitoring, briefings, LLM' },
               { id: 'travel-agent', label: 'Henry', icon: Plane, desc: 'Travel — trip plans, booking, payment' },
               { id: 'beer-mule', label: 'Beer Mule', icon: Beer, desc: 'Track & auto-buy limited beer releases' },
@@ -3877,7 +3936,7 @@ export const ConfigDashboard: React.FC = () => {
                 Chief of Staff
               </h2>
               <p className="text-sm text-gray-400 mb-4">
-                Oversees Chanakya, Henry, StarkNavigator, Beer Mule, Kandidly, and platform health. Alerts you on WhatsApp when something breaks, and runs safe remediations (e.g. refresh channel cache).
+                Oversees Chanakya, Henry, StarkNavigator, Beer Mule, Kandidly, and platform health. Alerts on WhatsApp when something breaks, runs safe remediations, and continuously reviews agent capabilities against org signals and public best practices.
               </p>
               <div className="space-y-4">
                 <div className="flex items-center gap-3">
@@ -3888,7 +3947,7 @@ export const ConfigDashboard: React.FC = () => {
                     onChange={(e) =>
                       setConfig({
                         ...config,
-                        chiefOfStaff: { ...(config.chiefOfStaff || { enabled: true, intervalMinutes: 30, alertWhatsApp: true, autoRemediate: true }), enabled: e.target.checked },
+                        chiefOfStaff: { ...(config.chiefOfStaff || {}), enabled: e.target.checked },
                       })
                     }
                     className="rounded border-gray-600"
@@ -3897,7 +3956,7 @@ export const ConfigDashboard: React.FC = () => {
                 </div>
                 <div className="grid md:grid-cols-3 gap-4">
                   <div>
-                    <label className="config-label">Check interval (minutes)</label>
+                    <label className="config-label">Health check interval (minutes)</label>
                     <input
                       type="number"
                       min={15}
@@ -3907,7 +3966,7 @@ export const ConfigDashboard: React.FC = () => {
                         setConfig({
                           ...config,
                           chiefOfStaff: {
-                            ...(config.chiefOfStaff || { enabled: true, intervalMinutes: 30, alertWhatsApp: true, autoRemediate: true }),
+                            ...(config.chiefOfStaff || {}),
                             intervalMinutes: Math.max(15, Math.min(120, parseInt(e.target.value, 10) || 30)),
                           },
                         })
@@ -3923,7 +3982,7 @@ export const ConfigDashboard: React.FC = () => {
                       onChange={(e) =>
                         setConfig({
                           ...config,
-                          chiefOfStaff: { ...(config.chiefOfStaff || { enabled: true, intervalMinutes: 30, alertWhatsApp: true, autoRemediate: true }), alertWhatsApp: e.target.checked },
+                          chiefOfStaff: { ...(config.chiefOfStaff || {}), alertWhatsApp: e.target.checked },
                         })
                       }
                       className="rounded border-gray-600"
@@ -3938,7 +3997,7 @@ export const ConfigDashboard: React.FC = () => {
                       onChange={(e) =>
                         setConfig({
                           ...config,
-                          chiefOfStaff: { ...(config.chiefOfStaff || { enabled: true, intervalMinutes: 30, alertWhatsApp: true, autoRemediate: true }), autoRemediate: e.target.checked },
+                          chiefOfStaff: { ...(config.chiefOfStaff || {}), autoRemediate: e.target.checked },
                         })
                       }
                       className="rounded border-gray-600"
@@ -3946,20 +4005,151 @@ export const ConfigDashboard: React.FC = () => {
                     <label htmlFor="cosRemediate" className="text-sm">Auto-remediate when safe</label>
                   </div>
                 </div>
-                <p className="text-xs text-gray-500">WhatsApp: reply <code className="text-gray-300">cos</code> for a check, or <code className="text-gray-300">cos fix</code> to force remediations. Restart backend after changing the interval so the cron updates.</p>
+                <p className="text-xs text-gray-500">WhatsApp: <code className="text-gray-300">cos</code> / <code className="text-gray-300">cos fix</code> for health; <code className="text-gray-300">cos improve</code> for capability review. Restart backend after changing intervals so cron updates.</p>
               </div>
             </section>
 
             <section className="config-card">
               <h2 className="config-heading">
                 <LayoutDashboard className="config-heading-icon" />
-                Run check now
+                Capability improvement
+              </h2>
+              <p className="text-sm text-gray-400 mb-4">
+                Periodically inventories what each agent can do, reviews org data (companies, channels, briefing memory, cache subjects), researches how similar agents are used publicly, and proposes ranked upgrades. Safe config gaps can be auto-applied; feature ideas stay as recommendations (no blind auto-coding from the web).
+              </p>
+              <div className="space-y-4">
+                <div className="flex items-center gap-3">
+                  <input
+                    type="checkbox"
+                    id="cosImproveEnabled"
+                    checked={config.chiefOfStaff?.improvementEnabled !== false}
+                    onChange={(e) =>
+                      setConfig({
+                        ...config,
+                        chiefOfStaff: { ...(config.chiefOfStaff || {}), improvementEnabled: e.target.checked },
+                      })
+                    }
+                    className="rounded border-gray-600"
+                  />
+                  <label htmlFor="cosImproveEnabled" className="text-sm font-medium">Enable continuous capability improvement</label>
+                </div>
+                <div className="grid md:grid-cols-3 gap-4">
+                  <div>
+                    <label className="config-label">Improve interval (hours)</label>
+                    <input
+                      type="number"
+                      min={6}
+                      max={168}
+                      value={config.chiefOfStaff?.improvementIntervalHours ?? 24}
+                      onChange={(e) =>
+                        setConfig({
+                          ...config,
+                          chiefOfStaff: {
+                            ...(config.chiefOfStaff || {}),
+                            improvementIntervalHours: Math.max(6, Math.min(168, parseInt(e.target.value, 10) || 24)),
+                          },
+                        })
+                      }
+                      className="config-input"
+                    />
+                  </div>
+                  <div className="flex items-end gap-3 pb-2">
+                    <input
+                      type="checkbox"
+                      id="cosImproveOrg"
+                      checked={config.chiefOfStaff?.improvementUseOrgData !== false}
+                      onChange={(e) =>
+                        setConfig({
+                          ...config,
+                          chiefOfStaff: { ...(config.chiefOfStaff || {}), improvementUseOrgData: e.target.checked },
+                        })
+                      }
+                      className="rounded border-gray-600"
+                    />
+                    <label htmlFor="cosImproveOrg" className="text-sm">Use org signals</label>
+                  </div>
+                  <div className="flex items-end gap-3 pb-2">
+                    <input
+                      type="checkbox"
+                      id="cosImproveWeb"
+                      checked={config.chiefOfStaff?.improvementUseWebResearch !== false}
+                      onChange={(e) =>
+                        setConfig({
+                          ...config,
+                          chiefOfStaff: { ...(config.chiefOfStaff || {}), improvementUseWebResearch: e.target.checked },
+                        })
+                      }
+                      className="rounded border-gray-600"
+                    />
+                    <label htmlFor="cosImproveWeb" className="text-sm">Web research (public snippets)</label>
+                  </div>
+                </div>
+                <div className="grid md:grid-cols-3 gap-4">
+                  <div className="flex items-end gap-3 pb-2">
+                    <input
+                      type="checkbox"
+                      id="cosImproveAuto"
+                      checked={config.chiefOfStaff?.improvementAutoApplyConfig === true}
+                      onChange={(e) =>
+                        setConfig({
+                          ...config,
+                          chiefOfStaff: { ...(config.chiefOfStaff || {}), improvementAutoApplyConfig: e.target.checked },
+                        })
+                      }
+                      className="rounded border-gray-600"
+                    />
+                    <label htmlFor="cosImproveAuto" className="text-sm">Auto-apply safe config upgrades</label>
+                  </div>
+                  <div className="flex items-end gap-3 pb-2">
+                    <input
+                      type="checkbox"
+                      id="cosImproveAlertWa"
+                      checked={config.chiefOfStaff?.improvementAlertWhatsApp !== false}
+                      onChange={(e) =>
+                        setConfig({
+                          ...config,
+                          chiefOfStaff: { ...(config.chiefOfStaff || {}), improvementAlertWhatsApp: e.target.checked },
+                        })
+                      }
+                      className="rounded border-gray-600"
+                    />
+                    <label htmlFor="cosImproveAlertWa" className="text-sm">WhatsApp improvement digests</label>
+                  </div>
+                  <div className="flex items-end gap-3 pb-2">
+                    <input
+                      type="checkbox"
+                      id="cosImproveAlertEmail"
+                      checked={config.chiefOfStaff?.improvementAlertEmail === true}
+                      onChange={(e) =>
+                        setConfig({
+                          ...config,
+                          chiefOfStaff: { ...(config.chiefOfStaff || {}), improvementAlertEmail: e.target.checked },
+                        })
+                      }
+                      className="rounded border-gray-600"
+                    />
+                    <label htmlFor="cosImproveAlertEmail" className="text-sm">Email improvement digests</label>
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            <section className="config-card">
+              <h2 className="config-heading">
+                <LayoutDashboard className="config-heading-icon" />
+                Run now
               </h2>
               {(cosStatus?.lastRunAt || cosStatus?.lastReport) && !cosReport && (
                 <p className="text-sm text-gray-400 mb-3">
-                  Last scheduled run: {cosStatus.lastRunAt ? new Date(cosStatus.lastRunAt).toLocaleString() : '—'}
+                  Last health run: {cosStatus.lastRunAt ? new Date(cosStatus.lastRunAt).toLocaleString() : '—'}
                   {cosStatus.lastReport?.overall ? ` · ${String(cosStatus.lastReport.overall).toUpperCase()}` : ''}
                   {cosStatus.lastReport?.issueCount != null ? ` · ${cosStatus.lastReport.issueCount} issue(s)` : ''}
+                </p>
+              )}
+              {cosStatus?.improvements?.lastRunAt && !cosImproveResult && (
+                <p className="text-sm text-gray-400 mb-3">
+                  Last improve run: {new Date(cosStatus.improvements.lastRunAt).toLocaleString()}
+                  {cosStatus.improvements.openCount != null ? ` · ${cosStatus.improvements.openCount} open recommendation(s)` : ''}
                 </p>
               )}
               <div className="flex flex-wrap gap-3 mb-4">
@@ -3992,9 +4182,49 @@ export const ConfigDashboard: React.FC = () => {
                 >
                   {cosRunning ? 'Checking…' : 'Run health check'}
                 </button>
+                <button
+                  type="button"
+                  disabled={cosImproveRunning}
+                  className="btn-secondary"
+                  onClick={async () => {
+                    setCosImproveRunning(true);
+                    setCosImproveResult(null);
+                    try {
+                      const res = await fetch('/api/chief-of-staff/improve', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({}),
+                      });
+                      const data = await res.json();
+                      if (data?.success && data.result) {
+                        setCosImproveResult(data.result);
+                        setCosStatus((prev) => ({
+                          ...(prev || {}),
+                          improvements: {
+                            lastRunAt: data.result.at,
+                            openCount: data.result.openCount,
+                            proposals: data.result.proposals,
+                          },
+                        }));
+                        setMessage({
+                          type: 'success',
+                          text: `Capability review: ${data.result.openCount ?? 0} open · ${data.result.applied?.length || 0} applied`,
+                        });
+                      } else {
+                        setMessage({ type: 'error', text: data?.error || 'Capability review failed' });
+                      }
+                    } catch {
+                      setMessage({ type: 'error', text: 'Capability review request failed. Is the backend running?' });
+                    } finally {
+                      setCosImproveRunning(false);
+                    }
+                  }}
+                >
+                  {cosImproveRunning ? 'Reviewing…' : 'Run capability review'}
+                </button>
               </div>
               {cosReport && (
-                <div className="space-y-3">
+                <div className="space-y-3 mb-6">
                   <p className="text-sm">
                     Overall:{' '}
                     <span className={
@@ -4031,6 +4261,66 @@ export const ConfigDashboard: React.FC = () => {
                       {cosReport.remediationsApplied!.map((r) => `${r.code}: ${r.ok ? 'ok' : 'failed'}`).join('; ')}
                     </div>
                   )}
+                </div>
+              )}
+              {(cosImproveResult || (cosStatus?.improvements?.proposals && cosStatus.improvements.proposals.length > 0)) && (
+                <div className="space-y-3">
+                  <p className="text-sm text-gray-300">
+                    Recommendations
+                    {cosImproveResult?.usedWeb != null ? ` · web research ${cosImproveResult.usedWeb ? 'used' : 'skipped'}` : ''}
+                    {cosImproveResult?.applied?.length ? ` · applied ${cosImproveResult.applied.length} config upgrade(s)` : ''}
+                  </p>
+                  <ul className="space-y-2">
+                    {(cosImproveResult?.proposals || cosStatus?.improvements?.proposals || []).slice(0, 12).map((p) => (
+                      <li key={p.id} className="rounded-lg border border-white/10 bg-black/20 px-3 py-2 text-sm">
+                        <div className="font-medium">
+                          <span className="text-amber-300">[{p.priority || 'medium'}/{p.actionType || 'feature'}]</span>{' '}
+                          {p.agentId}: {p.title}
+                          {p.status ? <span className="text-xs text-gray-500"> · {p.status}</span> : null}
+                        </div>
+                        {p.rationale ? <div className="text-xs text-gray-400 mt-1">{p.rationale}</div> : null}
+                        <div className="mt-2">
+                          <button
+                            type="button"
+                            className="text-xs text-gray-400 hover:text-white underline"
+                            onClick={async () => {
+                              try {
+                                const res = await fetch('/api/chief-of-staff/improvements/dismiss', {
+                                  method: 'POST',
+                                  headers: { 'Content-Type': 'application/json' },
+                                  body: JSON.stringify({ id: p.id }),
+                                });
+                                const data = await res.json();
+                                if (data?.success) {
+                                  setCosImproveResult((prev) =>
+                                    prev
+                                      ? { ...prev, proposals: (prev.proposals || []).filter((x) => x.id !== p.id), openCount: Math.max(0, (prev.openCount || 1) - 1) }
+                                      : prev
+                                  );
+                                  setCosStatus((prev) =>
+                                    prev?.improvements
+                                      ? {
+                                          ...prev,
+                                          improvements: {
+                                            ...prev.improvements,
+                                            proposals: (prev.improvements.proposals || []).filter((x) => x.id !== p.id),
+                                            openCount: Math.max(0, (prev.improvements.openCount || 1) - 1),
+                                          },
+                                        }
+                                      : prev
+                                  );
+                                }
+                              } catch {
+                                setMessage({ type: 'error', text: 'Dismiss failed' });
+                              }
+                            }}
+                          >
+                            Dismiss
+                          </button>
+                        </div>
+                      </li>
+                    ))}
+                  </ul>
                 </div>
               )}
             </section>

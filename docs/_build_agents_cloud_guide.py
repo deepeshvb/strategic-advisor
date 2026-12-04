@@ -163,8 +163,8 @@ def build_doc() -> Document:
         [
             [
                 "Chief of Staff",
-                "Watches the other agents and core services; alerts you; can refresh a stale data cache",
-                "WhatsApp: cos or cos fix; Console → Chief of Staff",
+                "Watches the other agents and core services; alerts you; can refresh a stale data cache; continuously reviews capabilities vs org signals + public best practices and proposes (or safely applies) improvements",
+                "WhatsApp: cos, cos fix, cos improve; Console → Chief of Staff",
             ],
             [
                 "Chanakya",
@@ -210,7 +210,7 @@ def build_doc() -> Document:
     table(
         ["Agent", "Typical messages", "WhatsApp", "Email", "Phone", "Other"],
         [
-            ["Chief of Staff", "Health OK/WARN, remediations", "Yes", "—", "—", "Console"],
+            ["Chief of Staff", "Health OK/WARN, remediations; capability improvement digests", "Yes", "Optional", "—", "Console"],
             ["Chanakya", "Briefings; meeting prep Reminder; meeting minutes; urgent", "Yes", "Yes", "No (prep)", "Notion (optional minutes)"],
             ["Henry", "Trip plans; reservation-window / price alerts; appointment reminders", "Yes", "Yes", "Yes (reminders)", "—"],
             ["StarkNavigator", "Morning digest; hot-buy alerts", "Yes", "Yes", "—", "—"],
@@ -517,9 +517,13 @@ def build_doc() -> Document:
     numbered(
         [
             "Open Chief of Staff tab.",
-            "Enable the agent. Choose check interval (e.g. 30 minutes).",
+            "Enable the agent. Choose health-check interval (e.g. 30 minutes).",
             "Turn on WhatsApp alerts and auto-remediate if you want safe cache refreshes without asking.",
+            "Under Capability improvement: leave continuous improvement on. Choose interval (default 24h). Keep org signals + web research on unless you want proposals from the catalog alone.",
+            "Optional: turn on Auto-apply safe config upgrades (only high-confidence config toggles such as enabling meeting prep when calendar is already configured). Feature ideas stay as recommendations — CoS does not auto-write new agent code from the web.",
+            "Optional: WhatsApp / email digests for new recommendations.",
             "Click Run health check once. Confirm overall status is OK / WARN with readable reasons — not a confusing DISABLED from an idle optional agent.",
+            "Click Run capability review once. Review recommendations; Dismiss ones you do not want.",
         ]
     )
     add_pic(["02-chief-of-staff.jpg", "02-chief-of-staff.png"], 6.2, "Figure D2 — Console → Chief of Staff")
@@ -605,6 +609,7 @@ def build_doc() -> Document:
             ["meeting prep / prep", "Upcoming meeting reminder cards (attendees, purpose, prep notes)"],
             ["cos", "Chief of Staff health report"],
             ["cos fix", "Health check + safe repairs"],
+            ["cos improve / improve agents", "Capability review + ranked improvement ideas"],
             ["critical / urgent", "Urgent items"],
             ["call", "Phone call with a spoken summary"],
             ["Track beer …", "Beer Mule hunt"],
@@ -629,7 +634,13 @@ def build_doc() -> Document:
     )
 
     doc.add_heading("Chief of Staff → WhatsApp", level=3)
-    bullets(["Trigger: WhatsApp `cos` / `cos fix`, or scheduled health cycle.", "Channel: WhatsApp to CEO contact."])
+    bullets(
+        [
+            "Trigger: WhatsApp `cos` / `cos fix`, or scheduled health cycle.",
+            "Capability improvements: WhatsApp `cos improve`, Console → Run capability review, or the scheduled improve cycle (default every 24h).",
+            "Channel: WhatsApp to CEO contact (optional email digests for improvements).",
+        ]
+    )
     add_pic(["sample-cos-whatsapp.jpg", "sample-cos-whatsapp.png"], 5.7, "Figure E1 — Sample Chief of Staff WhatsApp")
 
     doc.add_heading("Chanakya — morning briefing → WhatsApp + Email", level=3)
