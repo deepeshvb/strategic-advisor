@@ -1,5 +1,5 @@
 /** Version marker - bump to verify new code is deployed */
-const BACKEND_VERSION = '2026-12-04-briefing-dedupe-mailboxes';
+const BACKEND_VERSION = '2026-12-04-briefing-stable-roster';
 
 /** Effective cloud briefing Graph caps (safe to expose on /health — not secrets). */
 function getCloudBriefingCaps() {
@@ -103,10 +103,54 @@ try {
 }
 const CONFIG_PATH = path.join(DATA_DIR, 'config.json');
 const COMPANIES_CONFIG_PATH = path.join(DATA_DIR, 'companies-config.json');
+const BRIEFING_ROSTER_PATH = path.join(DATA_DIR, 'briefing-roster.json');
 const HENRY_ITEMS_PATH = path.join(DATA_DIR, 'henry-items.json');
 const HENRY_PRICE_MONITOR_PATH = path.join(DATA_DIR, 'henry-price-monitor.json');
 const HENRY_RESTAURANT_ALERTS_PATH = path.join(DATA_DIR, 'henry-restaurant-alerts.json');
 const BEER_MULE_STATE_PATH = path.join(DATA_DIR, 'beer-mule-state.json');
+
+/** Persisted set of mailboxes/Teams/calendar users from the last successful full briefing scan. */
+function loadBriefingRoster() {
+  try {
+    if (!fs.existsSync(BRIEFING_ROSTER_PATH)) return null;
+    const raw = JSON.parse(fs.readFileSync(BRIEFING_ROSTER_PATH, 'utf8'));
+    const mailboxes = [...new Set((raw?.mailboxes || []).map((e) => String(e || '').toLowerCase().trim()).filter((e) => e.includes('@')))];
+    if (mailboxes.length < 5) return null;
+    return {
+      mailboxes,
+      teamsUsers: [...new Set((raw?.teamsUsers || []).map((e) => String(e || '').toLowerCase().trim()).filter((e) => e.includes('@')))],
+      calendarUsers: [...new Set((raw?.calendarUsers || []).map((e) => String(e || '').toLowerCase().trim()).filter((e) => e.includes('@')))],
+      lastBriefingAt: raw?.lastBriefingAt || null,
+      updatedAt: raw?.updatedAt || null,
+      mailboxCount: mailboxes.length,
+    };
+  } catch (e) {
+    console.warn('Briefing roster load failed:', e.message);
+    return null;
+  }
+}
+
+function saveBriefingRoster(partial) {
+  try {
+    const prev = loadBriefingRoster() || {};
+    const mailboxes = [...new Set((partial.mailboxes || prev.mailboxes || []).map((e) => String(e || '').toLowerCase().trim()).filter((e) => e.includes('@')))];
+    if (mailboxes.length < 5) return null;
+    const payload = {
+      version: 1,
+      updatedAt: new Date().toISOString(),
+      lastBriefingAt: partial.lastBriefingAt || new Date().toISOString(),
+      mailboxes,
+      teamsUsers: [...new Set((partial.teamsUsers || prev.teamsUsers || []).map((e) => String(e || '').toLowerCase().trim()).filter((e) => e.includes('@')))],
+      calendarUsers: [...new Set((partial.calendarUsers || prev.calendarUsers || []).map((e) => String(e || '').toLowerCase().trim()).filter((e) => e.includes('@')))],
+    };
+    fs.writeFileSync(BRIEFING_ROSTER_PATH, JSON.stringify(payload, null, 2), 'utf8');
+    console.log(`💾 Briefing roster saved: ${payload.mailboxes.length} mailboxes, ${payload.teamsUsers.length} Teams users, ${payload.calendarUsers.length} calendar users`);
+    return payload;
+  } catch (e) {
+    console.warn('Briefing roster save failed:', e.message);
+    return null;
+  }
+}
 if (DATA_DIR !== __dirname) {
   console.log(`💾 Persistent data dir: ${DATA_DIR}`);
 }
@@ -734,6 +778,7 @@ JSON fields:
 - employeeDigests[] = one thin row per employee mailbox (mb, nc=notCopiedCount, top=subjects)
 - ceoMailboxes[] / teams[] / calendar[] = supporting detail (calendar att/whos = attendees/source users)
 State scope as mailboxesScanned (NOT "only N employee mailboxes in the prompt"). If employeeDigestsInPrompt < employeeMailboxesScanned, say prompt packing trimmed digests — do NOT claim the Graph scan capped early when mailboxesScanned is high.
+Messages include BOTH read and unread (field u / isRead) — do not ignore read items.
 REQUIRED — Not-copied: lead with notCopiedHighlights (risk, attrition, payroll, client, blocked work, negative tone).
 REQUIRED — Meetings: use calendar[] (att/whos) for meetings employees are in today/near-term.
 REQUIRED — Teams: summarize teams[] when teamsInPrompt > 0.
@@ -1598,6 +1643,10 @@ async function fetchAllChannelDataForContext(employeeNameOrNames = null, options
         const cfgMsg = parseInt(emailCfg.messagesPerUser, 10);
         messagesPerUser = Math.min(500, cfgMsg && cfgMsg > 0 ? Math.max(cfgMsg, 35) : (comprehensive ? 50 : 40));
       }
+      // Locked roster from prior successful full briefing — subsequent runs only re-check these mailboxes.
+      const forceRosterRefresh = process.env.CLOUD_BRIEFING_REFRESH_ROSTER === '1' || process.env.CLOUD_BRIEFING_REFRESH_ROSTER === 'true';
+      const briefingRoster = briefingMode && !forceRosterRefresh ? loadBriefingRoster() : null;
+      let briefingReceivedSince = receivedSince;
       if (briefingMode) {
         // Briefings aim for full active-company coverage; ignore the UI maxUsers=100 default.
         // On cloud, CLOUD_BRIEFING_MAX_USERS is the authority (Starter ~120; raise + upgrade RAM for full tenant).
@@ -1605,7 +1654,23 @@ async function fetchAllChannelDataForContext(employeeNameOrNames = null, options
           || Math.min(500, Math.max(maxUsers, parseInt(process.env.BRIEFING_MAX_USERS, 10) || 250));
         maxUsers = Math.min(500, briefingTarget);
         if (cloudCaps?.messagesPerUser) messagesPerUser = cloudCaps.messagesPerUser;
-        console.log(`📊 Briefing Graph target: ${maxUsers} users × ${messagesPerUser} msgs (config maxUsers was ${emailCfg.maxUsers || 100})`);
+        if (briefingRoster?.mailboxes?.length) {
+          maxUsers = Math.min(500, Math.max(maxUsers, briefingRoster.mailboxes.length));
+          // Window since last briefing (12h overlap) so we catch activity without unread-only bias.
+          // Still pulls BOTH read and unread in that window (Graph has no isRead filter).
+          const lastAt = briefingRoster.lastBriefingAt ? new Date(briefingRoster.lastBriefingAt).getTime() : 0;
+          const overlapMs = 12 * 60 * 60 * 1000;
+          const minWindowMs = 2 * 24 * 60 * 60 * 1000; // at least last 2 days
+          const sinceMs = lastAt > 0
+            ? Math.min(lastAt - overlapMs, Date.now() - minWindowMs)
+            : Date.now() - minWindowMs;
+          briefingReceivedSince = new Date(Math.max(0, sinceMs)).toISOString();
+          // Enough headroom for busy inboxes in the window (read + unread + sent).
+          messagesPerUser = Math.min(40, Math.max(messagesPerUser, 20));
+          console.log(`📊 Briefing roster mode: ${briefingRoster.mailboxes.length} locked mailboxes × ${messagesPerUser} msgs (read+unread) since ${briefingReceivedSince}`);
+        } else {
+          console.log(`📊 Briefing Graph target: ${maxUsers} users × ${messagesPerUser} msgs (full directory discovery; config maxUsers was ${emailCfg.maxUsers || 100})`);
+        }
       } else if (cloudCaps) {
         maxUsers = Math.min(maxUsers, cloudCaps.maxUsers);
         messagesPerUser = Math.min(messagesPerUser, cloudCaps.messagesPerUser);
@@ -1621,7 +1686,7 @@ async function fetchAllChannelDataForContext(employeeNameOrNames = null, options
         ? (async () => {
             let ceoMsgs = employeeNames.length ? (comprehensive ? 250 : 150) : 80;
             if (cloudCaps) ceoMsgs = Math.min(ceoMsgs, cloudCaps.ceoMsgs);
-            const ceoOptions = employeeNames.length && receivedSince ? { receivedSince } : {};
+            if (briefingMode) ceoMsgs = Math.min(80, Math.max(ceoMsgs, messagesPerUser));
             // Fetch from every company with Outlook + Azure so we include all tenants (e.g. Jersey Tech + Othain)
             const outlookCompanies = toFetch.filter((c) => isOutlookEmail(c) && (c.channels?.teams?.azureAppId || c.channels?.calendar?.azureAppId));
             const seenTenants = new Set();
@@ -1634,10 +1699,18 @@ async function fetchAllChannelDataForContext(employeeNameOrNames = null, options
               seenTenants.add(tenantKey);
               const cCeo = company.channels?.email?.adminEmail || company.channels?.teams?.userPrincipalName;
               const cPrio = [cCeo, ...employeeNames].filter(Boolean);
+              const mailSince = briefingMode ? briefingReceivedSince : receivedSince;
+              const rosterOpts = briefingRoster?.mailboxes?.length
+                ? { restrictToUserEmails: briefingRoster.mailboxes }
+                : {};
+              const ceoOpts = {
+                ...(employeeNames.length && receivedSince ? { receivedSince } : {}),
+                ...(briefingMode && mailSince ? { receivedSince: mailSince } : {}),
+              };
               const [allUsersResult, ceoResult] = await Promise.all([
-                fetchMailFromAllUsers(cCreds.tenantId, cCreds.azureAppId, cCreds.clientSecret, maxUsers, messagesPerUser, cPrio, receivedSince),
+                fetchMailFromAllUsers(cCreds.tenantId, cCreds.azureAppId, cCreds.clientSecret, maxUsers, messagesPerUser, cPrio, mailSince, rosterOpts),
                 cCeo && typeof fetchMailInboxAndSentForUser === 'function'
-                  ? fetchMailInboxAndSentForUser(cCreds.tenantId, cCreds.azureAppId, cCreds.clientSecret, cCeo, ceoMsgs, ceoOptions)
+                  ? fetchMailInboxAndSentForUser(cCreds.tenantId, cCreds.azureAppId, cCreds.clientSecret, cCeo, ceoMsgs, ceoOpts)
                   : Promise.resolve({ byUser: [], error: null }),
               ]);
               let result = allUsersResult?.byUser ? { ...allUsersResult } : { byUser: [] };
@@ -1767,6 +1840,17 @@ async function fetchAllChannelDataForContext(employeeNameOrNames = null, options
             const ceoKey = String(ceoUpn || ceoEmail || '').toLowerCase();
             const employeeUpns = [];
             const seenUpn = new Set();
+            // Prefer locked Teams/calendar roster when present so we re-check the same people.
+            const rosterSeed = [
+              ...(briefingRoster?.teamsUsers || []),
+              ...(briefingRoster?.calendarUsers || []),
+            ];
+            for (const upn of rosterSeed) {
+              const key = String(upn || '').toLowerCase().trim();
+              if (!key.includes('@') || key === ceoKey || seenUpn.has(key)) continue;
+              seenUpn.add(key);
+              employeeUpns.push(upn);
+            }
             for (const u of email.byUser) {
               const upn = String(u.userPrincipalName || u.userEmail || '').trim();
               const key = upn.toLowerCase();
@@ -1776,7 +1860,10 @@ async function fetchAllChannelDataForContext(employeeNameOrNames = null, options
             }
 
             if (ch.teams?.enabled && employeeUpns.length) {
-              const teamsTargets = employeeUpns.slice(0, teamsLimit);
+              const teamsTargets = (briefingRoster?.teamsUsers?.length
+                ? briefingRoster.teamsUsers.filter((u) => u !== ceoKey)
+                : employeeUpns
+              ).slice(0, teamsLimit);
               const otherTeams = await runPool(teamsTargets, concurrency, (upn) =>
                 fetchTeamsData(
                   companyCreds.tenantId,
@@ -1804,7 +1891,10 @@ async function fetchAllChannelDataForContext(employeeNameOrNames = null, options
             }
 
             if (ch.calendar?.enabled && employeeUpns.length) {
-              const calendarTargets = employeeUpns.slice(0, calendarLimit);
+              const calendarTargets = (briefingRoster?.calendarUsers?.length
+                ? briefingRoster.calendarUsers.filter((u) => u !== ceoKey)
+                : employeeUpns
+              ).slice(0, calendarLimit);
               const otherCals = await runPool(calendarTargets, concurrency, (upn) =>
                 fetchCalendarData(
                   companyCreds.tenantId,
@@ -1862,6 +1952,49 @@ async function fetchAllChannelDataForContext(employeeNameOrNames = null, options
       });
 
       const results = await Promise.all(companyPromises);
+
+      // After a successful briefing pull, lock the mailbox/Teams/calendar roster for future runs.
+      if (briefingMode) {
+        const mailboxes = [];
+        const teamsUsers = [];
+        const calendarUsers = [];
+        for (const row of results) {
+          for (const u of row?.channels?.email?.byUser || []) {
+            const upn = u.userPrincipalName || u.userEmail || u.user;
+            if (upn && String(upn).includes('@')) mailboxes.push(String(upn).toLowerCase());
+          }
+          const calScanUsers = row?.channels?.calendar?.sourceUsers;
+          if (Array.isArray(calScanUsers)) calendarUsers.push(...calScanUsers);
+          for (const m of row?.channels?.teams?.recentMessages || []) {
+            if (m.sourceUser && String(m.sourceUser).includes('@')) teamsUsers.push(String(m.sourceUser).toLowerCase());
+          }
+          for (const e of [...(row?.channels?.calendar?.todayEvents || []), ...(row?.channels?.calendar?.upcoming || [])]) {
+            if (e.sourceUser && String(e.sourceUser).includes('@')) calendarUsers.push(String(e.sourceUser).toLowerCase());
+            for (const su of e.sourceUsers || []) {
+              if (su && String(su).includes('@')) calendarUsers.push(String(su).toLowerCase());
+            }
+          }
+        }
+        // Also keep prior Teams/calendar roster targets so we don't shrink after a quiet day.
+        const prev = loadBriefingRoster();
+        if (prev?.teamsUsers?.length) teamsUsers.push(...prev.teamsUsers);
+        if (prev?.calendarUsers?.length) calendarUsers.push(...prev.calendarUsers);
+        // Seed Teams/calendar from mail roster when first discovering.
+        if (mailboxes.length >= 5) {
+          const seedExtra = mailboxes.slice(0, Math.max(getCloudBriefingCaps().teamsUsers, getCloudBriefingCaps().calendarUsers));
+          if (!teamsUsers.length) teamsUsers.push(...seedExtra);
+          if (!calendarUsers.length) calendarUsers.push(...seedExtra);
+          saveBriefingRoster({
+            mailboxes: forceRosterRefresh || !prev?.mailboxes?.length
+              ? mailboxes
+              : [...new Set([...(prev.mailboxes || []), ...mailboxes])],
+            teamsUsers,
+            calendarUsers,
+            lastBriefingAt: new Date().toISOString(),
+          });
+        }
+      }
+
       return { companies: results, timestamp: new Date().toISOString() };
     } catch (err) {
       console.warn('Channel data fetch failed:', err.message);
@@ -2921,6 +3054,12 @@ app.get('/health', (req, res) => {
       heapTotalMB: Math.round(mem.heapTotal / 1024 / 1024),
     },
     briefingCaps,
+    briefingRoster: (() => {
+      const r = loadBriefingRoster();
+      return r
+        ? { mailboxCount: r.mailboxCount, teamsUsers: r.teamsUsers?.length || 0, calendarUsers: r.calendarUsers?.length || 0, lastBriefingAt: r.lastBriefingAt, updatedAt: r.updatedAt }
+        : null;
+    })(),
     channelCache: {
       ready: !!getCachedChannelData(),
       ageSec: channelDataCache.timestamp ? Math.round((Date.now() - channelDataCache.timestamp) / 1000) : null,
