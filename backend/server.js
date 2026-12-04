@@ -1435,6 +1435,7 @@ async function fetchAllChannelDataForContext(employeeNameOrNames = null, options
         return e?.enabled && (e.provider || 'outlook').toLowerCase() === 'outlook' && e.monitorAllUserMailboxes === true;
       });
       const emailCfg = toFetch.find((c) => c.channels?.email?.monitorAllUserMailboxes === true)?.channels?.email || {};
+      // Config Dashboard "Max employees to monitor" defaults to 100 — that must NOT cap company briefings.
       let maxUsers = Math.min(500, Math.max(1, parseInt(emailCfg.maxUsers, 10) || 100));
       let messagesPerUser = Math.min(500, Math.max(1, parseInt(emailCfg.messagesPerUser, 10) || 5));
       if (employeeNames.length) {
@@ -1442,7 +1443,15 @@ async function fetchAllChannelDataForContext(employeeNameOrNames = null, options
         const cfgMsg = parseInt(emailCfg.messagesPerUser, 10);
         messagesPerUser = Math.min(500, cfgMsg && cfgMsg > 0 ? Math.max(cfgMsg, 35) : (comprehensive ? 50 : 40));
       }
-      if (cloudCaps) {
+      if (briefingMode) {
+        // Briefings aim for full active-company coverage; ignore the UI maxUsers=100 default.
+        // On cloud, CLOUD_BRIEFING_MAX_USERS is the authority (Starter ~120; raise + upgrade RAM for full tenant).
+        const briefingTarget = cloudCaps?.maxUsers
+          || Math.min(500, Math.max(maxUsers, parseInt(process.env.BRIEFING_MAX_USERS, 10) || 250));
+        maxUsers = Math.min(500, briefingTarget);
+        if (cloudCaps?.messagesPerUser) messagesPerUser = cloudCaps.messagesPerUser;
+        console.log(`📊 Briefing Graph target: ${maxUsers} users × ${messagesPerUser} msgs (config maxUsers was ${emailCfg.maxUsers || 100})`);
+      } else if (cloudCaps) {
         maxUsers = Math.min(maxUsers, cloudCaps.maxUsers);
         messagesPerUser = Math.min(messagesPerUser, cloudCaps.messagesPerUser);
         console.log(`☁️ Cloud Graph cap: ${maxUsers} users × ${messagesPerUser} msgs (cacheMode=${!!cacheMode}, briefingMode=${!!briefingMode}, employees=${employeeNames.length})`);

@@ -3808,6 +3808,9 @@ export const ConfigDashboard: React.FC = () => {
                               onChange={(e) => updateChannelConfigValue('maxUsers', parseInt(e.target.value, 10) || 100)}
                               className="w-full bg-gray-700 border border-gray-600 rounded-lg px-4 py-2 text-white"
                             />
+                            <p className="text-xs text-gray-500 mt-1">
+                              Used for routine monitoring. Company briefings use CLOUD_BRIEFING_MAX_USERS on Render (not this field).
+                            </p>
                           </div>
                           <div>
                             <label className="block text-sm text-gray-400 mb-2">Messages per employee</label>
