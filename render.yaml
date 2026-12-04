@@ -69,7 +69,11 @@ services:
       - key: CLOUD_BRIEFING_CALENDAR_USERS
         value: "300"
       - key: CLOUD_BRIEFING_GRAPH_CONCURRENCY
-        value: "5"
+        value: "3"
+      - key: CLOUD_BRIEFING_TEAMS_EXPAND_TIMEOUT_MS
+        value: "900000"
+      - key: CLOUD_BRIEFING_MIN_MAILBOXES
+        value: "80"
       # Avoid WhatsApp spam / extra Twilio work during deploy restart loops
       - key: SKIP_STARTUP_WHATSAPP
         value: "1"

@@ -1,5 +1,5 @@
 /** Version marker - bump to verify new code is deployed */
-const BACKEND_VERSION = '2026-12-04-briefing-teams-users-300';
+const BACKEND_VERSION = '2026-12-04-briefing-no-lean-fallback';
 
 /** Effective cloud briefing Graph caps (safe to expose on /health — not secrets). */
 function getCloudBriefingCaps() {
@@ -13,10 +13,37 @@ function getCloudBriefingCaps() {
     // Calendar can match mailbox coverage; Teams is heavier (joined teams×channels) so default is high but capped.
     teamsUsers: Math.min(500, Math.max(4, parseInt(process.env.CLOUD_BRIEFING_TEAMS_USERS, 10) || 300)),
     calendarUsers: Math.min(500, Math.max(8, parseInt(process.env.CLOUD_BRIEFING_CALENDAR_USERS, 10) || 300)),
-    graphConcurrency: Math.min(8, Math.max(1, parseInt(process.env.CLOUD_BRIEFING_GRAPH_CONCURRENCY, 10) || 5)),
+    // Keep concurrency modest — Teams×chats×N users is the OOM / hang risk on Standard.
+    graphConcurrency: Math.min(8, Math.max(1, parseInt(process.env.CLOUD_BRIEFING_GRAPH_CONCURRENCY, 10) || 3)),
+    // Soft cap for employee Teams/calendar expansion so a hung Graph call cannot erase a completed mail scan.
+    teamsExpandTimeoutMs: Math.max(
+      120000,
+      parseInt(process.env.CLOUD_BRIEFING_TEAMS_EXPAND_TIMEOUT_MS, 10) || 15 * 60 * 1000
+    ),
     nodeOptions: process.env.NODE_OPTIONS || null,
   };
 }
+
+/** Unique mailbox count across companies (deduped by UPN/email). */
+function countUniqueMailboxes(channelData) {
+  const seen = new Set();
+  for (const c of channelData?.companies || []) {
+    for (const u of c.channels?.email?.byUser || []) {
+      const key = String(u.userPrincipalName || u.userEmail || u.user || '').toLowerCase().trim();
+      if (key) seen.add(key);
+    }
+  }
+  return seen.size;
+}
+
+const BRIEFING_MIN_MAILBOXES = Math.max(
+  30,
+  parseInt(process.env.CLOUD_BRIEFING_MIN_MAILBOXES, 10) || 80
+);
+const BRIEFING_SNAPSHOT_MAX_AGE_MS = Math.max(
+  60 * 60 * 1000,
+  parseInt(process.env.CLOUD_BRIEFING_SNAPSHOT_MAX_AGE_MS, 10) || 12 * 60 * 60 * 1000
+);
 
 /** Bounded concurrency for Graph pulls (avoids thundering herd / OOM). */
 async function runPool(items, concurrency, worker) {
@@ -105,6 +132,7 @@ try {
 const CONFIG_PATH = path.join(DATA_DIR, 'config.json');
 const COMPANIES_CONFIG_PATH = path.join(DATA_DIR, 'companies-config.json');
 const BRIEFING_MEMORY_PATH = path.join(DATA_DIR, 'briefing-memory.json');
+const BRIEFING_SNAPSHOT_PATH = path.join(DATA_DIR, 'briefing-channel-snapshot.json');
 const HENRY_ITEMS_PATH = path.join(DATA_DIR, 'henry-items.json');
 const HENRY_PRICE_MONITOR_PATH = path.join(DATA_DIR, 'henry-price-monitor.json');
 const HENRY_RESTAURANT_ALERTS_PATH = path.join(DATA_DIR, 'henry-restaurant-alerts.json');
@@ -165,6 +193,83 @@ function saveBriefingMemory({ coveredKeys = [], openConcernKeys = [], lastScope 
     return null;
   }
 }
+
+/**
+ * Last successful FULL briefing Graph pull (slimmed). Used when a live briefing fetch is skipped
+ * or returns a thin/partial payload — never fall back to the lean ~8-mailbox chat cache.
+ */
+function saveBriefingChannelSnapshot(channelData, meta = {}) {
+  try {
+    const mailboxes = countUniqueMailboxes(channelData);
+    if (!channelData?.companies?.length || mailboxes < BRIEFING_MIN_MAILBOXES) return null;
+    const slim = typeof slimChannelDataForCache === 'function'
+      ? slimChannelDataForCache(channelData)
+      : channelData;
+    const payload = {
+      version: 1,
+      savedAt: new Date().toISOString(),
+      mailboxes,
+      meta: {
+        teamsMessages: meta.teamsMessages ?? null,
+        calendarEvents: meta.calendarEvents ?? null,
+        source: meta.source || 'briefing-fetch',
+      },
+      data: slim,
+    };
+    fs.writeFileSync(BRIEFING_SNAPSHOT_PATH, JSON.stringify(payload), 'utf8');
+    console.log(`💾 Briefing channel snapshot saved: ${mailboxes} mailboxes → ${BRIEFING_SNAPSHOT_PATH}`);
+    return { mailboxes, savedAt: payload.savedAt };
+  } catch (e) {
+    console.warn('Briefing snapshot save failed:', e.message);
+    return null;
+  }
+}
+
+function loadBriefingChannelSnapshot({ maxAgeMs = BRIEFING_SNAPSHOT_MAX_AGE_MS } = {}) {
+  try {
+    if (!fs.existsSync(BRIEFING_SNAPSHOT_PATH)) return null;
+    const raw = JSON.parse(fs.readFileSync(BRIEFING_SNAPSHOT_PATH, 'utf8'));
+    const savedAt = raw?.savedAt ? Date.parse(raw.savedAt) : NaN;
+    if (!Number.isFinite(savedAt)) return null;
+    const ageMs = Date.now() - savedAt;
+    if (ageMs > maxAgeMs) {
+      console.warn(`📊 Briefing snapshot too old (${Math.round(ageMs / 3600000)}h) — ignoring`);
+      return null;
+    }
+    const data = raw?.data;
+    const mailboxes = countUniqueMailboxes(data);
+    if (!data?.companies?.length || mailboxes < BRIEFING_MIN_MAILBOXES) return null;
+    return {
+      data,
+      mailboxes,
+      savedAt: raw.savedAt,
+      ageSec: Math.round(ageMs / 1000),
+      meta: raw.meta || null,
+    };
+  } catch (e) {
+    console.warn('Briefing snapshot load failed:', e.message);
+    return null;
+  }
+}
+
+function briefingSnapshotHealth() {
+  try {
+    if (!fs.existsSync(BRIEFING_SNAPSHOT_PATH)) return { ready: false };
+    const raw = JSON.parse(fs.readFileSync(BRIEFING_SNAPSHOT_PATH, 'utf8'));
+    const savedAt = raw?.savedAt || null;
+    const ageSec = savedAt ? Math.round((Date.now() - Date.parse(savedAt)) / 1000) : null;
+    return {
+      ready: true,
+      mailboxes: raw?.mailboxes || countUniqueMailboxes(raw?.data),
+      savedAt,
+      ageSec,
+      meta: raw?.meta || null,
+    };
+  } catch (_) {
+    return { ready: false };
+  }
+}
+
 if (DATA_DIR !== __dirname) {
   console.log(`💾 Persistent data dir: ${DATA_DIR}`);
 }
@@ -801,13 +906,15 @@ async function generateLiveBriefingHtml(mode, opts = {}) {
   const label = isMorning ? 'Start of day' : 'End of day';
   try {
     console.log(`📊 Fetching live channel data for ${label} briefing...`);
-    // Do NOT use the lean background cache for briefings on cloud — that cache is intentionally
-    // tiny (≈8×3) for memory safety and only covers a couple of mailboxes. Briefings need a
-    // dedicated company-wide pull (still capped for Render starter).
+    // Never use the lean background chat cache for briefings — it is ~8 mailboxes and produces
+    // truncated / duplicated company JSON. Prefer a dedicated Graph pull; if that is skipped or
+    // thin, use the last successful FULL briefing snapshot on disk.
     let channelData = null;
+    let dataSource = 'live';
     if (!IS_CLOUD) {
       channelData = getCachedChannelData();
       if (channelData) {
+        dataSource = 'local-cache';
         console.log(`📊 ${label} briefing: using channel cache (age ${Math.round((Date.now() - channelDataCache.timestamp) / 1000)}s)`);
       }
     }
@@ -816,14 +923,59 @@ async function generateLiveBriefingHtml(mode, opts = {}) {
         fetchAllChannelDataForContext(null, { briefingMode: true, cacheMode: false })
       );
       if (!channelData) {
-        // Memory pressure — fall back to whatever lean cache exists rather than failing hard.
-        channelData = getCachedChannelData();
-        if (channelData) {
-          console.warn(`📊 ${label} briefing: heavy fetch skipped (RSS); using lean cache fallback`);
-        }
+        console.warn(`📊 ${label} briefing: heavy fetch skipped (RSS/queue) — trying full briefing snapshot`);
+      } else if (channelData._fetchTimeout || channelData._error) {
+        console.warn(`📊 ${label} briefing: dedicated fetch failed (${channelData._fetchTimeout ? 'timeout' : channelData._error})`);
+        channelData = null;
       } else {
-        const mailboxes = (channelData.companies || []).reduce((s, c) => s + (c.channels?.email?.byUser?.length || 0), 0);
-        console.log(`📊 ${label} briefing: dedicated company-wide fetch — ${mailboxes} mailboxes`);
+        const mailboxes = countUniqueMailboxes(channelData);
+        console.log(`📊 ${label} briefing: dedicated company-wide fetch — ${mailboxes} unique mailboxes`);
+        if (mailboxes < BRIEFING_MIN_MAILBOXES) {
+          console.warn(
+            `📊 ${label} briefing: live pull only covered ${mailboxes} mailboxes (min ${BRIEFING_MIN_MAILBOXES}) — preferring snapshot if available`
+          );
+          const snap = loadBriefingChannelSnapshot();
+          if (snap?.data) {
+            channelData = snap.data;
+            dataSource = `snapshot-prefer(${snap.mailboxes}@${snap.ageSec}s)-live-was-${mailboxes}`;
+            console.warn(`📊 ${label} briefing: using full snapshot instead of thin live pull`);
+          } else {
+            dataSource = `live-thin(${mailboxes})`;
+          }
+        } else {
+          dataSource = 'live';
+          const teamsMessages = (channelData.companies || []).reduce(
+            (s, c) => s + (c.channels?.teams?.recentMessages?.length || 0),
+            0
+          );
+          const calendarEvents = (channelData.companies || []).reduce((s, c) => {
+            const cal = c.channels?.calendar || {};
+            return s + (cal.todayEvents?.length || 0) + (cal.upcoming?.length || 0) + (cal.events?.length || 0);
+          }, 0);
+          saveBriefingChannelSnapshot(channelData, { teamsMessages, calendarEvents, source: `briefing-${mode}` });
+        }
+      }
+    }
+    if (!channelData?.companies?.length) {
+      const snap = loadBriefingChannelSnapshot();
+      if (snap?.data) {
+        channelData = snap.data;
+        dataSource = `snapshot(${snap.mailboxes}@${snap.ageSec}s)`;
+        console.warn(`📊 ${label} briefing: using last-good full snapshot (${snap.mailboxes} mailboxes, age ${snap.ageSec}s)`);
+      }
+    }
+    // Absolute ban: never brief from the lean chat cache on cloud (produces ~dozen mailbox / truncated JSON).
+    if (IS_CLOUD && channelData?.companies?.length) {
+      const n = countUniqueMailboxes(channelData);
+      if (n < BRIEFING_MIN_MAILBOXES && !String(dataSource).startsWith('snapshot')) {
+        const snap = loadBriefingChannelSnapshot();
+        if (snap?.data) {
+          channelData = snap.data;
+          dataSource = `snapshot-rescue(${snap.mailboxes})-rejected-thin-${n}`;
+          console.warn(`📊 ${label} briefing: rejected thin dataset (${n}); rescued from snapshot`);
+        } else {
+          console.warn(`📊 ${label} briefing: thin dataset (${n} mailboxes) and no snapshot — will report coverage failure`);
+        }
       }
     }
     let contextStr = '';
@@ -854,22 +1006,28 @@ async function generateLiveBriefingHtml(mode, opts = {}) {
       const uniqueMailboxes = packed.uniqueMailboxes;
       const totalMessages = packed.totalMessages;
       const totalTeams = packed.totalTeams;
-      console.log(`Live briefing: using channel data for ${channelData.companies.length} company/companies (${contextStr.length} chars) — ${uniqueMailboxes.length} mailboxes, ${totalMessages} emails, ${totalTeams} Teams messages, ${packed.packedEmployeeMailboxes} employee mailboxes in prompt, ${packed.notCopiedTotal} not-copied (${packed.notCopiedNew || 0} new, ${packed.notCopiedStillOpen || 0} still-open)`);
+      console.log(`Live briefing: source=${dataSource} for ${channelData.companies.length} company/companies (${contextStr.length} chars) — ${uniqueMailboxes.length} mailboxes, ${totalMessages} emails, ${totalTeams} Teams messages, ${packed.packedEmployeeMailboxes} employee mailboxes in prompt, ${packed.notCopiedTotal} not-copied (${packed.notCopiedNew || 0} new, ${packed.notCopiedStillOpen || 0} still-open)`);
+      if (String(dataSource).startsWith('snapshot')) {
+        contextStr = `[DATA SOURCE: last-good full briefing snapshot (${dataSource}). Prefer stating approximate freshness if asked; still treat mailboxesScanned as real coverage.]\n\n` + contextStr;
+      }
       if (totalMessages === 0 && totalTeams === 0) {
         contextStr = `[The following JSON is the live fetch result. It has ZERO emails and ZERO Teams messages. Tell the CEO: "Live data was fetched from your configured channels but no emails or Teams messages were returned. This may be due to permissions, date range, or the mailboxes being empty. Check Azure app permissions (Mail.Read, etc.) and admin consent."]\n\n` + contextStr;
       }
+      if (uniqueMailboxes.length < BRIEFING_MIN_MAILBOXES) {
+        contextStr = `[COVERAGE WARNING: only ${uniqueMailboxes.length} unique mailboxes in this dataset (target ≥ ${BRIEFING_MIN_MAILBOXES}). Tell the CEO company-wide visibility is degraded this run; do NOT invent missing mailboxes or threads. Lead with what is present and the coverage gap.]\n\n` + contextStr;
+      }
     } else {
       generateLiveBriefingHtml._lastPackMeta = null;
-      const reason = channelData?._fetchTimeout ? 'fetch timed out' : channelData?._error || channelData?._note || 'no channels configured';
+      const reason = channelData?._fetchTimeout ? 'fetch timed out' : channelData?._error || channelData?._note || 'no channels configured / no full snapshot';
       console.warn('Live briefing: no channel data —', reason, '— cannot summarize emails/chats. Check Azure credentials and companies-config.');
       const timeoutHint = reason && String(reason).toLowerCase().includes('timeout')
         ? ' The fetch timed out (default 60 min). To allow full tenant monitoring, set BRIEFING_FETCH_TIMEOUT_MS in .env to a higher value (e.g. 5400000 for 90 min) and restart the backend.'
         : '';
-      contextStr = `[Data fetch failed: ${reason}. Tell the user: We couldn't pull data from your channels.${timeoutHint} To see the exact error, open http://localhost:3000/api/briefing-health in your browser (backend must be running). Then fix Azure/M365 credentials in Config Dashboard and ensure monitorAllUserMailboxes is enabled for at least one company.]`;
+      contextStr = `[Data fetch failed: ${reason}. Tell the user: We couldn't pull a full company-wide dataset (and no recent full briefing snapshot was available).${timeoutHint} Reply "brief" again in a few minutes, or check https://webhook.lobstermoltys.com/health for briefingCaps / briefingSnapshot. Ensure monitorAllUserMailboxes is enabled.]`;
     }
     const companyWideFocus = `CRITICAL: This is a COMPANY-WIDE briefing across employee mailboxes (monitorAllUserMailboxes), Teams channels, and employee calendars — not a CEO-inbox-only digest.
 JSON fields:
-- mailboxesScanned = FULL Graph coverage every run
+- mailboxesScanned = FULL Graph coverage every run (deduped across companies — same person must NOT be listed under multiple companies)
 - notCopiedHighlights[] have status: new | stillOpen | repeat
 - employeeDigests[] / ceoMailboxes[] / teams[] / calendar[] = supporting detail
 DELTA BRIEF structure (required sections):
@@ -879,7 +1037,8 @@ DELTA BRIEF structure (required sections):
 Teams[] includes channel posts AND 1:1/group chats (kind=channel|chat1to1|chatGroup). Call out notable 1:1 chats the CEO is not on when present.
 Do NOT rewrite the entire previous brief. Skip status=repeat noise. If there are no new items, say so and focus on still-open unaddressed items.
 State scope as mailboxesScanned. Messages include BOTH read and unread.
-If notCopiedHighlights is empty AND employeeDigests is empty, say company-wide visibility failed; do not invent threads.`;
+If notCopiedHighlights is empty AND employeeDigests is empty, say company-wide visibility failed; do not invent threads.
+Never invent Jersey Technology Partners / OthainSoft employee lists that are not in employeeDigests.`;
     const noHallucination = `STRICT: Only mention people, email addresses, subjects, and message content that appear EXACTLY in the JSON data below. Field shortcuts: s=subject, f=from, p=preview, mb=mailbox, nc=notCopiedCount, status=new|stillOpen|repeat. Do NOT invent names/emails/threads. Sentiment must be grounded in wording in the data.`;
     const instruction = isMorning
       ? `Using the live data below (recent emails, Teams, and employee calendars across monitored mailboxes), produce a concise START-OF-DAY briefing for the CEO. ${noHallucination} ${companyWideFocus} Lead with NEW, then STILL OPEN/unaddressed, then meetings/decisions. Output valid HTML only (no markdown): use <h3>, <ul>, <li>, <p>, <strong>. Keep it scannable and actionable.`
@@ -1415,7 +1574,19 @@ app.post('/webhook/email', upload.any(), async (req, res) => {
             }
           }
         } else {
-          channelData = await fetchAllChannelDataForContext();
+          const snap = loadBriefingChannelSnapshot();
+          if (snap?.data) {
+            channelData = snap.data;
+            console.log(`📦 Inbound email company-wide: using briefing snapshot (${snap.mailboxes} mailboxes, age ${snap.ageSec}s)`);
+          } else {
+            const cached = getCachedChannelData();
+            if (cached) {
+              channelData = cached;
+              console.log('📦 Inbound email company-wide: no snapshot — using lean channel cache');
+            } else {
+              channelData = await fetchAllChannelDataForContext();
+            }
+          }
         }
         let contextStr = '';
         if (channelData.companies?.length) {
@@ -1482,8 +1653,27 @@ app.post('/webhook/email', upload.any(), async (req, res) => {
           } else {
             jsonStr = `[${mailboxScope.trim()}]${jsonStr}`;
           }
-          const ctxLimit = 60000;
-          contextStr = jsonStr.length > ctxLimit ? jsonStr.slice(0, ctxLimit) + '\n...[truncated]' : jsonStr;
+          if (employeeNames.length) {
+            const ctxLimit = 60000;
+            contextStr = jsonStr.length > ctxLimit ? jsonStr.slice(0, ctxLimit) + '\n...[truncated]' : jsonStr;
+          } else {
+            const cfgEmail = loadConfig();
+            const ceoEmailsEmail = [
+              cfgEmail?.ceo?.email,
+              process.env.CEO_EMAIL,
+              ...(channelData.companies || []).map((c) => c.channels?.email?.adminEmail),
+              'deepesh.vellore@jerseytechpartners.com',
+            ].filter(Boolean);
+            const packedEmail = buildBalancedBriefingContext(channelData, {
+              ctxLimit: IS_CLOUD ? getCloudBriefingCaps().ctxChars : 120000,
+              ceoEmails: ceoEmailsEmail,
+            });
+            const uniqueN = packedEmail.uniqueMailboxes?.length || countUniqueMailboxes(channelData);
+            const thinNote = uniqueN < BRIEFING_MIN_MAILBOXES
+              ? `\n[COVERAGE: only ${uniqueN} unique mailboxes. Say so. Reply "brief" for a full company-wide scan.]\n`
+              : `\n[COVERAGE: ${uniqueN} unique mailboxes (deduped across companies).]\n`;
+            contextStr = `${thinNote}${mailboxScope ? `[${mailboxScope.trim()}]\n` : ''}${packedEmail.contextStr}`;
+          }
         } else {
           const reason = channelData?._fetchTimeout ? 'fetch timed out' : channelData?._error || channelData?._note || 'no channels configured';
           console.warn('⚠️ Email: No company data for context:', reason);
@@ -1889,10 +2079,15 @@ async function fetchAllChannelDataForContext(employeeNameOrNames = null, options
         }
         const channels = { email };
         // Briefings must include Teams/Calendar even when monitorAll mail is on (previously skipped → "missing channels").
+        // Same-tenant companies share one directory — only expand Teams/calendar on the primary monitor-all
+        // company (or idx 0). Re-running for OthainSoft/JTP triples CEO pulls and can hang/OOM the brief.
         const companyCreds = ch.teams?.azureAppId ? ch.teams : (ch.calendar?.azureAppId ? ch.calendar : creds);
+        const isPrimaryTeamsCalendarCompany = hasOutlookMonitorAll
+          ? idx === firstMonitorAllIdx
+          : idx === 0;
         const fetchTeamsCalendar = (
           !hasOutlookMonitorAll ||
-          briefingMode ||
+          (briefingMode && isPrimaryTeamsCalendarCompany) ||
           (employeeNames.length && idx === 0)
         ) && companyCreds?.azureAppId;
         if (fetchTeamsCalendar) {
@@ -1925,6 +2120,7 @@ async function fetchAllChannelDataForContext(employeeNameOrNames = null, options
             const teamsLimit = IS_CLOUD ? caps.teamsUsers : Math.max(caps.teamsUsers, 80);
             const calendarLimit = IS_CLOUD ? caps.calendarUsers : Math.max(caps.calendarUsers, 100);
             const concurrency = IS_CLOUD ? caps.graphConcurrency : 5;
+            const expandTimeoutMs = caps.teamsExpandTimeoutMs || 15 * 60 * 1000;
             const ceoKey = String(ceoUpn || ceoEmail || '').toLowerCase();
             const employeeUpns = [];
             const seenUpn = new Set();
@@ -1936,88 +2132,128 @@ async function fetchAllChannelDataForContext(employeeNameOrNames = null, options
               employeeUpns.push(upn);
             }
 
-            if (ch.teams?.enabled && employeeUpns.length) {
-              const teamsTargets = employeeUpns.slice(0, teamsLimit);
-              // Leaner per-user Teams pull when scanning many employees (keeps Standard RAM/time in check).
-              const perUserTeams = teamsTargets.length > 80
-                ? { maxTeams: 3, maxChannels: 2, maxMessages: 6, includeChats: true, maxChats: 12, maxChatMessages: 6, sourceUser: null }
-                : { maxTeams: 5, maxChannels: 3, maxMessages: 10, includeChats: true, maxChats: 18, maxChatMessages: 8, sourceUser: null };
-              const otherTeams = await runPool(teamsTargets, concurrency, (upn) =>
-                fetchTeamsData(
-                  companyCreds.tenantId,
-                  companyCreds.azureAppId,
-                  companyCreds.clientSecret,
-                  upn,
-                  { ...perUserTeams, sourceUser: upn }
-                ).catch(() => ({}))
-              );
-              const seenMsg = new Set();
-              teams.recentMessages = teams.recentMessages || [];
-              for (const m of teams.recentMessages) {
-                seenMsg.add(`${m.kind || 'channel'}|${m.team}|${m.channel}|${m.from}|${m.created}`);
-              }
-              let chatErrors = 0;
-              for (const ot of otherTeams) {
-                if (ot?.chatError) chatErrors += 1;
-                for (const m of ot?.recentMessages || []) {
-                  const key = `${m.kind || 'channel'}|${m.team}|${m.channel}|${m.from}|${m.created}`;
-                  if (seenMsg.has(key)) continue;
-                  seenMsg.add(key);
-                  teams.recentMessages.push(m);
+            let expandCancelled = false;
+            const expandEmployees = async () => {
+              if (ch.teams?.enabled && employeeUpns.length) {
+                const teamsTargets = employeeUpns.slice(0, teamsLimit);
+                // Bulk employee pulls: channels only. 1:1/group chats stay on the CEO pull —
+                // Chat.Read.All × hundreds of users is the main hang/OOM vector on Standard.
+                const perUserTeams = teamsTargets.length > 40
+                  ? { maxTeams: 3, maxChannels: 2, maxMessages: 6, includeChats: false, sourceUser: null }
+                  : { maxTeams: 5, maxChannels: 3, maxMessages: 10, includeChats: true, maxChats: 12, maxChatMessages: 6, sourceUser: null };
+                const otherTeams = await runPool(teamsTargets, concurrency, (upn) =>
+                  fetchTeamsData(
+                    companyCreds.tenantId,
+                    companyCreds.azureAppId,
+                    companyCreds.clientSecret,
+                    upn,
+                    { ...perUserTeams, sourceUser: upn }
+                  ).catch(() => ({}))
+                );
+                if (expandCancelled) return;
+                const seenMsg = new Set();
+                teams.recentMessages = teams.recentMessages || [];
+                for (const m of teams.recentMessages) {
+                  seenMsg.add(`${m.kind || 'channel'}|${m.team}|${m.channel}|${m.from}|${m.created}`);
                 }
-              }
-              teams.recentMessages.sort((a, b) => new Date(b.created || 0) - new Date(a.created || 0));
-              const chat1 = (teams.recentMessages || []).filter((m) => m.kind === 'chat1to1').length;
-              const chatG = (teams.recentMessages || []).filter((m) => m.kind === 'chatGroup').length;
-              const chMsg = (teams.recentMessages || []).filter((m) => !m.kind || m.kind === 'channel').length;
-              console.log(`📌 Teams: merged ${teams.recentMessages.length} msgs (channels=${chMsg}, 1:1=${chat1}, groupChats=${chatG}) from CEO + ${teamsTargets.length} employees${chatErrors ? `; ${chatErrors} chat permission errors` : ''}`);
-              if (teams.chatError) console.warn(`⚠️ Teams CEO chat pull: ${teams.chatError}`);
-            }
-
-            if (ch.calendar?.enabled && employeeUpns.length) {
-              const calendarTargets = employeeUpns.slice(0, calendarLimit);
-              const otherCals = await runPool(calendarTargets, concurrency, (upn) =>
-                fetchCalendarData(
-                  companyCreds.tenantId,
-                  companyCreds.azureAppId,
-                  companyCreds.clientSecret,
-                  upn,
-                  { maxEvents: 20, sourceUser: upn }
-                ).catch(() => ({}))
-              );
-              const mergeCal = (bucketName) => {
-                const byKey = new Map();
-                for (const e of calendar?.[bucketName] || []) {
-                  const k = `${String(e.subject || '').toLowerCase()}|${e.start || ''}|${e.end || ''}`;
-                  byKey.set(k, {
-                    ...e,
-                    sourceUsers: [...new Set([...(e.sourceUsers || []), e.sourceUser].filter(Boolean))],
-                  });
-                }
-                for (const oc of otherCals) {
-                  for (const e of oc?.[bucketName] || []) {
-                    const k = `${String(e.subject || '').toLowerCase()}|${e.start || ''}|${e.end || ''}`;
-                    const existing = byKey.get(k);
-                    if (existing) {
-                      existing.attendees = [...new Set([...(existing.attendees || []), ...(e.attendees || [])])].slice(0, 20);
-                      existing.sourceUsers = [...new Set([...(existing.sourceUsers || []), ...(e.sourceUsers || []), e.sourceUser].filter(Boolean))];
-                    } else {
-                      byKey.set(k, {
-                        ...e,
-                        sourceUsers: [...new Set([...(e.sourceUsers || []), e.sourceUser].filter(Boolean))],
-                      });
-                    }
+                let chatErrors = 0;
+                for (const ot of otherTeams) {
+                  if (ot?.chatError) chatErrors += 1;
+                  for (const m of ot?.recentMessages || []) {
+                    const key = `${m.kind || 'channel'}|${m.team}|${m.channel}|${m.from}|${m.created}`;
+                    if (seenMsg.has(key)) continue;
+                    seenMsg.add(key);
+                    teams.recentMessages.push(m);
                   }
                 }
-                return [...byKey.values()].sort((a, b) => new Date(a.start || 0) - new Date(b.start || 0));
-              };
-              calendar = calendar && typeof calendar === 'object' ? calendar : {};
-              calendar.todayEvents = mergeCal('todayEvents');
-              calendar.upcoming = mergeCal('upcoming');
-              calendar.calendarUsersScanned = 1 + calendarTargets.length;
-              console.log(
-                `📅 Calendar: merged ${calendar.todayEvents.length} today + ${calendar.upcoming.length} upcoming from CEO + ${calendarTargets.length} other employees`
+                teams.recentMessages.sort((a, b) => new Date(b.created || 0) - new Date(a.created || 0));
+                const chat1 = (teams.recentMessages || []).filter((m) => m.kind === 'chat1to1').length;
+                const chatG = (teams.recentMessages || []).filter((m) => m.kind === 'chatGroup').length;
+                const chMsg = (teams.recentMessages || []).filter((m) => !m.kind || m.kind === 'channel').length;
+                console.log(`📌 Teams: merged ${teams.recentMessages.length} msgs (channels=${chMsg}, 1:1=${chat1}, groupChats=${chatG}) from CEO + ${teamsTargets.length} employees${chatErrors ? `; ${chatErrors} chat permission errors` : ''}${perUserTeams.includeChats === false ? ' (employee chats skipped — CEO chats kept)' : ''}`);
+                if (teams.chatError) console.warn(`⚠️ Teams CEO chat pull: ${teams.chatError}`);
+              }
+
+              if (expandCancelled) return;
+              if (ch.calendar?.enabled && employeeUpns.length) {
+                const calendarTargets = employeeUpns.slice(0, calendarLimit);
+                const otherCals = await runPool(calendarTargets, concurrency, (upn) =>
+                  fetchCalendarData(
+                    companyCreds.tenantId,
+                    companyCreds.azureAppId,
+                    companyCreds.clientSecret,
+                    upn,
+                    { maxEvents: 20, sourceUser: upn }
+                  ).catch(() => ({}))
+                );
+                if (expandCancelled) return;
+                const mergeCal = (bucketName) => {
+                  const byKey = new Map();
+                  for (const e of calendar?.[bucketName] || []) {
+                    const k = `${String(e.subject || '').toLowerCase()}|${e.start || ''}|${e.end || ''}`;
+                    byKey.set(k, {
+                      ...e,
+                      sourceUsers: [...new Set([...(e.sourceUsers || []), e.sourceUser].filter(Boolean))],
+                    });
+                  }
+                  for (const oc of otherCals) {
+                    for (const e of oc?.[bucketName] || []) {
+                      const k = `${String(e.subject || '').toLowerCase()}|${e.start || ''}|${e.end || ''}`;
+                      const existing = byKey.get(k);
+                      if (existing) {
+                        existing.attendees = [...new Set([...(existing.attendees || []), ...(e.attendees || [])])].slice(0, 20);
+                        existing.sourceUsers = [...new Set([...(existing.sourceUsers || []), ...(e.sourceUsers || []), e.sourceUser].filter(Boolean))];
+                      } else {
+                        byKey.set(k, {
+                          ...e,
+                          sourceUsers: [...new Set([...(e.sourceUsers || []), e.sourceUser].filter(Boolean))],
+                        });
+                      }
+                    }
+                  }
+                  return [...byKey.values()].sort((a, b) => new Date(a.start || 0) - new Date(b.start || 0));
+                };
+                calendar = calendar && typeof calendar === 'object' ? calendar : {};
+                calendar.todayEvents = mergeCal('todayEvents');
+                calendar.upcoming = mergeCal('upcoming');
+                calendar.calendarUsersScanned = 1 + calendarTargets.length;
+                console.log(
+                  `📅 Calendar: merged ${calendar.todayEvents.length} today + ${calendar.upcoming.length} upcoming from CEO + ${calendarTargets.length} other employees`
+                );
+              }
+            };
+
+            try {
+              await Promise.race([
+                expandEmployees(),
+                new Promise((_, reject) =>
+                  setTimeout(
+                    () => reject(new Error(`Teams/calendar employee expand exceeded ${Math.round(expandTimeoutMs / 1000)}s`)),
+                    expandTimeoutMs
+                  )
+                ),
+              ]);
+            } catch (expandErr) {
+              expandCancelled = true;
+              console.warn(
+                `⚠️ ${expandErr.message} — keeping CEO Teams/calendar only so the mail scan is not discarded`
               );
+              // Freeze CEO-only copies so a late expand cannot mutate the returned payload.
+              if (teams && typeof teams === 'object') {
+                teams = {
+                  ...teams,
+                  recentMessages: [...(teams.recentMessages || [])],
+                  _employeeExpandTimeout: true,
+                };
+              }
+              if (calendar && typeof calendar === 'object') {
+                calendar = {
+                  ...calendar,
+                  todayEvents: [...(calendar.todayEvents || [])],
+                  upcoming: [...(calendar.upcoming || [])],
+                  _employeeExpandTimeout: true,
+                };
+              }
             }
           }
           channels.teams = teams;
@@ -3104,6 +3340,8 @@ app.get('/health', (req, res) => {
           }
         : null;
     })(),
+    briefingSnapshot: briefingSnapshotHealth(),
+    briefingMinMailboxes: BRIEFING_MIN_MAILBOXES,
     channelCache: {
       ready: !!getCachedChannelData(),
       ageSec: channelDataCache.timestamp ? Math.round((Date.now() - channelDataCache.timestamp) / 1000) : null,
@@ -3751,8 +3989,16 @@ app.post('/webhook/whatsapp', async (req, res) => {
 
       let response;
 
-      // ONLY "brief" or "briefing" triggers email briefing. Everything else goes to Claude (including "summary", "updates", "provide a summary").
-      const wantsBriefing = lowerBody === 'brief' || lowerBody === 'briefing';
+      // Short briefing commands → full company-wide pack. Longer freeform chat stays on the agent path.
+      const wantsBriefing =
+        lowerBody === 'brief' ||
+        lowerBody === 'briefing' ||
+        lowerBody === 'status' ||
+        lowerBody === 'morning brief' ||
+        lowerBody === 'morning briefing' ||
+        lowerBody === 'evening brief' ||
+        lowerBody === 'evening briefing' ||
+        /^(please\s+)?(send\s+)?(me\s+)?(a\s+)?(morning\s+|evening\s+|company[- ]wide\s+)?brief(ing)?\s*!?\s*$/.test(lowerBody);
       if (wantsBriefing) {
         const adminEmail = getAdminEmail();
         try {
@@ -3957,7 +4203,21 @@ Or ask me anything! You can also send a voice note. Examples:
               }
             }
             } else {
-              channelData = await fetchAllChannelDataForContext();
+              // Company-wide chat (not an explicit "brief"): prefer last-good full snapshot over the
+              // lean ~8-mailbox cache / 12-user cloud pull so Claude is not alphabet-truncated mid-tenant.
+              const snap = loadBriefingChannelSnapshot();
+              if (snap?.data) {
+                channelData = snap.data;
+                console.log(`📦 WhatsApp company-wide: using briefing snapshot (${snap.mailboxes} mailboxes, age ${snap.ageSec}s)`);
+              } else {
+                const cached = getCachedChannelData();
+                if (cached) {
+                  channelData = cached;
+                  console.log('📦 WhatsApp company-wide: no snapshot — using lean channel cache (coverage will be thin)');
+                } else {
+                  channelData = await fetchAllChannelDataForContext();
+                }
+              }
             }
             if (channelData.companies?.length) {
               const mailboxListChat = [];
@@ -4037,10 +4297,28 @@ Or ask me anything! You can also send a voice note. Examples:
               } else if (multiSubjectHint) {
                 jsonStr = `[${multiSubjectHint.trim()}]${jsonStr}`;
               }
-              const ctxLimit = IS_CLOUD
-                ? (employeeNames.length ? 45000 : 30000)
-                : (employeeNames.length ? 120000 : 60000);
-              contextStr = jsonStr.length > ctxLimit ? jsonStr.slice(0, ctxLimit) + '\n...[truncated]' : jsonStr;
+              if (employeeNames.length) {
+                const ctxLimit = IS_CLOUD ? 45000 : 120000;
+                contextStr = jsonStr.length > ctxLimit ? jsonStr.slice(0, ctxLimit) + '\n...[truncated]' : jsonStr;
+              } else {
+                // Company-wide: never alphabet-truncate raw multi-company JSON (cuts mid-tenant).
+                const cfgWa = loadConfig();
+                const ceoEmailsWa = [
+                  cfgWa?.ceo?.email,
+                  process.env.CEO_EMAIL,
+                  ...(channelData.companies || []).map((c) => c.channels?.email?.adminEmail),
+                  'deepesh.vellore@jerseytechpartners.com',
+                ].filter(Boolean);
+                const packedWa = buildBalancedBriefingContext(channelData, {
+                  ctxLimit: IS_CLOUD ? getCloudBriefingCaps().ctxChars : 120000,
+                  ceoEmails: ceoEmailsWa,
+                });
+                const uniqueN = packedWa.uniqueMailboxes?.length || countUniqueMailboxes(channelData);
+                const thinNote = uniqueN < BRIEFING_MIN_MAILBOXES
+                  ? `\n[COVERAGE: only ${uniqueN} unique mailboxes in this dataset. Say so explicitly. For a full company-wide scan reply "brief". Do not invent missing tenants or mailboxes.]\n`
+                  : `\n[COVERAGE: ${uniqueN} unique mailboxes (deduped). Do not re-list the same person under multiple companies. For a formal delta brief reply "brief".]\n`;
+                contextStr = `${thinNote}${packedWa.contextStr}`;
+              }
               // Store summary for /api/debug/enterprise-preview
               const users = [];
               let msgCount = 0;
