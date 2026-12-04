@@ -1,5 +1,5 @@
 /** Version marker - bump to verify new code is deployed */
-const BACKEND_VERSION = '2026-12-03-fix-silent-replies';
+const BACKEND_VERSION = '2026-12-03-whatsapp-briefing-content';
 
 /** Cloud caps for cross-mailbox sender search (was 80×100 and hung after WhatsApp ack). */
 function getTargetedSearchLimits(comprehensive, employeeCount = 1) {
@@ -287,14 +287,35 @@ async function sendCompliantEmail({ to, subject, html, text, kind = 'transaction
 // Helper: send email briefing to admin (from config). Optional customHtml; otherwise includes company status.
 // Scheduled briefings are commercial/relationship digests — include full CAN-SPAM footer.
 async function sendEmailBriefing(toEmail, subjectSuffix = '', customHtml = null, opts = {}) {
-  if (!toEmail) return;
+  if (!toEmail) return { sent: false, reason: 'no_recipient' };
   const kind = opts.kind || (String(subjectSuffix).includes('requested') || String(subjectSuffix).includes('Test') ? 'transactional' : 'commercial');
   const subject = `☀️ Briefing ${subjectSuffix} - ${new Date().toLocaleDateString()} ${new Date().toLocaleTimeString()}`;
   const hasCustom = customHtml != null && customHtml !== '' && String(customHtml).trim() !== 'null';
   const companyBlock = hasCustom ? customHtml : getCompanyBriefingHtml();
   if (!hasCustom) console.log('📧 sendEmailBriefing: no custom content — using getCompanyBriefingHtml() [All systems operational]');
   const html = `<h2>Strategic AI Advisor Briefing</h2><p>Your daily briefing is ready.</p>${companyBlock}<p>— Your Strategic AI Advisor</p>`;
-  await sendCompliantEmail({ to: toEmail, subject, html, kind });
+  return sendCompliantEmail({ to: toEmail, subject, html, kind });
+}
+
+/** Convert briefing HTML into WhatsApp-friendly plain text. */
+function htmlBriefingToPlainText(html) {
+  if (!html) return '';
+  return String(html)
+    .replace(/<script[\s\S]*?<\/script>/gi, '')
+    .replace(/<style[\s\S]*?<\/style>/gi, '')
+    .replace(/<\/(h[1-6]|p|div|tr|li|ul|ol|br|hr)>/gi, '\n')
+    .replace(/<(br|hr)\s*\/?>/gi, '\n')
+    .replace(/<li[^>]*>/gi, '• ')
+    .replace(/<[^>]+>/g, '')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'")
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
 }
 
 // Generate live briefing HTML (and optional short voice script) from real channel data.
@@ -1778,8 +1799,14 @@ app.get('/api/test/email-briefing', async (req, res) => {
     }
 
     if (toWhatsApp && twilioClient) {
-      const shortLine = voiceSummary ? `\n\n${voiceSummary}` : '';
-      const msg = `📧 Your daily briefing has been sent to your email.${shortLine}\n\nCheck your inbox.`;
+      const body = liveHtml || getBriefingUnavailableHtml('Live data fetch or AI summary failed.');
+      const plain = htmlBriefingToPlainText(body) || (voiceSummary || 'Briefing generated with no readable content.');
+      const waMax = IS_CLOUD ? 3500 : 6000;
+      const waBrief = plain.length > waMax ? `${plain.slice(0, waMax).trim()}\n\n…(truncated on WhatsApp)` : plain;
+      const emailLine = result.email
+        ? `\n\n📧 Also emailed to ${result.emailTo}.`
+        : (toEmail ? '\n\n📧 Email was not sent (check SendGrid/SMTP).' : '');
+      const msg = `📊 Briefing\n\n${waBrief}${emailLine}`;
       await sendWhatsApp(msg, false, `whatsapp:${toWhatsApp.replace(/^\+/, '').replace(/^whatsapp:/i, '')}`);
       result.whatsapp = true;
       result.whatsappTo = toWhatsApp;
@@ -3028,19 +3055,41 @@ app.post('/webhook/whatsapp', async (req, res) => {
       const wantsBriefing = lowerBody === 'brief' || lowerBody === 'briefing';
       if (wantsBriefing) {
         const adminEmail = getAdminEmail();
-        if (adminEmail && (useSendGrid || emailTransporter)) {
-          try {
-            const out = await generateLiveBriefingHtml('morning');
-            const liveHtml = out && (typeof out === 'string' ? out : out.html);
-            const body = liveHtml || getBriefingUnavailableHtml('Live data fetch or AI summary failed.');
-            await sendEmailBriefing(adminEmail, '(requested via WhatsApp)', body);
-            response = `📊 Live briefing sent to ${adminEmail}.\n\nCheck your inbox for what you need to be aware of.`;
-          } catch (e) {
-            console.error('Email briefing failed:', e.message);
-            response = '📊 Briefing failed: ' + e.message + '. Check config and try again.';
+        try {
+          const out = await generateLiveBriefingHtml('morning');
+          const liveHtml = out && (typeof out === 'string' ? out : out.html);
+          const body = liveHtml || getBriefingUnavailableHtml('Live data fetch or AI summary failed.');
+          const plain = htmlBriefingToPlainText(body) || 'Briefing generated, but no readable content was returned.';
+          // Cap WhatsApp body so we don't spam 10+ chunks; email still gets the full HTML.
+          const waMax = IS_CLOUD ? 3500 : 6000;
+          const waBrief = plain.length > waMax
+            ? `${plain.slice(0, waMax).trim()}\n\n…(truncated on WhatsApp — full briefing is in email when delivery succeeds)`
+            : plain;
+
+          let emailNote = '';
+          if (adminEmail && (useSendGrid || emailTransporter)) {
+            try {
+              const emailResult = await sendEmailBriefing(adminEmail, '(requested via WhatsApp)', body);
+              if (emailResult?.sent) {
+                emailNote = `\n\n📧 Also emailed to ${adminEmail} (check inbox/spam if it isn't there yet).`;
+              } else {
+                emailNote = `\n\n📧 Email not delivered (${emailResult?.reason || 'unknown'}). Briefing is above on WhatsApp.`;
+                console.warn('📧 WhatsApp briefing: email not delivered:', emailResult?.reason || emailResult);
+              }
+            } catch (emailErr) {
+              emailNote = `\n\n📧 Email send failed: ${emailErr.message}. Briefing is above on WhatsApp.`;
+              console.error('Email briefing failed:', emailErr.message);
+            }
+          } else if (adminEmail) {
+            emailNote = '\n\n📧 Email not configured on the backend, so this briefing is WhatsApp-only.';
+          } else {
+            emailNote = '\n\n📧 No admin email set in Config — WhatsApp-only briefing.';
           }
-        } else {
-          response = '📊 Set your email in Config Dashboard to receive live briefings.';
+
+          response = `📊 Briefing\n\n${waBrief}${emailNote}`;
+        } catch (e) {
+          console.error('WhatsApp briefing failed:', e.message);
+          response = '📊 Briefing failed: ' + e.message + '. Check config and try again.';
         }
       } else if (lowerBody === 'critical' || lowerBody === 'urgent') {
         response = '✅ No critical items detected.\n\nAll clear! I\'ll alert you immediately if anything urgent comes up.';
@@ -7233,27 +7282,40 @@ function startMonitoring(boundPort) {
     const voiceEnabled = (c?.briefings?.voiceMorning ?? process.env.VOICE_MORNING_BRIEFING) !== 'false';
     const wantVoice = voiceEnabled && !!(twilioClient && process.env.CEO_PHONE_NUMBER);
     let voiceSummary = null;
+    let briefingHtml = null;
+    let emailSent = false;
+    try {
+      const out = await generateLiveBriefingHtml('morning', { includeVoiceSummary: wantVoice });
+      briefingHtml = out && (typeof out === 'string' ? out : out.html);
+      if (out && typeof out === 'object' && out.voiceSummary) voiceSummary = out.voiceSummary;
+    } catch (e) {
+      console.error('Morning briefing generation failed:', e.message);
+    }
+    const body = briefingHtml || getBriefingUnavailableHtml('Live data fetch or AI summary failed.');
     if (adminEmail && emailEnabled && (useSendGrid || emailTransporter)) {
       try {
-        const out = await generateLiveBriefingHtml('morning', { includeVoiceSummary: wantVoice });
-        const liveHtml = out && (typeof out === 'string' ? out : out.html);
-        if (out && typeof out === 'object' && out.voiceSummary) voiceSummary = out.voiceSummary;
-        const body = liveHtml || getBriefingUnavailableHtml('Live data fetch or AI summary failed.');
-        await sendEmailBriefing(adminEmail, '(Morning)', body);
+        const emailResult = await sendEmailBriefing(adminEmail, '(Morning)', body);
+        emailSent = !!emailResult?.sent;
       } catch (e) {
         console.error('Morning briefing email failed:', e.message);
       }
     }
     if (voiceEnabled && twilioClient && process.env.CEO_PHONE_NUMBER) {
       try {
-        const script = voiceSummary || 'Your detailed briefing has been sent to your email. Have a productive day.';
+        const script = voiceSummary || 'Your morning briefing is ready on WhatsApp.';
         await makeVoiceCall(`Good morning. This is your Strategic AI Advisor. ${script}`);
       } catch (e) {
         console.error('Morning voice briefing failed:', e.message);
       }
     }
     try {
-      await sendWhatsApp('☀️ Good morning! Your live briefing has been sent by email. Have a productive day!', false);
+      const plain = htmlBriefingToPlainText(body) || 'Morning briefing is ready.';
+      const waMax = IS_CLOUD ? 3500 : 6000;
+      const waBrief = plain.length > waMax ? `${plain.slice(0, waMax).trim()}\n\n…(truncated on WhatsApp)` : plain;
+      const emailLine = emailSent
+        ? `\n\n📧 Also emailed to ${adminEmail}.`
+        : (adminEmail && emailEnabled ? '\n\n📧 Email was not delivered — briefing is above on WhatsApp.' : '');
+      await sendWhatsApp(`☀️ Good morning — briefing\n\n${waBrief}${emailLine}`, false);
     } catch (_) {}
   });
 
