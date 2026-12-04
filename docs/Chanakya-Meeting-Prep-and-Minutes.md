@@ -157,4 +157,6 @@ python3 docs/_build_chanakya_meetings_guide.py
 
 ## Visual guide
 
-For console screenshots and sample WhatsApp/email message graphics for every agent, download **[Lobster-Console-Visual-Operators-Guide.docx](./Lobster-Console-Visual-Operators-Guide.docx)**.
+Console screenshots and sample WhatsApp/email graphics for every agent (including Chanakya) are in the main deployment guide:
+
+**[Lobster-Console-Agents-Cloud-Deployment-Guide.docx](./Lobster-Console-Agents-Cloud-Deployment-Guide.docx)** (Parts A, D, and E).

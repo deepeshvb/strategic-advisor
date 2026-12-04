@@ -1,19 +1,11 @@
-# Lobster Console — Visual Operators Guide
+# Lobster Console — Visual Operators Guide (merged)
 
-**Canonical file:** [Lobster-Console-Visual-Operators-Guide.docx](./Lobster-Console-Visual-Operators-Guide.docx)
+Visual screenshots and sample messages now live **inside** the main deployment guide:
 
-Visual Word guide with:
+**[Lobster-Console-Agents-Cloud-Deployment-Guide.docx](./Lobster-Console-Agents-Cloud-Deployment-Guide.docx)**
 
-- Console configuration screenshots (General, Chief of Staff, Chanakya, Henry, Beer Mule, StarkNavigator, Kandidly)
-- Chanakya meeting prep + minutes UI crops
-- Sample WhatsApp / email message graphics and delivery channels for each agent
+- Part A — channel map (where each agent sends messages)
+- Part D — Console UI screenshots per agent
+- Part E — sample WhatsApp / email messages with delivery channels
 
-Production console: https://strategic-advisor.vercel.app  
-Backend health: https://webhook.lobstermoltys.com/health
-
-```bash
-python3 docs/_generate_sample_message_graphics.py
-# optional live UI shots:
-# node docs/_capture_console_screenshots.mjs
-python3 docs/_build_visual_operators_guide.py
-```
+This separate file is kept only as a pointer so old links do not break.
