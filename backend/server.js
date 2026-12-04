@@ -371,23 +371,32 @@ function buildBalancedBriefingContext(channelData, opts = {}) {
   const calendarEvents = [];
   for (const c of channelData.companies || []) {
     for (const m of c.channels?.teams?.recentMessages || []) {
+      const preview = (m.preview || m.bodyPreview || m.text || m.body || '').toString().replace(/\s+/g, ' ').trim();
+      if (!preview && !m.subject) continue;
       teamsMsgs.push({
         company: c.company || c.name,
         team: m.team,
         channel: m.channel,
-        from: m.from,
+        from: m.from || m.fromName,
         created: m.created,
-        preview: (m.preview || m.bodyPreview || m.text || '').toString().slice(0, 120),
+        preview: preview.slice(0, 180),
       });
     }
-    for (const e of c.channels?.calendar?.events || c.channels?.calendar?.upcoming || []) {
+    const calItems = [
+      ...(c.channels?.calendar?.todayEvents || []),
+      ...(c.channels?.calendar?.upcoming || []),
+      ...(c.channels?.calendar?.events || []),
+    ];
+    for (const e of calItems) {
       calendarEvents.push({
         company: c.company || c.name,
         subject: e.subject,
         start: e.start,
         end: e.end,
-        organizer: e.organizer,
+        location: e.location || null,
+        organizer: e.organizer || null,
         attendees: (e.attendees || []).slice(0, 8),
+        preview: (e.bodyPreview || e.preview || '').toString().replace(/\s+/g, ' ').trim().slice(0, 160) || null,
       });
     }
   }
@@ -396,19 +405,19 @@ function buildBalancedBriefingContext(channelData, opts = {}) {
 Teams messages in dataset: ${teamsMsgs.length}. Calendar events: ${calendarEvents.length}.
 Cover the WHOLE company. Highlight threads where ceoCopied=false (CEO not on to/cc). Do not pretend only the CEO mailbox exists.]`;
 
-  // Budget: header + teams/calendar + fair split across mailboxes
-  let remaining = Math.max(8000, ctxLimit - rosterLine.length - 500);
-  const sideBudget = Math.min(12000, Math.floor(remaining * 0.18));
+  // Reserve Teams/calendar first so mailbox packing cannot wipe channel detail at the end of JSON.
+  let remaining = Math.max(8000, ctxLimit - rosterLine.length - 800);
+  const sideBudget = Math.min(22000, Math.floor(remaining * 0.28));
   const teamsSlice = [];
   let sideUsed = 2;
-  for (const t of teamsMsgs.slice(0, 40)) {
+  for (const t of teamsMsgs.slice(0, 60)) {
     const piece = JSON.stringify(t);
     if (sideUsed + piece.length + 1 > sideBudget) break;
     teamsSlice.push(t);
     sideUsed += piece.length + 1;
   }
   const calSlice = [];
-  for (const e of calendarEvents.slice(0, 30)) {
+  for (const e of calendarEvents.slice(0, 40)) {
     const piece = JSON.stringify(e);
     if (sideUsed + piece.length + 1 > sideBudget) break;
     calSlice.push(e);
@@ -418,7 +427,7 @@ Cover the WHOLE company. Highlight threads where ceoCopied=false (CEO not on to/
 
   const ceoBuckets = mailboxBuckets.filter((b) => b.isCeo);
   const otherBuckets = mailboxBuckets.filter((b) => !b.isCeo);
-  const ceoBudget = Math.min(Math.floor(remaining * 0.22), 18000);
+  const ceoBudget = Math.min(Math.floor(remaining * 0.2), 16000);
   const otherBudget = remaining - ceoBudget;
 
   function packBuckets(buckets, budget) {
@@ -463,24 +472,38 @@ Cover the WHOLE company. Highlight threads where ceoCopied=false (CEO not on to/
   const packedOthers = packBuckets(otherBuckets, otherBudget);
   const notCopiedTotal = [...packedCeo, ...packedOthers].reduce((s, b) => s + (b.notCopiedCount || 0), 0);
 
+  // Put teams/calendar BEFORE large mailbox arrays so a hard char cut cannot drop channel text.
   const payload = {
     mailboxesIncluded: uniqueMailboxes.length,
     notCopiedMessagesIncluded: notCopiedTotal,
     teamsMessageCount: teamsSlice.length,
     calendarEventCount: calSlice.length,
-    ceoMailboxes: packedCeo,
-    employeeMailboxes: packedOthers,
     teams: teamsSlice,
     calendar: calSlice,
+    ceoMailboxes: packedCeo,
+    employeeMailboxes: packedOthers,
   };
 
-  const jsonStr = JSON.stringify(payload, null, 2);
-  const contextStr = `${rosterLine}\n\n${jsonStr.length > ctxLimit ? jsonStr.slice(0, ctxLimit) + '\n...[truncated after balanced pack]' : jsonStr}`;
+  let jsonStr = JSON.stringify(payload, null, 2);
+  // If still over limit, shrink employee mailboxes first (keep teams/calendar intact).
+  while (rosterLine.length + 2 + jsonStr.length > ctxLimit && payload.employeeMailboxes.length) {
+    const last = payload.employeeMailboxes[payload.employeeMailboxes.length - 1];
+    if (last.messages?.length) last.messages.pop();
+    else payload.employeeMailboxes.pop();
+    jsonStr = JSON.stringify(payload, null, 2);
+  }
+  while (rosterLine.length + 2 + jsonStr.length > ctxLimit && payload.ceoMailboxes.length) {
+    const last = payload.ceoMailboxes[payload.ceoMailboxes.length - 1];
+    if (last.messages?.length) last.messages.pop();
+    else payload.ceoMailboxes.pop();
+    jsonStr = JSON.stringify(payload, null, 2);
+  }
+  const contextStr = `${rosterLine}\n\n${jsonStr}`;
   console.log(
     `📊 Briefing context pack: ${uniqueMailboxes.length} mailboxes, ` +
     `${packedCeo.reduce((s, b) => s + b.messages.length, 0)} CEO msgs, ` +
     `${packedOthers.reduce((s, b) => s + b.messages.length, 0)} employee msgs, ` +
-    `${notCopiedTotal} not-copied, ${teamsSlice.length} Teams, ${calSlice.length} calendar, ${contextStr.length} chars`
+    `${notCopiedTotal} not-copied, ${teamsSlice.length} Teams (with text), ${calSlice.length} calendar, ${contextStr.length} chars`
   );
   return {
     contextStr,
