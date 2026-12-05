@@ -1,5 +1,5 @@
 /** Version marker - bump to verify new code is deployed */
-const BACKEND_VERSION = '2026-12-04-weekly-review-full-week';
+const BACKEND_VERSION = '2026-12-05-weekly-review-full-tenant';
 
 /** Effective cloud briefing Graph caps (safe to expose on /health — not secrets). */
 function getCloudBriefingCaps() {
@@ -718,6 +718,7 @@ function buildBalancedBriefingContext(channelData, opts = {}) {
       });
     }
     const calItems = [
+      ...(c.channels?.calendar?.pastEvents || []).map((e) => ({ ...e, when: 'past' })),
       ...(c.channels?.calendar?.todayEvents || []).map((e) => ({ ...e, when: 'today' })),
       ...(c.channels?.calendar?.upcoming || []).map((e) => ({ ...e, when: e.when || 'upcoming' })),
       ...(c.channels?.calendar?.events || []).map((e) => ({ ...e, when: e.when || 'upcoming' })),
@@ -792,10 +793,12 @@ function buildBalancedBriefingContext(channelData, opts = {}) {
   ];
   const calAnnotated = calendarEvents.map((e) => annotateDelta({ ...e, s: e.s, f: e.org }, 'cal'));
   const calOrdered = [
+    ...calAnnotated.filter((e) => e.when === 'past' && e.status === 'new'),
+    ...calAnnotated.filter((e) => e.when === 'past' && e.status !== 'new'),
     ...calAnnotated.filter((e) => e.when === 'today' && e.status === 'new'),
     ...calAnnotated.filter((e) => e.when === 'today' && e.status !== 'new'),
-    ...calAnnotated.filter((e) => e.when !== 'today' && e.status === 'new'),
-    ...calAnnotated.filter((e) => e.when !== 'today' && e.status !== 'new'),
+    ...calAnnotated.filter((e) => e.when !== 'today' && e.when !== 'past' && e.status === 'new'),
+    ...calAnnotated.filter((e) => e.when !== 'today' && e.when !== 'past' && e.status !== 'new'),
   ];
 
   const rosterLine = `[BRIEFING SCOPE]
@@ -1957,7 +1960,14 @@ async function testCompanyChannels(company, { fetchTeamsData, fetchMailData, fet
 /** Fetch real channel data - ENTERPRISE-WIDE (all users' email) + Teams, Calendar, SharePoint. Runs in parallel for speed. */
 async function fetchAllChannelDataForContext(employeeNameOrNames = null, options = {}) {
   const employeeNames = Array.isArray(employeeNameOrNames) ? employeeNameOrNames : (employeeNameOrNames ? [employeeNameOrNames] : []);
-  const { comprehensive = false, daysBack = 90, receivedSince: optionsReceivedSince, cacheMode = false, briefingMode = false } = options;
+  const {
+    comprehensive = false,
+    daysBack = 90,
+    receivedSince: optionsReceivedSince,
+    cacheMode = false,
+    briefingMode = false,
+    calendarLookbackDays = 0,
+  } = options;
   // Lean channel cache should not race for 60 minutes — keep a shorter timeout so CoS remediations finish.
   const FETCH_TIMEOUT_MS = cacheMode
     ? Math.max(60_000, parseInt(process.env.CHANNEL_CACHE_FETCH_TIMEOUT_MS, 10) || 300_000) // 5 min default
@@ -2214,12 +2224,17 @@ async function fetchAllChannelDataForContext(employeeNameOrNames = null, options
                 sourceUser: ceoUpn,
               }
             : { includeChats: true, maxChats: 12, maxChatMessages: 8, sourceUser: ceoUpn };
+          const calLookback = Math.max(0, Math.min(30, parseInt(calendarLookbackDays, 10) || 0));
           let [teams, calendar, sharepoint] = await Promise.all([
             ch.teams?.enabled
               ? fetchTeamsData(companyCreds.tenantId, companyCreds.azureAppId, companyCreds.clientSecret, ceoUpn, briefingTeamsOpts).catch((e) => ({ error: e.message }))
               : {},
             ch.calendar?.enabled
-              ? fetchCalendarData(companyCreds.tenantId, companyCreds.azureAppId, companyCreds.clientSecret, ch.calendar.userPrincipalName || ceoUpn, { sourceUser: ch.calendar.userPrincipalName || ceoUpn }).catch((e) => ({ error: e.message }))
+              ? fetchCalendarData(companyCreds.tenantId, companyCreds.azureAppId, companyCreds.clientSecret, ch.calendar.userPrincipalName || ceoUpn, {
+                  sourceUser: ch.calendar.userPrincipalName || ceoUpn,
+                  lookbackDays: calLookback,
+                  maxEvents: calLookback > 0 ? 40 : 25,
+                }).catch((e) => ({ error: e.message }))
               : {},
             (briefingMode || !hasOutlookMonitorAll) && ch.sharepoint?.enabled
               ? fetchSharePointData(companyCreds.tenantId, companyCreds.azureAppId, companyCreds.clientSecret, ch.sharepoint?.sharePointUrl).catch((e) => ({ error: e.message }))
@@ -2294,7 +2309,7 @@ async function fetchAllChannelDataForContext(employeeNameOrNames = null, options
                     companyCreds.azureAppId,
                     companyCreds.clientSecret,
                     upn,
-                    { maxEvents: 20, sourceUser: upn }
+                    { maxEvents: calLookback > 0 ? 30 : 20, lookbackDays: calLookback, sourceUser: upn }
                   ).catch(() => ({}))
                 );
                 if (expandCancelled) return;
@@ -2325,11 +2340,12 @@ async function fetchAllChannelDataForContext(employeeNameOrNames = null, options
                   return [...byKey.values()].sort((a, b) => new Date(a.start || 0) - new Date(b.start || 0));
                 };
                 calendar = calendar && typeof calendar === 'object' ? calendar : {};
+                calendar.pastEvents = mergeCal('pastEvents');
                 calendar.todayEvents = mergeCal('todayEvents');
                 calendar.upcoming = mergeCal('upcoming');
                 calendar.calendarUsersScanned = 1 + calendarTargets.length;
                 console.log(
-                  `📅 Calendar: merged ${calendar.todayEvents.length} today + ${calendar.upcoming.length} upcoming from CEO + ${calendarTargets.length} other employees`
+                  `📅 Calendar: merged ${calendar.pastEvents?.length || 0} past + ${calendar.todayEvents.length} today + ${calendar.upcoming.length} upcoming from CEO + ${calendarTargets.length} other employees`
                 );
               }
             };
@@ -2360,6 +2376,7 @@ async function fetchAllChannelDataForContext(employeeNameOrNames = null, options
               if (calendar && typeof calendar === 'object') {
                 calendar = {
                   ...calendar,
+                  pastEvents: [...(calendar.pastEvents || [])],
                   todayEvents: [...(calendar.todayEvents || [])],
                   upcoming: [...(calendar.upcoming || [])],
                   _employeeExpandTimeout: true,
@@ -3666,6 +3683,16 @@ app.post('/api/meeting-prep', express.json(), async (req, res) => {
 
 // ----- Chanakya: Weekly review — full-tenant past week + next-week prep; email + WhatsApp -----
 const WEEKLY_REVIEW_TZ = process.env.WEEKLY_REVIEW_TIMEZONE || process.env.VOICE_QUIET_TIMEZONE || 'America/New_York';
+/** Prefer a fresh full briefing snapshot over a second Graph pull (evening brief often just ran). */
+const WEEKLY_REVIEW_FRESH_SNAPSHOT_MS = Math.max(
+  30 * 60 * 1000,
+  parseInt(process.env.WEEKLY_REVIEW_FRESH_SNAPSHOT_MS, 10) || 6 * 60 * 60 * 1000
+);
+/** Allow older snapshots when live pull is thin/skipped (morning → evening gap can exceed 12h). */
+const WEEKLY_REVIEW_SNAPSHOT_MAX_AGE_MS = Math.max(
+  BRIEFING_SNAPSHOT_MAX_AGE_MS,
+  parseInt(process.env.WEEKLY_REVIEW_SNAPSHOT_MAX_AGE_MS, 10) || 36 * 60 * 60 * 1000
+);
 const WEEKLY_REVIEW_SYSTEM_PROMPT = `You are Chanakya, CEO strategic assistant. You receive a COMPANY-WIDE pack covering the past ~7 days across employee mailboxes (monitorAll), Teams, and calendars — plus upcoming calendar for the next week.
 
 Produce a concise **Weekly Review** in markdown with exactly these four sections:
@@ -3680,50 +3707,140 @@ Produce a concise **Weekly Review** in markdown with exactly these four sections
 
 Start with a one-line **Scope** note: mailboxes scanned, companies present, and date range implied by the data. Use clear headings. Output markdown only.`;
 
+/**
+ * Trim mail + Teams to the past N days after a FULL tenant pull.
+ * Do NOT apply receivedSince on Graph for weekly review — that OData filter failed for most
+ * employee mailboxes and collapsed coverage to the CEO-only merge (live-thin(1)).
+ */
+function filterChannelDataToRecentWindow(channelData, { daysBack = 7 } = {}) {
+  if (!channelData?.companies?.length) return channelData;
+  const sinceMs = Date.now() - Math.max(1, daysBack) * 24 * 60 * 60 * 1000;
+  const companies = channelData.companies.map((c) => {
+    const channels = { ...(c.channels || {}) };
+    if (channels.email?.byUser) {
+      channels.email = {
+        ...channels.email,
+        byUser: channels.email.byUser.map((u) => ({
+          ...u,
+          messages: (u.messages || []).filter((m) => {
+            const t = Date.parse(m.received || m.r || '');
+            return !Number.isFinite(t) || t >= sinceMs;
+          }),
+        })),
+      };
+    }
+    if (channels.teams?.recentMessages) {
+      channels.teams = {
+        ...channels.teams,
+        recentMessages: channels.teams.recentMessages.filter((m) => {
+          const t = Date.parse(m.created || m.at || '');
+          return !Number.isFinite(t) || t >= sinceMs;
+        }),
+      };
+    }
+    // Keep calendar (past/today/upcoming) as fetched — lookback already scoped for weekly.
+    return { ...c, channels };
+  });
+  return { ...channelData, companies, _weekWindowDays: daysBack };
+}
+
 async function runWeeklyReview() {
   const daysBack = 7;
-  const receivedSince = getReceivedSinceISO(daysBack);
   const todayEt = new Date().toLocaleDateString('en-CA', { timeZone: WEEKLY_REVIEW_TZ });
-  console.log(`📋 Chanakya weekly review: fetching full-tenant pack (past ${daysBack}d since ${receivedSince}, tz=${WEEKLY_REVIEW_TZ})…`);
+  console.log(
+    `📋 Chanakya weekly review: full-tenant pack (past ${daysBack}d + next-week calendar, tz=${WEEKLY_REVIEW_TZ})…`
+  );
 
   let channelData = null;
   let dataSource = 'live';
-  channelData = await withHeavyFetch('weekly-review', () =>
-    fetchAllChannelDataForContext(null, {
-      briefingMode: true,
-      cacheMode: false,
-      daysBack,
-      receivedSince,
-    })
-  );
-  if (!channelData) {
-    console.warn('📋 Weekly review: heavy fetch skipped — trying full briefing snapshot');
-  } else if (channelData._fetchTimeout || channelData._error) {
-    console.warn(`📋 Weekly review: dedicated fetch failed (${channelData._fetchTimeout ? 'timeout' : channelData._error})`);
-    channelData = null;
+
+  // 1) Prefer a fresh full snapshot (e.g. evening briefing just finished) — avoid racing a second 300-mailbox pull.
+  const freshSnap = loadBriefingChannelSnapshot({ maxAgeMs: WEEKLY_REVIEW_FRESH_SNAPSHOT_MS });
+  if (freshSnap?.data && freshSnap.mailboxes >= BRIEFING_MIN_MAILBOXES) {
+    channelData = freshSnap.data;
+    dataSource = `snapshot-fresh(${freshSnap.mailboxes}@${freshSnap.ageSec}s)`;
+    console.log(
+      `📋 Weekly review: using fresh full briefing snapshot (${freshSnap.mailboxes} mailboxes, age ${freshSnap.ageSec}s)`
+    );
   } else {
-    const mailboxes = countUniqueMailboxes(channelData);
-    console.log(`📋 Weekly review: live company-wide fetch — ${mailboxes} unique mailboxes`);
-    if (mailboxes < BRIEFING_MIN_MAILBOXES) {
-      const snap = loadBriefingChannelSnapshot();
-      if (snap?.data) {
-        channelData = snap.data;
-        dataSource = `snapshot-prefer(${snap.mailboxes}@${snap.ageSec}s)-live-was-${mailboxes}`;
-        console.warn(`📋 Weekly review: thin live pull (${mailboxes}); using full briefing snapshot`);
-      } else {
-        dataSource = `live-thin(${mailboxes})`;
-      }
+    // 2) Same Graph path as daily briefs — NO receivedSince on Graph (week window applied after).
+    channelData = await withHeavyFetch('weekly-review', () =>
+      fetchAllChannelDataForContext(null, {
+        briefingMode: true,
+        cacheMode: false,
+        calendarLookbackDays: daysBack,
+      })
+    );
+    if (!channelData) {
+      console.warn('📋 Weekly review: heavy fetch skipped — trying full briefing snapshot');
+    } else if (channelData._fetchTimeout || channelData._error) {
+      console.warn(
+        `📋 Weekly review: dedicated fetch failed (${channelData._fetchTimeout ? 'timeout' : channelData._error})`
+      );
+      channelData = null;
     } else {
-      dataSource = 'live';
+      const mailboxes = countUniqueMailboxes(channelData);
+      console.log(`📋 Weekly review: live company-wide fetch — ${mailboxes} unique mailboxes`);
+      if (mailboxes < BRIEFING_MIN_MAILBOXES) {
+        const snap = loadBriefingChannelSnapshot({ maxAgeMs: WEEKLY_REVIEW_SNAPSHOT_MAX_AGE_MS });
+        if (snap?.data) {
+          channelData = snap.data;
+          dataSource = `snapshot-prefer(${snap.mailboxes}@${snap.ageSec}s)-live-was-${mailboxes}`;
+          console.warn(`📋 Weekly review: thin live pull (${mailboxes}); using full briefing snapshot`);
+        } else {
+          dataSource = `live-thin(${mailboxes})`;
+        }
+      } else {
+        dataSource = 'live';
+        const teamsMessages = (channelData.companies || []).reduce(
+          (s, c) => s + (c.channels?.teams?.recentMessages?.length || 0),
+          0
+        );
+        const calendarEvents = (channelData.companies || []).reduce((s, c) => {
+          const cal = c.channels?.calendar || {};
+          return (
+            s +
+            (cal.pastEvents?.length || 0) +
+            (cal.todayEvents?.length || 0) +
+            (cal.upcoming?.length || 0) +
+            (cal.events?.length || 0)
+          );
+        }, 0);
+        saveBriefingChannelSnapshot(channelData, {
+          teamsMessages,
+          calendarEvents,
+          source: 'weekly-review',
+        });
+      }
     }
   }
+
   if (!channelData?.companies?.length) {
-    const snap = loadBriefingChannelSnapshot();
+    const snap = loadBriefingChannelSnapshot({ maxAgeMs: WEEKLY_REVIEW_SNAPSHOT_MAX_AGE_MS });
     if (snap?.data) {
       channelData = snap.data;
       dataSource = `snapshot(${snap.mailboxes}@${snap.ageSec}s)`;
       console.warn(`📋 Weekly review: using last-good full snapshot (${snap.mailboxes} mailboxes)`);
     }
+  }
+
+  // Absolute ban on thin CEO-only packs when a wider snapshot exists (same as daily briefings).
+  if (channelData?.companies?.length) {
+    const n = countUniqueMailboxes(channelData);
+    if (n < BRIEFING_MIN_MAILBOXES && !String(dataSource).startsWith('snapshot')) {
+      const snap = loadBriefingChannelSnapshot({ maxAgeMs: WEEKLY_REVIEW_SNAPSHOT_MAX_AGE_MS });
+      if (snap?.data) {
+        channelData = snap.data;
+        dataSource = `snapshot-rescue(${snap.mailboxes})-rejected-thin-${n}`;
+        console.warn(`📋 Weekly review: rejected thin dataset (${n}); rescued from snapshot`);
+      } else {
+        console.warn(`📋 Weekly review: thin dataset (${n} mailboxes) and no usable snapshot`);
+      }
+    }
+  }
+
+  if (channelData?.companies?.length) {
+    channelData = filterChannelDataToRecentWindow(channelData, { daysBack });
   }
 
   let contextStr = '';
@@ -5714,9 +5831,9 @@ function ensureChanakyaOperatingDefaults() {
       emailEvening: true,
       frequency: 'daily',
       meetingPrepEnabled: true,
-      // Friday 6pm ET weekly review (full-tenant pack)
+      // Friday 6:30pm ET weekly review (after evening brief) — full-tenant pack
       weeklyReviewDay: typeof cfg.briefings?.weeklyReviewDay === 'number' ? cfg.briefings.weeklyReviewDay : 5,
-      weeklyReviewTime: cfg.briefings?.weeklyReviewTime || '18:00',
+      weeklyReviewTime: cfg.briefings?.weeklyReviewTime || '18:30',
     };
     cfg.monitoring = {
       ...(cfg.monitoring || {}),
@@ -5741,21 +5858,26 @@ function ensureChanakyaOperatingDefaults() {
   }
 }
 
-/** One-time: weekly review defaults to Friday 18:00 America/New_York (was Sunday in early configs). */
+/** One-time: weekly review defaults to Friday 18:30 America/New_York (after evening brief; was Sunday / then 18:00). */
 function ensureWeeklyReviewFridayDefault() {
   try {
     const cfg = loadConfig() || {};
-    if (Number(cfg.weeklyReviewScheduleVersion) >= 1) return;
+    const ver = Number(cfg.weeklyReviewScheduleVersion) || 0;
+    if (ver >= 2) return;
     cfg.briefings = { ...(cfg.briefings || {}) };
     const day = cfg.briefings.weeklyReviewDay;
     // Migrate unset or legacy Sunday (0) default → Friday
     if (day == null || day === '' || Number(day) === 0) {
       cfg.briefings.weeklyReviewDay = 5;
     }
-    if (!cfg.briefings.weeklyReviewTime) cfg.briefings.weeklyReviewTime = '18:00';
-    cfg.weeklyReviewScheduleVersion = 1;
+    const time = String(cfg.briefings.weeklyReviewTime || '').trim();
+    // v1 used 18:00 which raced the evening briefing; stagger to 18:30 unless customized.
+    if (!time || (ver < 2 && (time === '18:00' || time === '18:00:00'))) {
+      cfg.briefings.weeklyReviewTime = '18:30';
+    }
+    cfg.weeklyReviewScheduleVersion = 2;
     fs.writeFileSync(CONFIG_PATH, JSON.stringify(cfg, null, 2), 'utf8');
-    console.log('📅 Weekly review schedule default: Friday 18:00 America/New_York (full-tenant pack)');
+    console.log('📅 Weekly review schedule default: Friday 18:30 America/New_York (full-tenant pack, after evening brief)');
   } catch (e) {
     console.warn('Weekly review schedule default failed:', e.message);
   }
@@ -5834,7 +5956,7 @@ app.get('/api/config', (req, res) => {
         : (cfg?.briefings?.weeklyReviewDay != null && String(cfg.briefings.weeklyReviewDay).trim() !== ''
           ? parseInt(cfg.briefings.weeklyReviewDay, 10)
           : 5),
-      weeklyReviewTime: cfg?.briefings?.weeklyReviewTime ?? '18:00',
+      weeklyReviewTime: cfg?.briefings?.weeklyReviewTime ?? '18:30',
     },
     twilio: {
       phoneNumber: cfg?.twilio?.phoneNumber ?? process.env.TWILIO_PHONE_NUMBER ?? '',
@@ -10054,7 +10176,7 @@ function startMonitoring(boundPort) {
     console.log('📋 Meeting prep: will send 15 minutes before each meeting via email + WhatsApp (check every minute)');
   }
 
-  // Chanakya weekly review: Fri 6pm ET by default — full-tenant week + next-week prep
+  // Chanakya weekly review: Fri 6:30pm ET by default — full-tenant week + next-week prep (after evening brief)
   const weeklyReviewEnabled = cfg?.briefings?.weeklyReviewEnabled === true;
   if (weeklyReviewEnabled) {
     const rawDay = cfg?.briefings?.weeklyReviewDay;
@@ -10064,9 +10186,9 @@ function startMonitoring(boundPort) {
         : (rawDay != null && String(rawDay).trim() !== '' && !Number.isNaN(parseInt(rawDay, 10))
           ? Math.max(0, Math.min(6, parseInt(rawDay, 10)))
           : 5); // default Friday
-    const reviewTime = (cfg?.briefings?.weeklyReviewTime || '18:00').trim();
+    const reviewTime = (cfg?.briefings?.weeklyReviewTime || '18:30').trim();
     const [reviewHour, reviewMin] = reviewTime.split(':').map((n) => parseInt(n, 10) || 0);
-    const cronExpr = `${reviewMin || 0} ${reviewHour || 18} * * ${reviewDay}`;
+    const cronExpr = `${reviewMin || 30} ${reviewHour || 18} * * ${reviewDay}`;
     cron.schedule(
       cronExpr,
       async () => {

@@ -11,6 +11,19 @@ function getReceivedSinceISO(daysBack) {
   d.setUTCDate(d.getUTCDate() - daysBack);
   return d.toISOString();
 }
+
+/**
+ * Graph $filter DateTimeOffset values must be unquoted and without milliseconds
+ * (e.g. receivedDateTime ge 2026-11-27T00:00:00Z). Quoted / ms forms fail for many
+ * mailboxes and were silently skipped → CEO-only packs.
+ */
+function toGraphDateTimeFilter(field, isoOrDate) {
+  if (!isoOrDate) return null;
+  const d = new Date(isoOrDate);
+  if (!Number.isFinite(d.getTime())) return null;
+  const iso = d.toISOString().replace(/\.\d{3}Z$/, 'Z');
+  return `${field} ge ${iso}`;
+}
 import { Client } from '@microsoft/microsoft-graph-client';
 import 'isomorphic-fetch';
 
@@ -344,7 +357,7 @@ export async function fetchMailInboxAndSentForUser(tenantId, clientId, clientSec
       user: user.displayName || user.mail || user.userPrincipalName,
       userEmail: user.mail || user.userPrincipalName,
     });
-    const dateFilter = receivedSince ? `receivedDateTime ge '${receivedSince}'` : null;
+    const dateFilter = toGraphDateTimeFilter('receivedDateTime', receivedSince);
     const inboxReq = client.api(`/users/${user.id}/mailFolders/inbox/messages`)
       .select('subject,from,toRecipients,ccRecipients,receivedDateTime,isRead,bodyPreview')
       .top(messagesPerFolder);
@@ -374,7 +387,7 @@ export async function fetchMailInboxAndSentForUser(tenantId, clientId, clientSec
  */
 async function fetchLeanMailboxForUser(client, user, messagesPerUser, receivedSince = null) {
   const perUser = messagesPerUser;
-  const dateFilter = receivedSince ? `receivedDateTime ge '${receivedSince}'` : null;
+  const dateFilter = toGraphDateTimeFilter('receivedDateTime', receivedSince);
   const inboxReq = client.api(`/users/${user.id}/mailFolders/inbox/messages`)
     .select('subject,from,toRecipients,ccRecipients,receivedDateTime,isRead,bodyPreview')
     .top(perUser);
@@ -540,7 +553,8 @@ export async function fetchEmailsFromSenderAcrossMailboxes(tenantId, clientId, c
   const hasName = displayName.length >= 2;
 
   if (!hasEmails && !hasName) return result;
-  const dateClause = receivedSince ? ` and receivedDateTime ge '${receivedSince}'` : '';
+  const dateFilterOnly = toGraphDateTimeFilter('receivedDateTime', receivedSince);
+  const dateClause = dateFilterOnly ? ` and ${dateFilterOnly}` : '';
 
   try {
     const token = await getAccessToken(tenantId, clientId, clientSecret);
@@ -637,7 +651,7 @@ export async function fetchEmailsFromSenderAcrossMailboxes(tenantId, clientId, c
             try {
               const recentLimit = uIdx < 5 ? 250 : 120;
               const recentReq = client.api(`/users/${user.id}/mailFolders/inbox/messages`).top(recentLimit);
-              if (receivedSince) recentReq.filter(`receivedDateTime ge '${receivedSince}'`);
+              if (dateFilterOnly) recentReq.filter(dateFilterOnly);
               const recentRes = await recentReq.get();
               const recent = (recentRes?.value || []).filter((m) => {
                 const fromName = (m.from?.emailAddress?.name || '').toLowerCase();
@@ -797,7 +811,7 @@ export async function fetchMailForSpecificUser(tenantId, clientId, clientSecret,
 
     try {
       const perUser = Math.min(500, messagesPerUser);
-      const dateFilter = receivedSince ? `receivedDateTime ge '${receivedSince}'` : null;
+      const dateFilter = toGraphDateTimeFilter('receivedDateTime', receivedSince);
       const inboxReq = client.api(`/users/${match.id}/mailFolders/inbox/messages`).top(perUser);
       const sentReq = client.api(`/users/${match.id}/mailFolders/sentitems/messages`).top(perUser);
       if (dateFilter) {
@@ -838,16 +852,19 @@ export async function fetchMailForSpecificUser(tenantId, clientId, clientSecret,
 }
 
 /**
- * Fetch Calendar data: today's events, upcoming
+ * Fetch Calendar data: optional past lookback, today's events, upcoming (next 7 days)
+ * opts.lookbackDays: include past N days (for weekly review); default 0 (today onward)
  */
 export async function fetchCalendarData(tenantId, clientId, clientSecret, userPrincipalName = null, opts = {}) {
   const result = {
     todayEvents: [],
     upcoming: [],
+    pastEvents: [],
     error: null,
     sourceUser: userPrincipalName || opts.sourceUser || null,
   };
-  const maxEvents = Math.min(50, Math.max(10, parseInt(opts.maxEvents, 10) || 25));
+  const maxEvents = Math.min(80, Math.max(10, parseInt(opts.maxEvents, 10) || 25));
+  const lookbackDays = Math.max(0, Math.min(30, parseInt(opts.lookbackDays, 10) || 0));
   const sourceUser = opts.sourceUser || userPrincipalName || null;
   try {
     const token = await getAccessToken(tenantId, clientId, clientSecret);
@@ -861,8 +878,10 @@ export async function fetchCalendarData(tenantId, clientId, clientSecret, userPr
     const userPath = `/users/${encodeURIComponent(userPrincipalName)}`;
 
     const now = new Date();
-    const start = new Date(now);
-    start.setHours(0, 0, 0, 0);
+    const todayStart = new Date(now);
+    todayStart.setHours(0, 0, 0, 0);
+    const start = new Date(todayStart);
+    if (lookbackDays > 0) start.setDate(start.getDate() - lookbackDays);
     const end = new Date(now);
     end.setDate(end.getDate() + 7);
 
@@ -888,12 +907,29 @@ export async function fetchCalendarData(tenantId, clientId, clientSecret, userPr
       sourceUser,
       sourceUsers: sourceUser ? [sourceUser] : [],
     });
+    result.pastEvents = events.filter((e) => {
+      const startDt = new Date(e.start?.dateTime || e.start?.date);
+      return startDt < todayStart;
+    }).map(formatEvent);
     result.todayEvents = events.filter((e) => {
       const startDt = new Date(e.start?.dateTime || e.start?.date);
-      return startDt >= start && startDt <= todayEnd;
+      return startDt >= todayStart && startDt <= todayEnd;
     }).map(formatEvent);
 
-    result.upcoming = events.slice(0, 20).map(formatEvent);
+    result.upcoming = events
+      .filter((e) => {
+        const startDt = new Date(e.start?.dateTime || e.start?.date);
+        return startDt > todayEnd;
+      })
+      .slice(0, 20)
+      .map(formatEvent);
+    // Backward-compatible: if nothing classified as upcoming, keep a short forward window sample
+    if (!result.upcoming.length) {
+      result.upcoming = events.filter((e) => {
+        const startDt = new Date(e.start?.dateTime || e.start?.date);
+        return startDt >= todayStart;
+      }).slice(0, 20).map(formatEvent);
+    }
 
     return result;
   } catch (err) {

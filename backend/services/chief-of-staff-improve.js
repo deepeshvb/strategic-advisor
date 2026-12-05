@@ -315,7 +315,7 @@ export function createChiefOfStaffImprove(deps) {
         rationale: 'Daily briefs are on but weekly review is off — weekly rollups are a common CoS practice.',
         priority: 'medium',
         actionType: 'config',
-        configPatch: { briefings: { weeklyReviewEnabled: true, weeklyReviewDay: cfg?.briefings?.weeklyReviewDay ?? 5, weeklyReviewTime: cfg?.briefings?.weeklyReviewTime || '18:00' } },
+        configPatch: { briefings: { weeklyReviewEnabled: true, weeklyReviewDay: cfg?.briefings?.weeklyReviewDay ?? 5, weeklyReviewTime: cfg?.briefings?.weeklyReviewTime || '18:30' } },
         source: 'gap',
       });
     }
