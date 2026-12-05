@@ -271,10 +271,10 @@ export default function StarkNavigator() {
                 onChange={(e) => setConfig((c) => ({ ...c, dailyScheduleEnabled: e.target.checked }))}
                 className="rounded border-gray-500 bg-gray-600 text-lobster-500 focus:ring-lobster-500"
               />
-              <span className="text-sm text-gray-400">Send daily recommendations at scheduled time</span>
+              <span className="text-sm text-gray-400">Send weekday recommendations at scheduled time (Mon–Fri only)</span>
             </label>
             <div className="flex items-center gap-2">
-              <label className="config-label">Time</label>
+              <label className="config-label">Time (ET)</label>
               <input
                 type="time"
                 value={config.dailyScheduleTime}
@@ -282,6 +282,7 @@ export default function StarkNavigator() {
                 className="config-input w-32"
               />
             </div>
+            <p className="text-xs text-gray-500 mt-2">No digest or hot-alert pushes on Saturday or Sunday (America/New_York).</p>
           </div>
 
           <div className="pt-4 border-t border-gray-700">

@@ -1,5 +1,5 @@
 /** Version marker - bump to verify new code is deployed */
-const BACKEND_VERSION = '2026-12-05-weekly-review-full-tenant';
+const BACKEND_VERSION = '2026-12-05-weekday-briefs-no-weekend';
 
 /** Effective cloud briefing Graph caps (safe to expose on /health — not secrets). */
 function getCloudBriefingCaps() {
@@ -3683,6 +3683,20 @@ app.post('/api/meeting-prep', express.json(), async (req, res) => {
 
 // ----- Chanakya: Weekly review — full-tenant past week + next-week prep; email + WhatsApp -----
 const WEEKLY_REVIEW_TZ = process.env.WEEKLY_REVIEW_TIMEZONE || process.env.VOICE_QUIET_TIMEZONE || 'America/New_York';
+const BRIEFING_TZ = process.env.BRIEFING_TIMEZONE || WEEKLY_REVIEW_TZ;
+const STARK_TZ = process.env.STARK_NAVIGATOR_TIMEZONE || BRIEFING_TZ;
+
+/** Day of week 0=Sun … 6=Sat in the given IANA timezone. */
+function getWeekdayInTz(timeZone = BRIEFING_TZ) {
+  const short = new Date().toLocaleString('en-US', { timeZone, weekday: 'short' });
+  const map = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
+  return map[short] ?? new Date().getDay();
+}
+
+function isWeekendInTz(timeZone = BRIEFING_TZ) {
+  const d = getWeekdayInTz(timeZone);
+  return d === 0 || d === 6;
+}
 /** Prefer a fresh full briefing snapshot over a second Graph pull (evening brief often just ran). */
 const WEEKLY_REVIEW_FRESH_SNAPSHOT_MS = Math.max(
   30 * 60 * 1000,
@@ -5829,7 +5843,7 @@ function ensureChanakyaOperatingDefaults() {
       voiceEvening: false,
       emailMorning: true,
       emailEvening: true,
-      frequency: 'daily',
+      frequency: 'weekdays',
       meetingPrepEnabled: true,
       // Friday 6:30pm ET weekly review (after evening brief) — full-tenant pack
       weeklyReviewDay: typeof cfg.briefings?.weeklyReviewDay === 'number' ? cfg.briefings.weeklyReviewDay : 5,
@@ -5863,11 +5877,11 @@ function ensureWeeklyReviewFridayDefault() {
   try {
     const cfg = loadConfig() || {};
     const ver = Number(cfg.weeklyReviewScheduleVersion) || 0;
-    if (ver >= 2) return;
+    if (ver >= 3) return;
     cfg.briefings = { ...(cfg.briefings || {}) };
     const day = cfg.briefings.weeklyReviewDay;
-    // Migrate unset or legacy Sunday (0) default → Friday
-    if (day == null || day === '' || Number(day) === 0) {
+    // Migrate unset / Sunday (0) / Saturday (6) → Friday (no weekend weekly review)
+    if (day == null || day === '' || Number(day) === 0 || Number(day) === 6) {
       cfg.briefings.weeklyReviewDay = 5;
     }
     const time = String(cfg.briefings.weeklyReviewTime || '').trim();
@@ -5875,11 +5889,29 @@ function ensureWeeklyReviewFridayDefault() {
     if (!time || (ver < 2 && (time === '18:00' || time === '18:00:00'))) {
       cfg.briefings.weeklyReviewTime = '18:30';
     }
-    cfg.weeklyReviewScheduleVersion = 2;
+    cfg.weeklyReviewScheduleVersion = 3;
     fs.writeFileSync(CONFIG_PATH, JSON.stringify(cfg, null, 2), 'utf8');
-    console.log('📅 Weekly review schedule default: Friday 18:30 America/New_York (full-tenant pack, after evening brief)');
+    console.log('📅 Weekly review schedule default: Friday 18:30 America/New_York (full-tenant pack, after evening brief; not Sat/Sun)');
   } catch (e) {
     console.warn('Weekly review schedule default failed:', e.message);
+  }
+}
+
+/** One-time: daily Chanakya briefs → weekdays only (skip Sat/Sun). */
+function ensureWeekdayBriefingFrequency() {
+  try {
+    const cfg = loadConfig() || {};
+    if (Number(cfg.weekdayBriefsVersion) >= 1) return;
+    cfg.briefings = { ...(cfg.briefings || {}) };
+    const freq = cfg.briefings.frequency;
+    if (!freq || freq === 'daily') {
+      cfg.briefings.frequency = 'weekdays';
+    }
+    cfg.weekdayBriefsVersion = 1;
+    fs.writeFileSync(CONFIG_PATH, JSON.stringify(cfg, null, 2), 'utf8');
+    console.log('📅 Daily briefings: weekdays only (Mon–Fri America/New_York); Sat/Sun skipped');
+  } catch (e) {
+    console.warn('Weekday briefing frequency default failed:', e.message);
   }
 }
 
@@ -5943,7 +5975,7 @@ app.get('/api/config', (req, res) => {
       voiceEvening: cfg?.briefings?.voiceEvening === undefined ? false : Boolean(cfg.briefings.voiceEvening),
       emailMorning: cfg?.briefings?.emailMorning === undefined ? true : Boolean(cfg.briefings.emailMorning),
       emailEvening: cfg?.briefings?.emailEvening === undefined ? true : Boolean(cfg.briefings.emailEvening),
-      frequency: cfg?.briefings?.frequency ?? process.env.BRIEFING_FREQUENCY ?? 'daily',
+      frequency: cfg?.briefings?.frequency ?? process.env.BRIEFING_FREQUENCY ?? 'weekdays',
       meetingPrepEnabled: cfg?.briefings?.meetingPrepEnabled !== false,
       meetingPrepTimezone: cfg?.briefings?.meetingPrepTimezone || process.env.MEETING_PREP_TIMEZONE || 'Eastern Standard Time',
       meetingTranscriptionEnabled: cfg?.briefings?.meetingTranscriptionEnabled === true,
@@ -6436,9 +6468,14 @@ async function runStarkRecommendations(opts = {}) {
   const adminEmail = getAdminEmail();
   const adminWhatsApp = getAdminWhatsAppNumber();
   // Stock buy pings: morning digest only. Immediate "hot" alerts are off unless explicitly opted in.
+  // Also skip push alerts entirely on Sat/Sun (America/New_York).
   const hotAlertEnabled = opts.sendHotAlerts === true && cfg?.starkNavigator?.hotAlertEnabled === true;
   const buys = (recommendations || []).filter((r) => r.action === 'buy');
-  const sendAlert = hotAlertEnabled && buys.length > 0 && (adminEmail || adminWhatsApp);
+  const sendAlert =
+    hotAlertEnabled &&
+    buys.length > 0 &&
+    (adminEmail || adminWhatsApp) &&
+    !isWeekendInTz(STARK_TZ);
   if (sendAlert) {
     let msg = '🔥 StarkNavigator – Immediate buy alert\n\n';
     if (bestBet && bestBetSummary) msg += `⭐ Best bet: ${bestBet} – ${bestBetSummary}\n\n`;
@@ -6511,7 +6548,7 @@ app.post('/api/stark-navigator/evaluate-purchase', express.json(), async (req, r
     const adminWhatsApp = getAdminWhatsAppNumber();
     // On-demand evaluate still returns hot=true in JSON; push alerts only if explicitly enabled.
     const hotAlertEnabled = cfg?.starkNavigator?.hotAlertEnabled === true;
-    if (hot && hotAlertEnabled && (adminEmail || adminWhatsApp)) {
+    if (hot && hotAlertEnabled && (adminEmail || adminWhatsApp) && !isWeekendInTz(STARK_TZ)) {
       const msg = `🔥 StarkNavigator – Hot deal alert\n\n${description.slice(0, 200)}${description.length > 200 ? '…' : ''}\n\nRecommendation: ${action}\n${reason}`;
       if (adminEmail && (useSendGrid || emailTransporter)) {
         await sendEmailReply(adminEmail, 'StarkNavigator – Hot deal alert', msg, { kind: 'commercial' });
@@ -10014,22 +10051,29 @@ function startMonitoring(boundPort) {
     console.log('👔 Chief of Staff disabled in config');
   }
 
-  const frequency = cfg?.briefings?.frequency ?? process.env.BRIEFING_FREQUENCY ?? 'daily';
-  if (frequency === 'off') {
-    console.log('📅 Scheduled briefings disabled (frequency=off). Enable in Config → Strategic Advisor → Daily Briefings.');
-    return;
-  }
   if (!isPrimaryPort) {
-    console.log('📅 Morning/evening briefings run only on primary port', PORT, '— this instance is on', boundPort, '(no duplicate emails/calls).');
+    console.log('📅 Morning/evening briefings (and related schedules) run only on primary port', PORT, '— this instance is on', boundPort, '(no duplicate emails/calls).');
     return;
   }
-  const cronDow = frequency === 'weekdays' ? '1-5' : '*';
+
+  const frequency = cfg?.briefings?.frequency ?? process.env.BRIEFING_FREQUENCY ?? 'weekdays';
   const morning = parseTimeToCron(cfg?.briefings?.morningTime ?? '08:00');
   const evening = parseTimeToCron(cfg?.briefings?.eveningTime ?? '18:00');
+  // weekdays → Mon–Fri; daily → every day (existing installs are migrated to weekdays).
+  const cronDow = frequency === 'weekdays' ? '1-5' : '*';
 
+  if (frequency === 'off') {
+    console.log('📅 Scheduled morning/evening briefings disabled (frequency=off). Weekly review / Stark / meeting prep still use their own toggles.');
+  } else {
   // Morning briefing (configurable time; email/voice toggles) — uses live data: unread emails, Teams, not-copied threads
   cron.schedule(`${morning.minute} ${morning.hour} * * ${cronDow}`, async () => {
     const c = loadConfig();
+    const freqNow = c?.briefings?.frequency ?? 'weekdays';
+    if (freqNow === 'off') return;
+    if (freqNow === 'weekdays' && isWeekendInTz(BRIEFING_TZ)) {
+      console.log('☀️ Skipping morning briefing (weekend in', BRIEFING_TZ + ')');
+      return;
+    }
     console.log('☀️ Sending morning briefing...');
     const adminEmail = getAdminEmail();
     const emailEnabled = c?.briefings?.emailMorning !== false;
@@ -10071,11 +10115,17 @@ function startMonitoring(boundPort) {
         : (adminEmail && emailEnabled ? '\n\n📧 Email was not delivered — briefing is above on WhatsApp.' : '');
       await sendWhatsApp(`☀️ Good morning — briefing\n\n${waBrief}${emailLine}`, false);
     } catch (_) {}
-  });
+  }, { timezone: BRIEFING_TZ });
 
   // Evening summary (default 18:00) — review & address tomorrow; WhatsApp + email (voice off by default)
   cron.schedule(`${evening.minute} ${evening.hour} * * ${cronDow}`, async () => {
     const c = loadConfig();
+    const freqNow = c?.briefings?.frequency ?? 'weekdays';
+    if (freqNow === 'off') return;
+    if (freqNow === 'weekdays' && isWeekendInTz(BRIEFING_TZ)) {
+      console.log('🌙 Skipping evening briefing (weekend in', BRIEFING_TZ + ')');
+      return;
+    }
     console.log('🌙 Sending evening summary...');
     const adminEmail = getAdminEmail();
     const emailEnabled = c?.briefings?.emailEvening !== false;
@@ -10120,9 +10170,10 @@ function startMonitoring(boundPort) {
         : (adminEmail && emailEnabled ? '\n\n📧 Email was not delivered — briefing is above on WhatsApp.' : '');
       await sendWhatsApp(`🌙 Evening briefing\n\n${waBrief}${emailLine}`, false);
     } catch (_) {}
-  });
+  }, { timezone: BRIEFING_TZ });
 
-  console.log(`📅 Chanakya schedule: morning ${String(morning.hour).padStart(2, '0')}:${String(morning.minute).padStart(2, '0')}, evening ${String(evening.hour).padStart(2, '0')}:${String(evening.minute).padStart(2, '0')} (${frequency}); outside that → meeting prep + urgent only`);
+  console.log(`📅 Chanakya schedule: morning ${String(morning.hour).padStart(2, '0')}:${String(morning.minute).padStart(2, '0')}, evening ${String(evening.hour).padStart(2, '0')}:${String(evening.minute).padStart(2, '0')} (${frequency}${frequency === 'weekdays' ? ' Mon–Fri' : ''} ${BRIEFING_TZ}); outside that → meeting prep + urgent only`);
+  } // end frequency !== 'off'
 
   // Chanakya meeting prep (automatic): send full prep reminder 15 minutes before each meeting (email + WhatsApp only)
   // Match Config UI / GET status: enabled unless explicitly turned off.
@@ -10186,13 +10237,22 @@ function startMonitoring(boundPort) {
         : (rawDay != null && String(rawDay).trim() !== '' && !Number.isNaN(parseInt(rawDay, 10))
           ? Math.max(0, Math.min(6, parseInt(rawDay, 10)))
           : 5); // default Friday
+    // Never schedule weekly review on Sat/Sun — coerce to Friday
+    const safeReviewDay = reviewDay === 0 || reviewDay === 6 ? 5 : reviewDay;
     const reviewTime = (cfg?.briefings?.weeklyReviewTime || '18:30').trim();
     const [reviewHour, reviewMin] = reviewTime.split(':').map((n) => parseInt(n, 10) || 0);
-    const cronExpr = `${reviewMin || 30} ${reviewHour || 18} * * ${reviewDay}`;
+    const cronExpr = `${reviewMin || 30} ${reviewHour || 18} * * ${safeReviewDay}`;
     cron.schedule(
       cronExpr,
       async () => {
         try {
+          const etDow = getWeekdayInTz(WEEKLY_REVIEW_TZ);
+          if (etDow === 0 || etDow === 6 || etDow !== safeReviewDay) {
+            console.log(
+              `📋 Skipping weekly review (ET weekday=${etDow}, scheduled=${safeReviewDay} ${WEEKLY_REVIEW_TZ})`
+            );
+            return;
+          }
           await runWeeklyReview();
         } catch (e) {
           console.warn('Chanakya weekly review cron error:', e.message);
@@ -10202,7 +10262,7 @@ function startMonitoring(boundPort) {
     );
     const dayNames = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
     console.log(
-      `📋 Chanakya weekly review: scheduled ${dayNames[reviewDay]} at ${reviewTime} ${WEEKLY_REVIEW_TZ} (full-tenant pack; email + WhatsApp)`
+      `📋 Chanakya weekly review: scheduled ${dayNames[safeReviewDay]} at ${reviewTime} ${WEEKLY_REVIEW_TZ} (full-tenant pack; email + WhatsApp; not Sat/Sun)`
     );
   }
 
@@ -10294,8 +10354,13 @@ function startMonitoring(boundPort) {
   if (starkEnabled && starkDailyEnabled) {
     const starkTime = (cfg?.starkNavigator?.dailyScheduleTime || '08:00').trim();
     const [starkHour, starkMin] = starkTime.split(':').map((n) => parseInt(n, 10) || 0);
-    cron.schedule(`${starkMin} ${starkHour} * * *`, async () => {
+    // Mon–Fri only — no Stark digests on weekends
+    cron.schedule(`${starkMin} ${starkHour} * * 1-5`, async () => {
       try {
+        if (isWeekendInTz(STARK_TZ)) {
+          console.log('📊 Skipping StarkNavigator daily digest (weekend in', STARK_TZ + ')');
+          return;
+        }
         const result = await runStarkRecommendations({ sendHotAlerts: false });
         const adminEmail = getAdminEmail();
         const adminWhatsApp = getAdminWhatsAppNumber();
@@ -10318,8 +10383,8 @@ function startMonitoring(boundPort) {
       } catch (e) {
         console.warn('StarkNavigator daily cron error:', e.message);
       }
-    });
-    console.log(`📊 StarkNavigator: daily digest at ${starkTime} (morning-only; mid-day hot buy alerts off unless hotAlertEnabled=true).`);
+    }, { timezone: STARK_TZ });
+    console.log(`📊 StarkNavigator: Mon–Fri digest at ${starkTime} ${STARK_TZ} (no Sat/Sun; hot alerts also skip weekends).`);
   }
 }
 
@@ -10397,6 +10462,7 @@ function startServer() {
 
   ensureChanakyaOperatingDefaults();
   ensureWeeklyReviewFridayDefault();
+  ensureWeekdayBriefingFrequency();
   if (IS_CLOUD && !DASHBOARD_ACCESS_TOKEN) {
     console.warn('🔐 SECURITY: DASHBOARD_ACCESS_TOKEN is not set — Config API/UI are open to the internet. Set a long random token on Render and unlock the Vercel UI.');
   } else if (DASHBOARD_ACCESS_TOKEN) {
