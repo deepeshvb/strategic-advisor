@@ -1853,7 +1853,7 @@ export const ConfigDashboard: React.FC = () => {
       senderPhysicalAddress: '',
       ceo: { phoneNumber: '', whatsappNumber: '', email: '' },
       monitoring: { intervalMinutes: 30, alertOnlyUrgent: true, quietHoursEnabled: true, quietHoursStart: '22:00', quietHoursEnd: '05:00' },
-      briefings: { morningTime: '08:00', eveningTime: '18:00', voiceMorning: false, voiceEvening: false, emailMorning: true, emailEvening: true, frequency: 'daily', meetingPrepEnabled: true, meetingPrepTimezone: 'Eastern Standard Time', meetingTranscriptionEnabled: false, meetingTranscriptionHoursLookback: 4, meetingMinutesAcceptedOnly: true, meetingMinutesWhatsApp: true, weeklyReviewEnabled: false, weeklyReviewDay: 5, weeklyReviewTime: '18:30' },
+      briefings: { morningTime: '08:00', eveningTime: '18:00', voiceMorning: false, voiceEvening: false, emailMorning: true, emailEvening: true, frequency: 'weekdays', meetingPrepEnabled: true, meetingPrepTimezone: 'Eastern Standard Time', meetingTranscriptionEnabled: false, meetingTranscriptionHoursLookback: 4, meetingMinutesAcceptedOnly: true, meetingMinutesWhatsApp: true, weeklyReviewEnabled: false, weeklyReviewDay: 5, weeklyReviewTime: '18:30' },
       notion: { enabled: false, apiKey: '', parentPageId: '', parentDatabaseId: '' },
       twilio: { phoneNumber: '', whatsappEnabled: false },
       llm: { strategy: 'cloud', cloudModel: 'claude-sonnet-5-5', localModel: 'llama3.1:8b' },
@@ -2849,14 +2849,15 @@ export const ConfigDashboard: React.FC = () => {
                 <div>
                   <label className="config-label">Frequency</label>
                   <select
-                    value={config.briefings.frequency ?? 'daily'}
+                    value={config.briefings.frequency ?? 'weekdays'}
                     onChange={(e) => setConfig({ ...config, briefings: { ...config.briefings, frequency: e.target.value as 'daily' | 'weekdays' | 'off' }})}
                     className="config-input max-w-xs"
                   >
-                    <option value="daily">Daily (every day)</option>
-                    <option value="weekdays">Weekdays only (Mon–Fri)</option>
+                    <option value="weekdays">Weekdays only (Mon–Fri, America/New_York)</option>
+                    <option value="daily">Daily (includes Saturday &amp; Sunday)</option>
                     <option value="off">Off (no scheduled briefings)</option>
                   </select>
+                  <p className="text-xs text-gray-500 mt-1">Default is weekdays. Weekly review is separate (Friday by default) and never runs Sat/Sun.</p>
                 </div>
                 <div className="grid md:grid-cols-2 gap-4">
                   <div>
@@ -3197,7 +3198,7 @@ export const ConfigDashboard: React.FC = () => {
               <div className="mt-4 pt-4 border-t border-gray-700">
                 <h3 className="text-sm font-medium text-gray-300 mb-3">Weekly review</h3>
                 <p className="text-xs text-gray-500 mb-2">
-                  Chanakya sends a company-wide weekly review (same full-tenant Graph pack as daily briefings): past ~7 days across all monitored mailboxes, Teams channels/chats, and calendars — plus what to prepare for next week. Default schedule: Friday 6:30 PM America/New_York (after the evening brief, so it can reuse a fresh full snapshot). Delivered to Contact email and WhatsApp.
+                  Chanakya sends a company-wide weekly review (same full-tenant Graph pack as daily briefings): past ~7 days across all monitored mailboxes, Teams channels/chats, and calendars — plus what to prepare for next week. Default: Friday 6:30 PM America/New_York (after the evening brief). Never runs Saturday or Sunday. Delivered to Contact email and WhatsApp.
                 </p>
                 <div className="flex flex-col gap-3">
                   <label className="flex items-center gap-2 cursor-pointer">
@@ -3217,13 +3218,11 @@ export const ConfigDashboard: React.FC = () => {
                         onChange={(e) => setConfig({ ...config, briefings: { ...config.briefings, weeklyReviewDay: parseInt(e.target.value, 10) }})}
                         className="config-input max-w-[140px]"
                       >
-                        <option value={0}>Sunday</option>
                         <option value={1}>Monday</option>
                         <option value={2}>Tuesday</option>
                         <option value={3}>Wednesday</option>
                         <option value={4}>Thursday</option>
                         <option value={5}>Friday</option>
-                        <option value={6}>Saturday</option>
                       </select>
                     </div>
                     <div>
