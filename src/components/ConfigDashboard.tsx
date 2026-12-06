@@ -69,6 +69,8 @@ interface Config {
     weeklyReviewEnabled?: boolean;
     weeklyReviewDay?: number;
     weeklyReviewTime?: string;
+    weekAheadEnabled?: boolean;
+    weekAheadTime?: string;
   };
   twilio: {
     phoneNumber: string;
@@ -1853,7 +1855,7 @@ export const ConfigDashboard: React.FC = () => {
       senderPhysicalAddress: '',
       ceo: { phoneNumber: '', whatsappNumber: '', email: '' },
       monitoring: { intervalMinutes: 30, alertOnlyUrgent: true, quietHoursEnabled: true, quietHoursStart: '22:00', quietHoursEnd: '05:00' },
-      briefings: { morningTime: '08:00', eveningTime: '18:00', voiceMorning: false, voiceEvening: false, emailMorning: true, emailEvening: true, frequency: 'weekdays', meetingPrepEnabled: true, meetingPrepTimezone: 'Eastern Standard Time', meetingTranscriptionEnabled: false, meetingTranscriptionHoursLookback: 4, meetingMinutesAcceptedOnly: true, meetingMinutesWhatsApp: true, weeklyReviewEnabled: false, weeklyReviewDay: 5, weeklyReviewTime: '18:30' },
+      briefings: { morningTime: '08:00', eveningTime: '18:00', voiceMorning: false, voiceEvening: false, emailMorning: true, emailEvening: true, frequency: 'weekdays', meetingPrepEnabled: true, meetingPrepTimezone: 'Eastern Standard Time', meetingTranscriptionEnabled: false, meetingTranscriptionHoursLookback: 4, meetingMinutesAcceptedOnly: true, meetingMinutesWhatsApp: true, weeklyReviewEnabled: false, weeklyReviewDay: 5, weeklyReviewTime: '18:00', weekAheadEnabled: true, weekAheadTime: '07:00' },
       notion: { enabled: false, apiKey: '', parentPageId: '', parentDatabaseId: '' },
       twilio: { phoneNumber: '', whatsappEnabled: false },
       llm: { strategy: 'cloud', cloudModel: 'claude-sonnet-5-5', localModel: 'llama3.1:8b' },
@@ -3196,9 +3198,9 @@ export const ConfigDashboard: React.FC = () => {
                 </div>
               </div>
               <div className="mt-4 pt-4 border-t border-gray-700">
-                <h3 className="text-sm font-medium text-gray-300 mb-3">Weekly review</h3>
+                <h3 className="text-sm font-medium text-gray-300 mb-3">Weekly review &amp; week ahead</h3>
                 <p className="text-xs text-gray-500 mb-2">
-                  Chanakya sends a company-wide weekly review (same full-tenant Graph pack as daily briefings): past ~7 days across all monitored mailboxes, Teams channels/chats, and calendars — plus what to prepare for next week. Default: Friday 6:30 PM America/New_York (after the evening brief). Never runs Saturday or Sunday. Delivered to Contact email and WhatsApp.
+                  Weekly close-out is hard-locked to <strong>Friday 6:00 PM America/New_York</strong> (once per week). A long job that finishes over the weekend still counts as that Friday&apos;s review and will not send again. Monday morning sends a separate week-ahead briefing (what to watch, open items, employee/delivery pulse).
                 </p>
                 <div className="flex flex-col gap-3">
                   <label className="flex items-center gap-2 cursor-pointer">
@@ -3208,29 +3210,25 @@ export const ConfigDashboard: React.FC = () => {
                       onChange={(e) => setConfig({ ...config, briefings: { ...config.briefings, weeklyReviewEnabled: e.target.checked }})}
                       className="rounded border-gray-500 bg-gray-600 text-lobster-500 focus:ring-lobster-500"
                     />
-                    <span className="text-sm text-gray-400">Send weekly review automatically</span>
+                    <span className="text-sm text-gray-400">Send weekly review Friday 6:00 PM ET</span>
+                  </label>
+                  <p className="text-xs text-gray-500">Schedule: Friday · 18:00 Eastern (fixed — prevents weekend duplicates).</p>
+                  <label className="flex items-center gap-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={config.briefings.weekAheadEnabled !== false}
+                      onChange={(e) => setConfig({ ...config, briefings: { ...config.briefings, weekAheadEnabled: e.target.checked }})}
+                      className="rounded border-gray-500 bg-gray-600 text-lobster-500 focus:ring-lobster-500"
+                    />
+                    <span className="text-sm text-gray-400">Send week-ahead briefing Monday morning</span>
                   </label>
                   <div className="flex flex-wrap items-center gap-4">
                     <div>
-                      <label className="config-label">Day (Eastern)</label>
-                      <select
-                        value={config.briefings.weeklyReviewDay ?? 5}
-                        onChange={(e) => setConfig({ ...config, briefings: { ...config.briefings, weeklyReviewDay: parseInt(e.target.value, 10) }})}
-                        className="config-input max-w-[140px]"
-                      >
-                        <option value={1}>Monday</option>
-                        <option value={2}>Tuesday</option>
-                        <option value={3}>Wednesday</option>
-                        <option value={4}>Thursday</option>
-                        <option value={5}>Friday</option>
-                      </select>
-                    </div>
-                    <div>
-                      <label className="config-label">Time (Eastern)</label>
+                      <label className="config-label">Monday week-ahead time (Eastern)</label>
                       <input
                         type="time"
-                        value={config.briefings.weeklyReviewTime ?? '18:30'}
-                        onChange={(e) => setConfig({ ...config, briefings: { ...config.briefings, weeklyReviewTime: e.target.value }})}
+                        value={config.briefings.weekAheadTime ?? '07:00'}
+                        onChange={(e) => setConfig({ ...config, briefings: { ...config.briefings, weekAheadTime: e.target.value }})}
                         className="config-input"
                       />
                     </div>
@@ -3243,7 +3241,7 @@ export const ConfigDashboard: React.FC = () => {
                         setSendingWeeklyReview(true);
                         setWeeklyReviewResult(null);
                         try {
-                          const res = await fetch('/api/chanakya/weekly-review', { method: 'POST', headers: { 'Content-Type': 'application/json' } });
+                          const res = await fetch('/api/chanakya/weekly-review', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ force: true }) });
                           const data = await res.json();
                           const ok = res.ok && data.success;
                           setWeeklyReviewResult({ success: ok, message: data.message, email: data.email, whatsapp: data.whatsapp, error: data.error });
@@ -3259,6 +3257,27 @@ export const ConfigDashboard: React.FC = () => {
                       className="btn-primary text-sm py-2 px-4"
                     >
                       {sendingWeeklyReview ? 'Sending…' : 'Send weekly review now'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        setWeeklyReviewResult(null);
+                        try {
+                          const res = await fetch('/api/chanakya/week-ahead', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ force: true }) });
+                          const data = await res.json();
+                          const ok = res.ok && data.success;
+                          setWeeklyReviewResult({ success: ok, message: data.message, email: data.email, whatsapp: data.whatsapp, error: data.error });
+                          if (ok) setMessage({ type: 'success', text: data.message ?? 'Week-ahead sent.' });
+                          else setMessage({ type: 'error', text: data.error || data.message || 'Failed.' });
+                        } catch (e) {
+                          setWeeklyReviewResult({ success: false, error: 'Request failed. Is the backend running?' });
+                          setMessage({ type: 'error', text: 'Could not reach backend.' });
+                        }
+                        setTimeout(() => setMessage(null), 8000);
+                      }}
+                      className="btn-secondary text-sm py-2 px-4"
+                    >
+                      Send week-ahead now
                     </button>
                     {weeklyReviewResult && (
                       <span className={`text-sm ${weeklyReviewResult.success ? 'text-green-400' : 'text-amber-400'}`}>
