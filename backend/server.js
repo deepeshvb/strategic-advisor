@@ -1,5 +1,5 @@
 /** Version marker - bump to verify new code is deployed */
-const BACKEND_VERSION = '2026-12-05-weekday-briefs-no-weekend';
+const BACKEND_VERSION = '2026-12-06-friday-weekly-monday-ahead';
 
 /** Effective cloud briefing Graph caps (safe to expose on /health — not secrets). */
 function getCloudBriefingCaps() {
@@ -135,6 +135,8 @@ const CONFIG_PATH = path.join(DATA_DIR, 'config.json');
 const COMPANIES_CONFIG_PATH = path.join(DATA_DIR, 'companies-config.json');
 const BRIEFING_MEMORY_PATH = path.join(DATA_DIR, 'briefing-memory.json');
 const BRIEFING_SNAPSHOT_PATH = path.join(DATA_DIR, 'briefing-channel-snapshot.json');
+const WEEKLY_REVIEW_SENT_PATH = path.join(DATA_DIR, 'weekly-review-sent.json');
+const WEEK_AHEAD_SENT_PATH = path.join(DATA_DIR, 'week-ahead-sent.json');
 const HENRY_ITEMS_PATH = path.join(DATA_DIR, 'henry-items.json');
 const HENRY_PRICE_MONITOR_PATH = path.join(DATA_DIR, 'henry-price-monitor.json');
 const HENRY_RESTAURANT_ALERTS_PATH = path.join(DATA_DIR, 'henry-restaurant-alerts.json');
@@ -3697,6 +3699,86 @@ function isWeekendInTz(timeZone = BRIEFING_TZ) {
   const d = getWeekdayInTz(timeZone);
   return d === 0 || d === 6;
 }
+
+/** YYYY-MM-DD in the given timezone. */
+function getDateKeyInTz(timeZone = BRIEFING_TZ, date = new Date()) {
+  return date.toLocaleDateString('en-CA', { timeZone });
+}
+
+/**
+ * Stable week id = Friday's YYYY-MM-DD (America/New_York calendar).
+ * A long Friday job that finishes Sat/Sun still maps to the same Friday key,
+ * so we never send a second "week in review" for that week.
+ */
+function getWeeklyReviewWeekKey(date = new Date()) {
+  const etDate = getDateKeyInTz(WEEKLY_REVIEW_TZ, date); // YYYY-MM-DD in ET
+  const [y, mo, d] = etDate.split('-').map(Number);
+  const utcNoon = new Date(Date.UTC(y, mo - 1, d, 12, 0, 0));
+  const dow = utcNoon.getUTCDay(); // 0=Sun … 6=Sat for that calendar day
+  // Sun → -2, Mon → +4 … Fri → 0, Sat → -1 (always the Friday that closes this work week)
+  const fridayOffset = dow === 0 ? -2 : 5 - dow;
+  const fri = new Date(Date.UTC(y, mo - 1, d + fridayOffset, 12, 0, 0));
+  return fri.toISOString().slice(0, 10);
+}
+
+function formatEtLongDate(yyyyMmDd) {
+  const [y, mo, d] = String(yyyyMmDd).split('-').map(Number);
+  const dt = new Date(Date.UTC(y, mo - 1, d, 12, 0, 0));
+  return dt.toLocaleDateString('en-US', {
+    timeZone: 'UTC',
+    weekday: 'short',
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric',
+  });
+}
+
+function readJsonFileSafe(filePath, fallback) {
+  try {
+    if (fs.existsSync(filePath)) return JSON.parse(fs.readFileSync(filePath, 'utf8'));
+  } catch (_) {}
+  return fallback;
+}
+
+function writeJsonFileSafe(filePath, data) {
+  fs.writeFileSync(filePath, JSON.stringify(data, null, 2), 'utf8');
+}
+
+function wasWeeklyReviewSentForWeek(weekKey) {
+  const data = readJsonFileSafe(WEEKLY_REVIEW_SENT_PATH, {});
+  return data?.lastWeekKey === weekKey && data?.status === 'sent';
+}
+
+function markWeeklyReviewSent(weekKey, meta = {}) {
+  writeJsonFileSafe(WEEKLY_REVIEW_SENT_PATH, {
+    lastWeekKey: weekKey,
+    status: 'sent',
+    sentAt: new Date().toISOString(),
+    ...meta,
+  });
+}
+
+function markWeeklyReviewInProgress(weekKey) {
+  writeJsonFileSafe(WEEKLY_REVIEW_SENT_PATH, {
+    lastWeekKey: weekKey,
+    status: 'in_progress',
+    startedAt: new Date().toISOString(),
+  });
+}
+
+function wasWeekAheadSentForMonday(mondayKey) {
+  const data = readJsonFileSafe(WEEK_AHEAD_SENT_PATH, {});
+  return data?.lastMondayKey === mondayKey && data?.status === 'sent';
+}
+
+function markWeekAheadSent(mondayKey, meta = {}) {
+  writeJsonFileSafe(WEEK_AHEAD_SENT_PATH, {
+    lastMondayKey: mondayKey,
+    status: 'sent',
+    sentAt: new Date().toISOString(),
+    ...meta,
+  });
+}
 /** Prefer a fresh full briefing snapshot over a second Graph pull (evening brief often just ran). */
 const WEEKLY_REVIEW_FRESH_SNAPSHOT_MS = Math.max(
   30 * 60 * 1000,
@@ -3758,11 +3840,43 @@ function filterChannelDataToRecentWindow(channelData, { daysBack = 7 } = {}) {
   return { ...channelData, companies, _weekWindowDays: daysBack };
 }
 
-async function runWeeklyReview() {
+async function runWeeklyReview(opts = {}) {
+  const force = opts.force === true;
   const daysBack = 7;
-  const todayEt = new Date().toLocaleDateString('en-CA', { timeZone: WEEKLY_REVIEW_TZ });
+  // Stamp the week at START so a long job finishing Sat/Sun still labels Friday's week.
+  const weekKey = getWeeklyReviewWeekKey();
+  const weekEndLabel = formatEtLongDate(weekKey);
+  const [wy, wm, wd] = weekKey.split('-').map(Number);
+  const weekStartUtc = new Date(Date.UTC(wy, wm - 1, wd - 6, 12, 0, 0));
+  const weekStartKey = weekStartUtc.toISOString().slice(0, 10);
+  const weekStartLabel = formatEtLongDate(weekStartKey);
+  const rangeLabel = `${weekStartLabel} → ${weekEndLabel}`;
+
+  if (!force) {
+    const existing = readJsonFileSafe(WEEKLY_REVIEW_SENT_PATH, {});
+    if (existing?.lastWeekKey === weekKey && existing.status === 'sent') {
+      console.log(
+        `📋 Skipping weekly review — already sent for week ending ${weekKey} (${existing.sentAt || '?'})`
+      );
+      return { skipped: true, reason: 'already_sent', weekKey };
+    }
+    if (existing?.lastWeekKey === weekKey && existing.status === 'in_progress') {
+      const started = Date.parse(existing.startedAt || '');
+      const ageMs = Number.isFinite(started) ? Date.now() - started : 0;
+      // Allow retry if a prior run crashed / hung (>18h). Blocks overlapping double-sends.
+      if (ageMs > 0 && ageMs < 18 * 60 * 60 * 1000) {
+        console.log(
+          `📋 Skipping weekly review — in progress for week ending ${weekKey} since ${existing.startedAt}`
+        );
+        return { skipped: true, reason: 'in_progress', weekKey };
+      }
+      console.warn(`📋 Weekly review: stale in_progress (${Math.round(ageMs / 3600000)}h) — retrying week ${weekKey}`);
+    }
+    markWeeklyReviewInProgress(weekKey);
+  }
+
   console.log(
-    `📋 Chanakya weekly review: full-tenant pack (past ${daysBack}d + next-week calendar, tz=${WEEKLY_REVIEW_TZ})…`
+    `📋 Chanakya weekly review: week ${rangeLabel} (${WEEKLY_REVIEW_TZ}); full-tenant pack past ${daysBack}d…`
   );
 
   let channelData = null;
@@ -3907,8 +4021,10 @@ async function runWeeklyReview() {
   }
 
   const instruction =
-    `Produce the Weekly Review for ${todayEt} (${WEEKLY_REVIEW_TZ}). ` +
-    `Look back ~${daysBack} days and forward to next week's calendar. ` +
+    `Produce the Weekly Review for the week ${rangeLabel} (${WEEKLY_REVIEW_TZ}). ` +
+    `The week ends Friday ${weekKey}. Do NOT re-label the week as Saturday or Sunday even if generation finishes later. ` +
+    `Start the body with exactly: "Week in review — ${weekStartLabel} to ${weekEndLabel} (${WEEKLY_REVIEW_TZ})" ` +
+    `Look back ~${daysBack} days ending that Friday and forward to next week's calendar. ` +
     `${WEEKLY_REVIEW_SYSTEM_PROMPT}`;
   let markdown = await askAI(instruction, contextStr, {
     systemPrompt: WEEKLY_REVIEW_SYSTEM_PROMPT,
@@ -3922,8 +4038,8 @@ async function runWeeklyReview() {
     packMeta != null
       ? `Scope: ~${packMeta.mailboxes} mailboxes · ${packMeta.messages || 0} emails in pack · ${packMeta.teams || 0} Teams msgs · source=${packMeta.source}\n\n`
       : '';
-  const plain = `Chanakya – Weekly review (${todayEt})\n\n${scopeLine}${markdown.trim()}`;
-  const subject = `Chanakya – Weekly review (${todayEt})`;
+  const plain = `Chanakya – Weekly review (week ending ${weekKey})\n\n${scopeLine}${markdown.trim()}`;
+  const subject = `Chanakya – Weekly review (week ending ${weekKey})`;
   const toEmail = getAdminEmail();
   const toWhatsApp = getAdminWhatsAppNumber();
   let emailSent = false;
@@ -3945,20 +4061,193 @@ async function runWeeklyReview() {
       console.warn('📱 Chanakya: weekly review WhatsApp failed:', whatsappError);
     }
   }
+  if (emailSent || whatsappSent) {
+    markWeeklyReviewSent(weekKey, {
+      rangeLabel,
+      mailboxes: packMeta?.mailboxes,
+      source: packMeta?.source || dataSource,
+    });
+  } else {
+    // Allow retry next cron/manual if nothing was delivered
+    writeJsonFileSafe(WEEKLY_REVIEW_SENT_PATH, {
+      lastWeekKey: weekKey,
+      status: 'failed',
+      failedAt: new Date().toISOString(),
+    });
+  }
   return {
     email: emailSent,
     whatsapp: whatsappSent,
     whatsappError: whatsappError || undefined,
     mailboxes: packMeta?.mailboxes,
     source: packMeta?.source || dataSource,
+    weekKey,
+    rangeLabel,
+  };
+}
+
+const WEEK_AHEAD_SYSTEM_PROMPT = `You are Chanakya, CEO strategic assistant. You receive a COMPANY-WIDE pack (employee mailboxes, Teams, calendars) focused on what matters for the week ahead.
+
+Produce a concise **Week Ahead** briefing in markdown with exactly these sections:
+
+1. **This week at a glance** – 2–4 short paragraphs: what the CEO should watch across companies this week (from calendar + open threads). Facts only.
+
+2. **Items to address** – Bullet list of decisions, follow-ups, unsigned docs, escalations, and deadlines that need the CEO this week. Owner + due timing when known. If thin: say so.
+
+3. **Employee base / delivery pulse** – What the wider team is working on: hiring, delivery projects, blockers, utilization signals from mail/Teams/calendar. Group by company when possible. Do not invent headcount.
+
+4. **Meetings & prep** – Upcoming calendar items (next 5–7 days) worth preparing for, with who/what/when.
+
+5. **Top 5 priorities for the week** – Five concrete actionable lines.
+
+Start with a one-line **Scope** note (mailboxes scanned, companies, date range). Markdown only.`;
+
+async function runWeekAheadBriefing(opts = {}) {
+  const force = opts.force === true;
+  const mondayKey = getDateKeyInTz(BRIEFING_TZ);
+  if (!force && wasWeekAheadSentForMonday(mondayKey)) {
+    console.log(`📋 Skipping week-ahead — already sent for Monday ${mondayKey}`);
+    return { skipped: true, reason: 'already_sent', mondayKey };
+  }
+
+  const daysForward = 7;
+  console.log(`📋 Chanakya week-ahead: Monday ${mondayKey} (${BRIEFING_TZ}); next ${daysForward}d…`);
+
+  let channelData = null;
+  let dataSource = 'live';
+  const freshSnap = loadBriefingChannelSnapshot({ maxAgeMs: WEEKLY_REVIEW_SNAPSHOT_MAX_AGE_MS });
+  if (freshSnap?.data && freshSnap.mailboxes >= BRIEFING_MIN_MAILBOXES) {
+    channelData = freshSnap.data;
+    dataSource = `snapshot(${freshSnap.mailboxes}@${freshSnap.ageSec}s)`;
+  } else {
+    channelData = await withHeavyFetch('week-ahead', () =>
+      fetchAllChannelDataForContext(null, {
+        briefingMode: true,
+        cacheMode: false,
+        calendarLookbackDays: 3,
+      })
+    );
+    if (channelData?._fetchTimeout || channelData?._error) channelData = null;
+    if (channelData?.companies?.length) {
+      const mailboxes = countUniqueMailboxes(channelData);
+      if (mailboxes < BRIEFING_MIN_MAILBOXES && freshSnap?.data) {
+        channelData = freshSnap.data;
+        dataSource = `snapshot-prefer(${freshSnap.mailboxes})`;
+      } else {
+        dataSource = mailboxes < BRIEFING_MIN_MAILBOXES ? `live-thin(${mailboxes})` : 'live';
+      }
+    }
+  }
+  if (!channelData?.companies?.length && freshSnap?.data) {
+    channelData = freshSnap.data;
+    dataSource = `snapshot-fallback(${freshSnap.mailboxes})`;
+  }
+
+  let contextStr = '';
+  let packMeta = null;
+  if (channelData?.companies?.length) {
+    // Keep recent history for open items + full calendar for the week ahead
+    channelData = filterChannelDataToRecentWindow(channelData, { daysBack: 10 });
+    const cfg = loadConfig();
+    const ceoEmails = [
+      cfg?.ceo?.email,
+      process.env.CEO_EMAIL,
+      ...(channelData.companies || []).map((c) => c.channels?.email?.adminEmail),
+      'deepesh.vellore@jerseytechpartners.com',
+    ].filter(Boolean);
+    const ctxLimit = IS_CLOUD ? getCloudBriefingCaps().ctxChars : 120000;
+    const packed = buildBalancedBriefingContext(channelData, {
+      ctxLimit,
+      ceoEmails,
+      previousCoveredKeys: [],
+      previousOpenConcernKeys: [],
+      lastBriefingAt: null,
+    });
+    contextStr = packed.contextStr;
+    packMeta = {
+      mailboxes: packed.uniqueMailboxes?.length || countUniqueMailboxes(channelData),
+      messages: packed.totalMessages,
+      teams: packed.totalTeams,
+      source: dataSource,
+    };
+    contextStr =
+      `[WEEK AHEAD MODE — Monday ${mondayKey} ${BRIEFING_TZ}. ` +
+      `Focus on THIS WEEK: open items to address, employee/delivery pulse, calendar prep. ` +
+      `DATA SOURCE: ${dataSource}. mailboxesScanned≈${packMeta.mailboxes}.]\n\n` +
+      contextStr;
+  } else {
+    contextStr =
+      `[No company-wide channel data for week-ahead (${channelData?._error || 'empty'}). ` +
+      `Write a short note that the week-ahead briefing could not be generated.]`;
+  }
+
+  const instruction =
+    `Produce the Week Ahead briefing for the week starting Monday ${mondayKey} (${BRIEFING_TZ}). ` +
+    `Emphasize what the CEO must look for, what still needs to be addressed, and what the employee base is working on. ` +
+    `${WEEK_AHEAD_SYSTEM_PROMPT}`;
+  let markdown = await askAI(instruction, contextStr, {
+    systemPrompt: WEEK_AHEAD_SYSTEM_PROMPT,
+    maxTokens: 8192,
+    effort: 'high',
+    timeoutMs: 180000,
+  });
+  if (!markdown || typeof markdown !== 'string') {
+    markdown = 'Week-ahead briefing could not be generated (AI or data unavailable).';
+  }
+
+  const scopeLine =
+    packMeta != null
+      ? `Scope: ~${packMeta.mailboxes} mailboxes · ${packMeta.messages || 0} emails · ${packMeta.teams || 0} Teams · source=${packMeta.source}\n\n`
+      : '';
+  const plain = `Chanakya – Week ahead (week of ${mondayKey})\n\n${scopeLine}${markdown.trim()}`;
+  const subject = `Chanakya – Week ahead (week of ${mondayKey})`;
+  const toEmail = getAdminEmail();
+  const toWhatsApp = getAdminWhatsAppNumber();
+  let emailSent = false;
+  let whatsappSent = false;
+  let whatsappError = null;
+  if (toEmail && (useSendGrid || emailTransporter)) {
+    await sendEmailReply(toEmail, subject, plain);
+    emailSent = true;
+    console.log('📧 Chanakya: week-ahead sent by email to', toEmail);
+  }
+  if (toWhatsApp && twilioClient) {
+    const msg = plain.length > 1400 ? plain.slice(0, 1380) + '\n\n… Full week-ahead in email.' : plain;
+    try {
+      await sendWhatsApp(msg, false, `whatsapp:${String(toWhatsApp).replace(/^\+/, '').replace(/^whatsapp:/i, '')}`);
+      whatsappSent = true;
+      console.log('📱 Chanakya: week-ahead sent by WhatsApp');
+    } catch (err) {
+      whatsappError = err.message || String(err);
+      console.warn('📱 Chanakya: week-ahead WhatsApp failed:', whatsappError);
+    }
+  }
+  if (emailSent || whatsappSent) {
+    markWeekAheadSent(mondayKey, { mailboxes: packMeta?.mailboxes, source: packMeta?.source || dataSource });
+  }
+  return {
+    email: emailSent,
+    whatsapp: whatsappSent,
+    whatsappError: whatsappError || undefined,
+    mailboxes: packMeta?.mailboxes,
+    source: packMeta?.source || dataSource,
+    mondayKey,
   };
 }
 
 app.post('/api/chanakya/weekly-review', express.json(), async (req, res) => {
   try {
-    const result = await runWeeklyReview();
+    const force = req.body?.force === true;
+    const result = await runWeeklyReview({ force });
+    if (result.skipped) {
+      return res.json({
+        success: true,
+        skipped: true,
+        message: `Weekly review skipped (${result.reason}) for week ending ${result.weekKey}. Pass { force: true } to resend.`,
+        weekKey: result.weekKey,
+      });
+    }
     const toEmail = getAdminEmail();
-    const toWhatsApp = getAdminWhatsAppNumber();
     let message =
       result.email && result.whatsapp
         ? `Weekly review sent to ${toEmail} and WhatsApp.`
@@ -3967,6 +4256,47 @@ app.post('/api/chanakya/weekly-review', express.json(), async (req, res) => {
           : result.whatsapp
             ? `Weekly review sent to WhatsApp.`
             : 'Set email and/or WhatsApp in Config → General to receive the review.';
+    if (result.mailboxes != null) message += ` Pack covered ~${result.mailboxes} mailboxes (${result.source || 'live'}).`;
+    if (result.rangeLabel) message += ` Week: ${result.rangeLabel}.`;
+    if (result.whatsappError) message += ` WhatsApp failed: ${result.whatsappError}.`;
+    res.json({
+      success: true,
+      message,
+      email: result.email,
+      whatsapp: result.whatsapp,
+      whatsappError: result.whatsappError || null,
+      mailboxes: result.mailboxes,
+      source: result.source,
+      weekKey: result.weekKey,
+      rangeLabel: result.rangeLabel,
+    });
+  } catch (e) {
+    console.error('Weekly review error:', e.message);
+    res.status(500).json({ success: false, error: e.message });
+  }
+});
+
+app.post('/api/chanakya/week-ahead', express.json(), async (req, res) => {
+  try {
+    const force = req.body?.force === true;
+    const result = await runWeekAheadBriefing({ force });
+    if (result.skipped) {
+      return res.json({
+        success: true,
+        skipped: true,
+        message: `Week-ahead skipped (${result.reason}) for ${result.mondayKey}. Pass { force: true } to resend.`,
+        mondayKey: result.mondayKey,
+      });
+    }
+    const toEmail = getAdminEmail();
+    let message =
+      result.email && result.whatsapp
+        ? `Week-ahead sent to ${toEmail} and WhatsApp.`
+        : result.email
+          ? `Week-ahead sent to ${toEmail}.`
+          : result.whatsapp
+            ? `Week-ahead sent to WhatsApp.`
+            : 'Set email and/or WhatsApp in Config → General to receive the briefing.';
     if (result.mailboxes != null) message += ` Pack covered ~${result.mailboxes} mailboxes (${result.source || 'live'}).`;
     if (result.whatsappError) message += ` WhatsApp failed: ${result.whatsappError}.`;
     res.json({
@@ -3977,9 +4307,10 @@ app.post('/api/chanakya/weekly-review', express.json(), async (req, res) => {
       whatsappError: result.whatsappError || null,
       mailboxes: result.mailboxes,
       source: result.source,
+      mondayKey: result.mondayKey,
     });
   } catch (e) {
-    console.error('Weekly review error:', e.message);
+    console.error('Week-ahead error:', e.message);
     res.status(500).json({ success: false, error: e.message });
   }
 });
@@ -5846,8 +6177,10 @@ function ensureChanakyaOperatingDefaults() {
       frequency: 'weekdays',
       meetingPrepEnabled: true,
       // Friday 6:30pm ET weekly review (after evening brief) — full-tenant pack
-      weeklyReviewDay: typeof cfg.briefings?.weeklyReviewDay === 'number' ? cfg.briefings.weeklyReviewDay : 5,
-      weeklyReviewTime: cfg.briefings?.weeklyReviewTime || '18:30',
+      weeklyReviewDay: 5,
+      weeklyReviewTime: '18:00',
+      weekAheadEnabled: cfg.briefings?.weekAheadEnabled !== false,
+      weekAheadTime: cfg.briefings?.weekAheadTime || '07:00',
     };
     cfg.monitoring = {
       ...(cfg.monitoring || {}),
@@ -5872,26 +6205,21 @@ function ensureChanakyaOperatingDefaults() {
   }
 }
 
-/** One-time: weekly review defaults to Friday 18:30 America/New_York (after evening brief; was Sunday / then 18:00). */
+/** One-time: hard-lock weekly review to Friday 18:00 America/New_York (once per week). */
 function ensureWeeklyReviewFridayDefault() {
   try {
     const cfg = loadConfig() || {};
     const ver = Number(cfg.weeklyReviewScheduleVersion) || 0;
-    if (ver >= 3) return;
+    if (ver >= 4) return;
     cfg.briefings = { ...(cfg.briefings || {}) };
-    const day = cfg.briefings.weeklyReviewDay;
-    // Migrate unset / Sunday (0) / Saturday (6) → Friday (no weekend weekly review)
-    if (day == null || day === '' || Number(day) === 0 || Number(day) === 6) {
-      cfg.briefings.weeklyReviewDay = 5;
-    }
-    const time = String(cfg.briefings.weeklyReviewTime || '').trim();
-    // v1 used 18:00 which raced the evening briefing; stagger to 18:30 unless customized.
-    if (!time || (ver < 2 && (time === '18:00' || time === '18:00:00'))) {
-      cfg.briefings.weeklyReviewTime = '18:30';
-    }
-    cfg.weeklyReviewScheduleVersion = 3;
+    // Always Friday 6:00 PM ET — user requirement (was Sunday, then Fri 18:30)
+    cfg.briefings.weeklyReviewDay = 5;
+    cfg.briefings.weeklyReviewTime = '18:00';
+    if (cfg.briefings.weekAheadEnabled === undefined) cfg.briefings.weekAheadEnabled = true;
+    if (!cfg.briefings.weekAheadTime) cfg.briefings.weekAheadTime = '07:00';
+    cfg.weeklyReviewScheduleVersion = 4;
     fs.writeFileSync(CONFIG_PATH, JSON.stringify(cfg, null, 2), 'utf8');
-    console.log('📅 Weekly review schedule default: Friday 18:30 America/New_York (full-tenant pack, after evening brief; not Sat/Sun)');
+    console.log('📅 Weekly review hard-locked: Friday 18:00 America/New_York (once/week); week-ahead Mon 07:00 ET');
   } catch (e) {
     console.warn('Weekly review schedule default failed:', e.message);
   }
@@ -5983,12 +6311,10 @@ app.get('/api/config', (req, res) => {
       meetingMinutesAcceptedOnly: cfg?.briefings?.meetingMinutesAcceptedOnly !== false,
       meetingMinutesWhatsApp: cfg?.briefings?.meetingMinutesWhatsApp !== false,
       weeklyReviewEnabled: cfg?.briefings?.weeklyReviewEnabled === true,
-      weeklyReviewDay: typeof cfg?.briefings?.weeklyReviewDay === 'number'
-        ? cfg.briefings.weeklyReviewDay
-        : (cfg?.briefings?.weeklyReviewDay != null && String(cfg.briefings.weeklyReviewDay).trim() !== ''
-          ? parseInt(cfg.briefings.weeklyReviewDay, 10)
-          : 5),
-      weeklyReviewTime: cfg?.briefings?.weeklyReviewTime ?? '18:30',
+      weeklyReviewDay: 5,
+      weeklyReviewTime: '18:00',
+      weekAheadEnabled: cfg?.briefings?.weekAheadEnabled !== false,
+      weekAheadTime: cfg?.briefings?.weekAheadTime ?? '07:00',
     },
     twilio: {
       phoneNumber: cfg?.twilio?.phoneNumber ?? process.env.TWILIO_PHONE_NUMBER ?? '',
@@ -10227,30 +10553,16 @@ function startMonitoring(boundPort) {
     console.log('📋 Meeting prep: will send 15 minutes before each meeting via email + WhatsApp (check every minute)');
   }
 
-  // Chanakya weekly review: Fri 6:30pm ET by default — full-tenant week + next-week prep (after evening brief)
+  // Chanakya weekly review: HARD-LOCKED Friday 18:00 America/New_York, once per week
   const weeklyReviewEnabled = cfg?.briefings?.weeklyReviewEnabled === true;
   if (weeklyReviewEnabled) {
-    const rawDay = cfg?.briefings?.weeklyReviewDay;
-    const reviewDay =
-      typeof rawDay === 'number' && rawDay >= 0 && rawDay <= 6
-        ? rawDay
-        : (rawDay != null && String(rawDay).trim() !== '' && !Number.isNaN(parseInt(rawDay, 10))
-          ? Math.max(0, Math.min(6, parseInt(rawDay, 10)))
-          : 5); // default Friday
-    // Never schedule weekly review on Sat/Sun — coerce to Friday
-    const safeReviewDay = reviewDay === 0 || reviewDay === 6 ? 5 : reviewDay;
-    const reviewTime = (cfg?.briefings?.weeklyReviewTime || '18:30').trim();
-    const [reviewHour, reviewMin] = reviewTime.split(':').map((n) => parseInt(n, 10) || 0);
-    const cronExpr = `${reviewMin || 30} ${reviewHour || 18} * * ${safeReviewDay}`;
     cron.schedule(
-      cronExpr,
+      '0 18 * * 5',
       async () => {
         try {
           const etDow = getWeekdayInTz(WEEKLY_REVIEW_TZ);
-          if (etDow === 0 || etDow === 6 || etDow !== safeReviewDay) {
-            console.log(
-              `📋 Skipping weekly review (ET weekday=${etDow}, scheduled=${safeReviewDay} ${WEEKLY_REVIEW_TZ})`
-            );
+          if (etDow !== 5) {
+            console.log(`📋 Skipping weekly review (ET weekday=${etDow}, need Friday)`);
             return;
           }
           await runWeeklyReview();
@@ -10260,9 +10572,34 @@ function startMonitoring(boundPort) {
       },
       { timezone: WEEKLY_REVIEW_TZ }
     );
-    const dayNames = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
     console.log(
-      `📋 Chanakya weekly review: scheduled ${dayNames[safeReviewDay]} at ${reviewTime} ${WEEKLY_REVIEW_TZ} (full-tenant pack; email + WhatsApp; not Sat/Sun)`
+      `📋 Chanakya weekly review: Friday 18:00 ${WEEKLY_REVIEW_TZ} only (once per week; long jobs still stamp Friday's week)`
+    );
+  }
+
+  // Chanakya week-ahead: Monday 07:00 ET — what to watch, open items, employee/delivery pulse
+  const weekAheadEnabled = cfg?.briefings?.weekAheadEnabled !== false;
+  if (weekAheadEnabled) {
+    const weekAheadTime = (cfg?.briefings?.weekAheadTime || '07:00').trim();
+    const [waHour, waMin] = weekAheadTime.split(':').map((n) => parseInt(n, 10) || 0);
+    cron.schedule(
+      `${waMin || 0} ${waHour || 7} * * 1`,
+      async () => {
+        try {
+          const etDow = getWeekdayInTz(BRIEFING_TZ);
+          if (etDow !== 1) {
+            console.log(`📋 Skipping week-ahead (ET weekday=${etDow}, need Monday)`);
+            return;
+          }
+          await runWeekAheadBriefing();
+        } catch (e) {
+          console.warn('Chanakya week-ahead cron error:', e.message);
+        }
+      },
+      { timezone: BRIEFING_TZ }
+    );
+    console.log(
+      `📋 Chanakya week-ahead: Monday ${String(waHour || 7).padStart(2, '0')}:${String(waMin || 0).padStart(2, '0')} ${BRIEFING_TZ}`
     );
   }
 
