@@ -2956,7 +2956,7 @@ export const ConfigDashboard: React.FC = () => {
               </div>
               <div className="mt-4 pt-4 border-t border-gray-700">
                 <h3 className="text-sm font-medium text-gray-300 mb-3">Meeting prep</h3>
-                <p className="text-xs text-gray-500 mb-2">Chanakya sends a Reminder ~15 min before each meeting with the start time, attendees, purpose, and prep notes (email + WhatsApp) — never a one-line &quot;starts at&quot; nudge. No phone call. Requires Azure/Calendar configured (same as daily briefings). On-demand &quot;Send meeting prep now&quot; or WhatsApp &quot;meeting prep&quot; covers the next 24 hours.</p>
+                <p className="text-xs text-gray-500 mb-2">Chanakya sends a Reminder ~15 min before each meeting with attendees, what it is about, questions you should ask, and prepare notes (email + WhatsApp) — never a one-line &quot;starts at&quot; nudge. No phone call. Requires Azure/Calendar configured (same as daily briefings). On-demand &quot;Send meeting prep now&quot; or WhatsApp &quot;meeting prep&quot; covers the next 24 hours.</p>
                 <div className="flex flex-col gap-3">
                   <div className="flex items-center gap-4 flex-wrap">
                     <label className="flex items-center gap-2 cursor-pointer">
