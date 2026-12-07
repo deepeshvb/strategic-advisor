@@ -965,6 +965,102 @@ function graphBodyToPlain(body) {
   return text.replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').replace(/[ \t]{2,}/g, ' ').trim();
 }
 
+/** Map Outlook Windows timezone names (Prefer: outlook.timezone) to IANA. */
+export function outlookWindowsTzToIana(windowsTz) {
+  const raw = String(windowsTz || '').trim();
+  const map = {
+    'Eastern Standard Time': 'America/New_York',
+    'Central Standard Time': 'America/Chicago',
+    'Mountain Standard Time': 'America/Denver',
+    'Pacific Standard Time': 'America/Los_Angeles',
+    'UTC': 'UTC',
+    'GMT Standard Time': 'Europe/London',
+  };
+  if (map[raw]) return map[raw];
+  if (/America\/|Europe\/|Asia\/|UTC/i.test(raw)) return raw;
+  return 'America/New_York';
+}
+
+/**
+ * Convert a Graph calendar dateTime to UTC ms.
+ * When Prefer: outlook.timezone is set, Graph returns wall-clock strings WITHOUT Z/offset.
+ * Parsing those with `new Date(naive)` on a UTC host (Render) treats them as UTC and breaks
+ * the 15-minute meeting-prep window.
+ */
+export function parseGraphDateTimeToUtcMs(dateTimeStr, outlookTimezone = 'Eastern Standard Time') {
+  if (!dateTimeStr) return NaN;
+  const raw = String(dateTimeStr).trim();
+  if (!raw) return NaN;
+  if (/Z$/i.test(raw) || /[+-]\d{2}:\d{2}$/.test(raw)) {
+    const t = new Date(raw).getTime();
+    return Number.isFinite(t) ? t : NaN;
+  }
+  const cleaned = raw.replace(/\.\d+$/, '');
+  const m = cleaned.match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?/);
+  if (!m) {
+    const t = new Date(raw).getTime();
+    return Number.isFinite(t) ? t : NaN;
+  }
+  const y = +m[1];
+  const mo = +m[2];
+  const d = +m[3];
+  const hh = +m[4];
+  const mm = +m[5];
+  const ss = +(m[6] || 0);
+  const timeZone = outlookWindowsTzToIana(outlookTimezone);
+  // Iteratively find the UTC instant whose wall time in `timeZone` equals the Graph wall clock.
+  let guess = Date.UTC(y, mo - 1, d, hh, mm, ss);
+  for (let i = 0; i < 4; i++) {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false,
+    }).formatToParts(new Date(guess));
+    const get = (type) => parts.find((p) => p.type === type)?.value;
+    let hour = parseInt(get('hour'), 10);
+    if (!Number.isFinite(hour) || hour === 24) hour = 0;
+    const asWallUtc = Date.UTC(
+      parseInt(get('year'), 10),
+      parseInt(get('month'), 10) - 1,
+      parseInt(get('day'), 10),
+      hour,
+      parseInt(get('minute'), 10),
+      parseInt(get('second'), 10) || 0
+    );
+    const wanted = Date.UTC(y, mo - 1, d, hh, mm, ss);
+    const delta = wanted - asWallUtc;
+    if (delta === 0) break;
+    guess += delta;
+  }
+  return guess;
+}
+
+/**
+ * Turn off Outlook/Teams popup reminders for one event (so Chanakya prep is the only nudge).
+ * Requires Calendars.ReadWrite (fails soft if app only has Calendars.Read).
+ */
+export async function disableCalendarEventReminder(tenantId, clientId, clientSecret, userPrincipalName, eventId) {
+  if (!eventId || !userPrincipalName) return { ok: false, error: 'missing eventId or user' };
+  try {
+    const token = await getAccessToken(tenantId, clientId, clientSecret);
+    if (!token) return { ok: false, error: 'no token' };
+    const client = createGraphClient(token);
+    await client
+      .api(`/users/${encodeURIComponent(userPrincipalName)}/events/${encodeURIComponent(eventId)}`)
+      .patch({ isReminderOn: false, reminderMinutesBeforeStart: 0 });
+    return { ok: true };
+  } catch (err) {
+    const msg = err?.message || String(err);
+    console.warn('disableCalendarEventReminder failed:', msg);
+    return { ok: false, error: msg };
+  }
+}
+
 /** Map a raw Graph calendar event into the meeting-prep shape. */
 function mapGraphCalendarEvent(e) {
   const bodyText = graphBodyToPlain(e.body);
@@ -1091,7 +1187,11 @@ export async function fetchUpcomingCalendarEvents(tenantId, clientId, clientSecr
       });
     }
 
-    result.events = mapped.sort((a, b) => new Date(a.start).getTime() - new Date(b.start).getTime());
+    result.events = mapped.sort(
+      (a, b) => parseGraphDateTimeToUtcMs(a.start, outlookTimezone) - parseGraphDateTimeToUtcMs(b.start, outlookTimezone)
+    );
+    // Stash the timezone used so callers can convert wall times correctly.
+    result.outlookTimezone = outlookTimezone;
 
     return result;
   } catch (err) {

@@ -66,6 +66,8 @@ interface Config {
     frequency?: 'daily' | 'weekdays' | 'off';
     meetingPrepEnabled?: boolean;
     meetingPrepTimezone?: string;
+    /** After Chanakya sends full prep, disable Outlook/Teams popup reminders for that event */
+    suppressOutlookReminders?: boolean;
     meetingTranscriptionEnabled?: boolean;
     meetingTranscriptionHoursLookback?: number;
     meetingMinutesAcceptedOnly?: boolean;
@@ -2956,7 +2958,9 @@ export const ConfigDashboard: React.FC = () => {
               </div>
               <div className="mt-4 pt-4 border-t border-gray-700">
                 <h3 className="text-sm font-medium text-gray-300 mb-3">Meeting prep</h3>
-                <p className="text-xs text-gray-500 mb-2">Chanakya sends a Reminder ~15 min before each meeting with attendees, what it is about, questions you should ask, and prepare notes (email + WhatsApp) — never a one-line &quot;starts at&quot; nudge. No phone call. Requires Azure/Calendar configured (same as daily briefings). On-demand &quot;Send meeting prep now&quot; or WhatsApp &quot;meeting prep&quot; covers the next 24 hours.</p>
+                <p className="text-xs text-gray-500 mb-2">
+                  Chanakya emails ~15 min before each meeting from <span className="text-gray-400">Strategic AI Advisor</span> with subject <span className="text-gray-400">Chanakya meeting prep: …</span> — attendees, purpose, and questions to ask. A one-line self-email like <span className="text-gray-400">Reminder: … at 10:30 AM ET</span> from your own name is Outlook, not Chanakya.
+                </p>
                 <div className="flex flex-col gap-3">
                   <div className="flex items-center gap-4 flex-wrap">
                     <label className="flex items-center gap-2 cursor-pointer">
@@ -2969,6 +2973,18 @@ export const ConfigDashboard: React.FC = () => {
                       <span className="text-sm text-gray-400">Send full prep reminder automatically 15 minutes before each meeting</span>
                     </label>
                   </div>
+                  <label className="flex items-center gap-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={config.briefings.suppressOutlookReminders !== false}
+                      onChange={(e) => setConfig({ ...config, briefings: { ...config.briefings, suppressOutlookReminders: e.target.checked }})}
+                      className="rounded border-gray-500 bg-gray-600 text-lobster-500 focus:ring-lobster-500"
+                    />
+                    <span className="text-sm text-gray-400">After prep is sent, turn off Outlook/Teams popup reminder for that meeting</span>
+                  </label>
+                  <p className="text-xs text-gray-500 -mt-1 pl-7">
+                    Also set Outlook default reminder to None (Outlook → Settings → Calendar → Events and invitations → Default reminder) so you do not get duplicate one-line Reminder emails. Azure app needs Calendars.ReadWrite for auto-suppress.
+                  </p>
                   <div>
                     <label className="config-label">Calendar timezone (for meeting times)</label>
                     <input
