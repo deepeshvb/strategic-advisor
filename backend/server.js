@@ -1,5 +1,5 @@
 /** Version marker - bump to verify new code is deployed */
-const BACKEND_VERSION = '2026-12-07-meeting-reminder-plaintext-v2';
+const BACKEND_VERSION = '2026-12-07-suppress-outlook-fix-prep-tz';
 
 /** Effective cloud briefing Graph caps (safe to expose on /health — not secrets). */
 function getCloudBriefingCaps() {
@@ -3077,17 +3077,19 @@ Rules:
 - Prefer specificity over generic advice ("ask about Q3 pipeline" beats "discuss updates").
 - Output markdown only.`;
 
-function meetingPrepSentKey(ev) {
+function meetingPrepSentKey(ev, outlookTimezone = 'Eastern Standard Time') {
   if (ev.id) return String(ev.id);
-  const startMs = ev.start ? new Date(ev.start).getTime() : 0;
-  const startStr = startMs ? new Date(startMs).toISOString().slice(0, 19) + 'Z' : '';
+  const startMs = ev.start ? parseMeetingStartUtcMs(ev.start, outlookTimezone) : 0;
+  const startStr = Number.isFinite(startMs) && startMs ? new Date(startMs).toISOString().slice(0, 19) + 'Z' : '';
   return `${String(ev.subject || '').trim()}|${startStr}`;
 }
 
 /** Same meeting can appear with different event ids (e.g. series vs instance). Use one canonical key per logical meeting. */
-function meetingPrepLogicalKey(ev) {
-  const startMs = ev.start ? new Date(ev.start).getTime() : 0;
-  const startToMinute = startMs ? new Date(Math.floor(startMs / 60000) * 60000).toISOString().slice(0, 16) : '';
+function meetingPrepLogicalKey(ev, outlookTimezone = 'Eastern Standard Time') {
+  const startMs = ev.start ? parseMeetingStartUtcMs(ev.start, outlookTimezone) : 0;
+  const startToMinute = Number.isFinite(startMs) && startMs
+    ? new Date(Math.floor(startMs / 60000) * 60000).toISOString().slice(0, 16)
+    : '';
   return `L:${String(ev.subject || '').trim()}|${startToMinute}`;
 }
 
@@ -3122,29 +3124,103 @@ function formatMeetingOrganizer(ev) {
     : (ev.organizer.address || '—');
 }
 
+/** Outlook Prefer timezone name → IANA (meeting prep window math). */
+function meetingPrepIanaTz(outlookTimezone) {
+  const raw = String(outlookTimezone || '').trim();
+  const map = {
+    'Eastern Standard Time': 'America/New_York',
+    'Central Standard Time': 'America/Chicago',
+    'Mountain Standard Time': 'America/Denver',
+    'Pacific Standard Time': 'America/Los_Angeles',
+    UTC: 'UTC',
+  };
+  if (map[raw]) return map[raw];
+  if (/America\/|Europe\/|Asia\/|UTC/i.test(raw)) return raw;
+  return 'America/New_York';
+}
+
+/**
+ * Graph Prefer:outlook.timezone returns wall-clock strings without Z.
+ * On Render (UTC host), `new Date(naive)` wrongly treats them as UTC — fix that.
+ */
+function parseMeetingStartUtcMs(dateTimeStr, outlookTimezone = 'Eastern Standard Time') {
+  if (!dateTimeStr) return NaN;
+  const raw = String(dateTimeStr).trim();
+  if (!raw) return NaN;
+  if (/Z$/i.test(raw) || /[+-]\d{2}:\d{2}$/.test(raw)) {
+    const t = new Date(raw).getTime();
+    return Number.isFinite(t) ? t : NaN;
+  }
+  const cleaned = raw.replace(/\.\d+$/, '');
+  const m = cleaned.match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?/);
+  if (!m) {
+    const t = new Date(raw).getTime();
+    return Number.isFinite(t) ? t : NaN;
+  }
+  const y = +m[1];
+  const mo = +m[2];
+  const d = +m[3];
+  const hh = +m[4];
+  const mm = +m[5];
+  const ss = +(m[6] || 0);
+  const timeZone = meetingPrepIanaTz(outlookTimezone);
+  let guess = Date.UTC(y, mo - 1, d, hh, mm, ss);
+  for (let i = 0; i < 4; i++) {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false,
+    }).formatToParts(new Date(guess));
+    const get = (type) => parts.find((p) => p.type === type)?.value;
+    let hour = parseInt(get('hour'), 10);
+    if (!Number.isFinite(hour) || hour === 24) hour = 0;
+    const asWallUtc = Date.UTC(
+      parseInt(get('year'), 10),
+      parseInt(get('month'), 10) - 1,
+      parseInt(get('day'), 10),
+      hour,
+      parseInt(get('minute'), 10),
+      parseInt(get('second'), 10) || 0
+    );
+    const wanted = Date.UTC(y, mo - 1, d, hh, mm, ss);
+    const delta = wanted - asWallUtc;
+    if (delta === 0) break;
+    guess += delta;
+  }
+  return guess;
+}
+
 /**
  * Format a Graph calendar datetime for display in America/New_York.
  * When Prefer: outlook.timezone="Eastern Standard Time" is set, Graph returns
  * wall-clock Eastern without a Z — treat naive strings as already Eastern.
  */
-function formatMeetingTimeEt(dateTimeStr) {
+function formatMeetingTimeEt(dateTimeStr, outlookTimezone = 'Eastern Standard Time') {
   if (!dateTimeStr) return null;
   const raw = String(dateTimeStr).trim();
   if (!raw) return null;
   try {
     const hasOffset = /Z$/i.test(raw) || /[+-]\d{2}:\d{2}$/.test(raw);
-    const d = hasOffset ? new Date(raw) : new Date(raw.replace(/\.\d+$/, '') + 'Z');
-    if (Number.isNaN(d.getTime())) return raw;
-    // Naive Graph Eastern wall times were forced to Z above so getUTC* reads the wall clock.
     if (!hasOffset) {
+      // Naive wall clock — display as-is (already Eastern when Prefer timezone is set).
+      const cleaned = raw.replace(/\.\d+$/, '');
+      const d = new Date(cleaned + 'Z');
+      if (Number.isNaN(d.getTime())) return raw;
       const h = d.getUTCHours();
       const m = d.getUTCMinutes();
       const ampm = h >= 12 ? 'PM' : 'AM';
       const h12 = h % 12 || 12;
       return `${h12}:${String(m).padStart(2, '0')} ${ampm} ET`;
     }
-    const s = d.toLocaleTimeString('en-US', {
-      timeZone: 'America/New_York',
+    const ms = parseMeetingStartUtcMs(raw, outlookTimezone);
+    if (!Number.isFinite(ms)) return raw;
+    const s = new Date(ms).toLocaleTimeString('en-US', {
+      timeZone: meetingPrepIanaTz(outlookTimezone),
       hour: 'numeric',
       minute: '2-digit',
       hour12: true,
@@ -3316,14 +3392,13 @@ function buildGuaranteedMeetingReminderCard(ev, opts = {}) {
   const when = formatMeetingWhenRangeEt(ev);
   const title = ev.subject || '(No subject)';
 
-  // Lead with substance (not the Reminder line) so inbox previews show attendees/purpose.
+  // Lead with substance — never a bare Outlook-style "Reminder: … starts at …" one-liner.
   const plain = [
-    'Chanakya — meeting prep',
+    'Chanakya — meeting prep (full brief)',
     `Meeting: ${title}`,
     `When: ${when}`,
     loc ? `Where: ${loc}` : null,
     ev.joinUrl ? `Join: ${ev.joinUrl}` : null,
-    header,
     '',
     'Attendees:',
     org && org !== '—' ? `Organizer: ${org}` : null,
@@ -3364,6 +3439,7 @@ function buildGuaranteedMeetingReminderCard(ev, opts = {}) {
     'Prepare:',
     ...prepare.slice(0, 3).map((b) => `• ${b}`),
     opts.emailNote || 'Full detail in email.',
+    '(Ignore any separate Outlook one-line Reminder email — this is the full brief.)',
   ].filter(Boolean).join('\n');
   if (whatsapp.length > 1400) {
     whatsapp = whatsapp.slice(0, 1380).trim() + '\n\n… Full prep in email.';
@@ -3809,6 +3885,28 @@ async function sendMeetingPrepForOneMeeting(ev, minutesBefore, opts = {}) {
   }
 
   // Persist last payload for ops debugging (Confirm body was full before SendGrid).
+  // Optionally turn off Outlook/Teams popup reminders so the only nudge is this full prep.
+  const cfg = loadConfig();
+  const suppressOutlook = cfg?.briefings?.suppressOutlookReminders !== false;
+  let outlookReminderSuppressed = false;
+  if (suppressOutlook && emailed && enrichedEv?.id && creds?.tenantId && ceoUpn) {
+    try {
+      const { disableCalendarEventReminder } = await import('./services/graph-service.js');
+      const r = await disableCalendarEventReminder(
+        creds.tenantId,
+        creds.azureAppId,
+        creds.clientSecret,
+        ceoUpn,
+        enrichedEv.id
+      );
+      outlookReminderSuppressed = !!r?.ok;
+      if (r?.ok) console.log('🔕 Outlook reminder disabled for', ev.subject);
+      else if (r?.error) console.warn('Outlook reminder suppress skipped:', r.error);
+    } catch (e) {
+      console.warn('Outlook reminder suppress failed:', e.message);
+    }
+  }
+
   try {
     const lastPath = path.join(DATA_DIR || __dirname, 'last-meeting-prep.json');
     fs.writeFileSync(lastPath, JSON.stringify({
@@ -3819,13 +3917,14 @@ async function sendMeetingPrepForOneMeeting(ev, minutesBefore, opts = {}) {
       plainPreview: prepPlain.slice(0, 1500),
       emailed,
       whatsapp: whatsappSent,
+      outlookReminderSuppressed,
       version: BACKEND_VERSION,
     }, null, 2), 'utf8');
   } catch (e) {
     console.warn('Could not write last-meeting-prep.json:', e.message);
   }
 
-  return { emailed, whatsapp: whatsappSent, plainChars: prepPlain.length, subject };
+  return { emailed, whatsapp: whatsappSent, plainChars: prepPlain.length, subject, outlookReminderSuppressed };
 }
 
 app.post('/api/meeting-prep', express.json(), async (req, res) => {
@@ -6672,6 +6771,8 @@ app.get('/api/config', (req, res) => {
       frequency: cfg?.briefings?.frequency ?? process.env.BRIEFING_FREQUENCY ?? 'weekdays',
       meetingPrepEnabled: cfg?.briefings?.meetingPrepEnabled !== false,
       meetingPrepTimezone: cfg?.briefings?.meetingPrepTimezone || process.env.MEETING_PREP_TIMEZONE || 'Eastern Standard Time',
+      // Default ON: after Chanakya sends full prep, turn off Outlook/Teams popup reminders for that event.
+      suppressOutlookReminders: cfg?.briefings?.suppressOutlookReminders !== false,
       meetingTranscriptionEnabled: cfg?.briefings?.meetingTranscriptionEnabled === true,
       meetingTranscriptionHoursLookback: Math.min(24, Math.max(1, parseInt(cfg?.briefings?.meetingTranscriptionHoursLookback, 10) || MEETING_TRANSCRIPTION_HOURS_LOOKBACK_DEFAULT)),
       meetingMinutesAcceptedOnly: cfg?.briefings?.meetingMinutesAcceptedOnly !== false,
@@ -10958,7 +11059,9 @@ function startMonitoring(boundPort) {
         const minMs = (minutesBefore - MEETING_PREP_WINDOW_HALF_MINUTES) * 60 * 1000;
         const maxMs = (minutesBefore + MEETING_PREP_WINDOW_HALF_MINUTES) * 60 * 1000;
         const inWindow = events.filter((e) => {
-          const startMs = new Date(e.start).getTime();
+          // Prefer timezone wall times must be converted — naive Date parse is wrong on UTC hosts.
+          const startMs = parseMeetingStartUtcMs(e.start, outlookTimezone);
+          if (!Number.isFinite(startMs)) return false;
           const diff = startMs - now;
           return diff >= minMs && diff <= maxMs;
         });
@@ -10966,8 +11069,8 @@ function startMonitoring(boundPort) {
         let sentKeys = readMeetingPrepSent();
         const seen = new Set();
         for (const ev of inWindow) {
-          const key = meetingPrepSentKey(ev);
-          const logicalKey = meetingPrepLogicalKey(ev);
+          const key = meetingPrepSentKey(ev, outlookTimezone);
+          const logicalKey = meetingPrepLogicalKey(ev, outlookTimezone);
           if (sentKeys.includes(key) || sentKeys.includes(logicalKey) || seen.has(key) || seen.has(logicalKey)) continue;
           seen.add(key);
           seen.add(logicalKey);
