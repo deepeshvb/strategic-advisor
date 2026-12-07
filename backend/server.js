@@ -1,5 +1,5 @@
 /** Version marker - bump to verify new code is deployed */
-const BACKEND_VERSION = '2026-12-07-meeting-reminder-rich-card';
+const BACKEND_VERSION = '2026-12-07-meeting-reminder-plaintext-v2';
 
 /** Effective cloud briefing Graph caps (safe to expose on /health — not secrets). */
 function getCloudBriefingCaps() {
@@ -1176,11 +1176,17 @@ Output valid HTML only (no markdown): <h3>, <ul>, <li>, <p>, <strong>. Scannable
 // Helper: send custom email reply (for agent responses via email).
 // opts.kind: 'transactional' (default) | 'commercial'
 async function sendEmailReply(toEmail, subject, bodyText, opts = {}) {
-  if (!toEmail || (!useSendGrid && !emailTransporter)) return;
+  if (!toEmail || (!useSendGrid && !emailTransporter)) return { sent: false, reason: 'not_configured' };
   const kind = opts.kind || 'transactional';
-  const html = opts.html
-    || `<div style="font-family:'Aptos',Aptos,'Segoe UI',sans-serif;font-size:12pt;max-width:600px"><pre style="font-family:inherit;font-size:12pt;white-space:pre-wrap;word-wrap:break-word;margin:0">${String(bodyText).replace(/</g, '&lt;').replace(/>/g, '&gt;')}</pre></div>`;
-  await sendCompliantEmail({ to: toEmail, subject, html, text: String(bodyText), kind });
+  const text = String(bodyText ?? '');
+  // Always keep a real text/plain part. If caller HTML is missing/thin, mirror plain into <pre>.
+  let html = opts.html;
+  if (!html || (typeof isThinMeetingReminderMessage === 'function'
+    && /^Reminder:\s+/i.test(text.trim())
+    && isThinMeetingReminderMessage(String(html).replace(/<[^>]+>/g, ' ')))) {
+    html = `<div style="font-family:'Aptos',Aptos,'Segoe UI',sans-serif;font-size:12pt;max-width:600px"><pre style="font-family:inherit;font-size:12pt;white-space:pre-wrap;word-wrap:break-word;margin:0">${text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')}</pre></div>`;
+  }
+  return sendCompliantEmail({ to: toEmail, subject, html, text, kind });
 }
 
 /** Detect if the user is asking for a draft email response (with tone/style options). */
@@ -3290,7 +3296,8 @@ function buildDeterministicMeetingPrepMarkdown(ev) {
 
 /**
  * Guaranteed reminder card from calendar facts (never LLM-dependent).
- * Used for WhatsApp + as the lead block in email so a one-liner can never ship alone.
+ * Plain text is the source of truth; HTML is the same content in a <pre>
+ * so mobile clients cannot collapse the body to the Reminder headline alone.
  */
 function buildGuaranteedMeetingReminderCard(ev, opts = {}) {
   const minutesBefore = opts.minutesBefore;
@@ -3307,13 +3314,16 @@ function buildGuaranteedMeetingReminderCard(ev, opts = {}) {
   const aware = defaultBeAwareLines(ev).slice(0, 3);
   const loc = ev.location || (ev.isOnlineMeeting ? 'Online / Teams' : null);
   const when = formatMeetingWhenRangeEt(ev);
+  const title = ev.subject || '(No subject)';
 
+  // Lead with substance (not the Reminder line) so inbox previews show attendees/purpose.
   const plain = [
-    header,
-    '',
+    'Chanakya — meeting prep',
+    `Meeting: ${title}`,
     `When: ${when}`,
     loc ? `Where: ${loc}` : null,
     ev.joinUrl ? `Join: ${ev.joinUrl}` : null,
+    header,
     '',
     'Attendees:',
     org && org !== '—' ? `Organizer: ${org}` : null,
@@ -3334,32 +3344,17 @@ function buildGuaranteedMeetingReminderCard(ev, opts = {}) {
   ].filter((line) => line != null && line !== '').join('\n');
 
   const esc = (s) => String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-  const li = (items) => items.map((x) => `<li style="margin:0.25em 0">${esc(x)}</li>`).join('');
-  const html = `<div style="font-family:'Segoe UI',Aptos,Arial,sans-serif;font-size:14px;color:#1a1a1a;max-width:720px;line-height:1.5">
-  <h2 style="margin:0 0 0.5em;font-size:18px">${esc(header)}</h2>
-  <p style="margin:0 0 0.4em"><strong>When:</strong> ${esc(when)}</p>
-  ${loc ? `<p style="margin:0 0 0.4em"><strong>Where:</strong> ${esc(loc)}</p>` : ''}
-  ${ev.joinUrl ? `<p style="margin:0 0 0.8em"><strong>Join:</strong> <a href="${esc(ev.joinUrl)}">${esc(ev.joinUrl)}</a></p>` : ''}
-  <h3 style="margin:1em 0 0.35em;font-size:15px">Attendees</h3>
-  ${org && org !== '—' ? `<p style="margin:0 0 0.35em"><strong>Organizer:</strong> ${esc(org)}</p>` : ''}
-  <ul style="margin:0.2em 0 0.8em;padding-left:1.2em">${attendeeLines.length ? li(attendeeLines) : '<li>Attendee list unavailable on calendar invite</li>'}</ul>
-  <h3 style="margin:1em 0 0.35em;font-size:15px">What this is about</h3>
-  <p style="margin:0 0 0.8em">${esc(about)}</p>
-  <h3 style="margin:1em 0 0.35em;font-size:15px">What you should ask</h3>
-  <ol style="margin:0.2em 0 0.8em;padding-left:1.2em">${li(questions)}</ol>
-  <h3 style="margin:1em 0 0.35em;font-size:15px">Prepare / bring</h3>
-  <ul style="margin:0.2em 0 0.8em;padding-left:1.2em">${li(prepare)}</ul>
-  <h3 style="margin:1em 0 0.35em;font-size:15px">Be aware of</h3>
-  <ul style="margin:0.2em 0 0.8em;padding-left:1.2em">${li(aware)}</ul>
-  ${opts.emailNote ? `<p style="margin:1em 0 0;color:#555;font-size:12px">${esc(opts.emailNote)}</p>` : ''}
+  // Identical plain body in <pre> — do not rely on nested HTML that some clients clip.
+  const html = `<div style="font-family:'Segoe UI',Aptos,Arial,sans-serif;font-size:14px;color:#1a1a1a;max-width:720px">
+<pre style="font-family:inherit;font-size:14px;line-height:1.45;white-space:pre-wrap;word-wrap:break-word;margin:0">${esc(plain)}</pre>
 </div>`;
 
-  // WhatsApp: same facts, slightly tighter.
   const waWho = attendeeLines.length
     ? attendeeLines.slice(0, 8).map((a) => a.split(' <')[0]).join(', ') + (attendeeLines.length > 8 ? ` +${attendeeLines.length - 8}` : '')
     : 'Attendee list unavailable';
   let whatsapp = [
-    header,
+    `Chanakya — meeting prep`,
+    `Meeting: ${title}`,
     `When: ${when}`,
     loc ? `Where: ${loc}` : null,
     `Who: ${org && org !== '—' ? `Org ${ev.organizer?.name || ev.organizer?.address || org} · ` : ''}${waWho}`,
@@ -3374,7 +3369,7 @@ function buildGuaranteedMeetingReminderCard(ev, opts = {}) {
     whatsapp = whatsapp.slice(0, 1380).trim() + '\n\n… Full prep in email.';
   }
 
-  return { header, plain, html, whatsapp, when, about, questions, prepare, attendees: attendeeLines };
+  return { header, plain, html, whatsapp, when, about, questions, prepare, attendees: attendeeLines, title };
 }
 
 /** Compact WhatsApp/email reminder card: Reminder headline + who / about / ask / prepare. */
@@ -3386,12 +3381,15 @@ function buildCompactMeetingPrepWhatsApp(ev, opts = {}) {
 function isThinMeetingReminderMessage(text) {
   const t = String(text || '').trim();
   if (!t) return true;
-  // A real card is always well over a single Reminder line.
+  // A real card is always well over a single Reminder / subject line.
   if (t.length < 220) return true;
+  const lineCount = t.split(/\n/).filter((l) => l.trim()).length;
+  if (lineCount < 6) return true;
   const hasWho = /\bWho:|\bAttendees\b|\bParticipants\b|\bOrganizer:/i.test(t);
   const hasAbout = /\bAbout:|\bWhat this is about\b|\bPurpose\b/i.test(t);
   const hasAsk = /\bAsk:|\bWhat you should ask\b|\bSuggested talking points\b|\bQuestions\b/i.test(t);
   const hasPrepare = /\bPrepare:|\bPrepare \/ bring\b/i.test(t);
+  if (/Reminder:\s+.+\s+starts at\s+/i.test(t) && lineCount <= 2) return true;
   if (/^Reminder:\s+.+\s+starts at\s+/i.test(t) && !(hasWho && hasAbout && (hasAsk || hasPrepare))) return true;
   return !(hasWho && hasAbout && (hasAsk || hasPrepare));
 }
@@ -3752,37 +3750,43 @@ async function sendMeetingPrepForOneMeeting(ev, minutesBefore, opts = {}) {
       minutesBefore,
       emailNote: canEmail ? null : undefined,
     });
-  const reminderLine = card.header || buildMeetingReminderHeadline(enrichedEv, minutesBefore);
-  const title = `Chanakya – ${reminderLine.replace(/\.$/, '')}`;
+  // Subject is metadata only — never the sole place details live.
+  const meetingTitle = (card.title || enrichedEv.subject || 'Meeting').trim();
+  const whenLabel = card.when || formatMeetingWhenRangeEt(enrichedEv);
+  const subject = `Chanakya meeting prep: ${meetingTitle} (${whenLabel})`;
 
-  // Email: guaranteed structured card (attendees / about / questions) is the primary body.
-  // Optional LLM detail only when enrichment was requested; always append calendar source facts.
-  let prepPlain = card.plain;
-  let prepHtml = card.html;
+  // Email body = guaranteed plain card (attendees / about / questions). Keep HTML ≡ plain.
+  let prepPlain = String(card.plain || '');
   if (out.usedLlm && out.markdown && !isThinMeetingPrepMarkdown(out.markdown)) {
-    prepPlain = `${card.plain}\n\n---\nDETAILED PREP\n${out.markdown}`;
-    prepHtml = `${card.html}${wrapMeetingPrepEmailHtml('Additional detail', out.markdown, '')}`;
+    prepPlain = `${prepPlain}\n\n---\nDETAILED PREP\n${out.markdown}`;
   }
+  // Cap source appendix so SendGrid/clients don't drop the main card; details stay short.
   if (out.factsPlain) {
-    prepPlain = `${prepPlain}\n\n---\nSOURCE DETAILS\n${out.factsPlain}`;
-    const factsHtml = `<h3 style="margin:1.4em 0 0.4em;font-size:14px;color:#333">Source details (calendar + related email)</h3>
-<pre style="font-family:ui-monospace,Menlo,Consolas,monospace;font-size:11px;white-space:pre-wrap;background:#f6f7f9;border:1px solid #e5e7eb;border-radius:8px;padding:12px;margin:12px 0 20px;color:#222">${String(out.factsPlain).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')}</pre>`;
-    prepHtml = `${prepHtml}${factsHtml}`;
+    const factsTrim = String(out.factsPlain).slice(0, 2500);
+    prepPlain = `${prepPlain}\n\n---\nSOURCE DETAILS\n${factsTrim}`;
+  }
+  if (isThinMeetingReminderMessage(prepPlain) || prepPlain.length < 220) {
+    console.error('Meeting prep email body still thin after guaranteed card — rebuilding for', ev.subject);
+    prepPlain = buildGuaranteedMeetingReminderCard(enrichedEv, { minutesBefore }).plain;
   }
   if (isThinMeetingReminderMessage(prepPlain)) {
-    console.error('Meeting prep email body still thin after guaranteed card — rebuilding for', ev.subject);
-    const rebuilt = buildGuaranteedMeetingReminderCard(enrichedEv, { minutesBefore });
-    prepPlain = rebuilt.plain;
-    prepHtml = rebuilt.html;
+    throw new Error(`Refusing to send thin meeting prep for "${ev.subject}" (${prepPlain.length} chars)`);
   }
-  const subject = title;
+  const escPlain = prepPlain.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const prepHtml = `<div style="font-family:'Segoe UI',Aptos,Arial,sans-serif;font-size:14px;color:#1a1a1a;max-width:720px">
+<pre style="font-family:inherit;font-size:14px;line-height:1.45;white-space:pre-wrap;word-wrap:break-word;margin:0">${escPlain}</pre>
+</div>`;
 
   let emailed = false;
   let whatsappSent = false;
   if (canEmail) {
-    await sendEmailReply(toEmail, subject, prepPlain, { html: prepHtml });
-    emailed = true;
-    console.log('📧 Chanakya: meeting prep sent by email for', ev.subject, `(${prepPlain.length} chars plain)`);
+    const sendResult = await sendEmailReply(toEmail, subject, prepPlain, { html: prepHtml });
+    if (sendResult?.sent === false) {
+      console.error('Meeting prep email not sent:', sendResult?.reason || 'unknown', ev.subject);
+    } else {
+      emailed = true;
+      console.log('📧 Chanakya: meeting prep sent by email for', ev.subject, `(${prepPlain.length} chars plain)`);
+    }
   }
   if (toWhatsApp && twilioClient) {
     let msg = card.whatsapp
@@ -3803,7 +3807,25 @@ async function sendMeetingPrepForOneMeeting(ev, minutesBefore, opts = {}) {
       console.log('📱 Chanakya: meeting prep sent by WhatsApp for', ev.subject, `(${msg.length} chars)`);
     }
   }
-  return { emailed, whatsapp: whatsappSent, plainChars: prepPlain.length };
+
+  // Persist last payload for ops debugging (Confirm body was full before SendGrid).
+  try {
+    const lastPath = path.join(DATA_DIR || __dirname, 'last-meeting-prep.json');
+    fs.writeFileSync(lastPath, JSON.stringify({
+      at: new Date().toISOString(),
+      subject,
+      meeting: meetingTitle,
+      plainChars: prepPlain.length,
+      plainPreview: prepPlain.slice(0, 1500),
+      emailed,
+      whatsapp: whatsappSent,
+      version: BACKEND_VERSION,
+    }, null, 2), 'utf8');
+  } catch (e) {
+    console.warn('Could not write last-meeting-prep.json:', e.message);
+  }
+
+  return { emailed, whatsapp: whatsappSent, plainChars: prepPlain.length, subject };
 }
 
 app.post('/api/meeting-prep', express.json(), async (req, res) => {
@@ -8809,7 +8831,7 @@ Use clear markdown sections. Be specific with carrier names, approximate prices,
 
 const TRAVEL_PAYMENT_TOKENS_PATH = path.join(__dirname, 'travel-payment-tokens.json');
 const HENRY_BOOKING_CONFIRMATIONS_PATH = path.join(__dirname, 'henry-booking-confirmations.json');
-const MEETING_PREP_SENT_PATH = path.join(__dirname, 'meeting-prep-sent.json');
+const MEETING_PREP_SENT_PATH = path.join(DATA_DIR || __dirname, 'meeting-prep-sent.json');
 const MEETING_PREP_MINUTES_BEFORE = 15;
 const MEETING_PREP_WINDOW_HALF_MINUTES = 5; // send if meeting is in [10, 20] minutes
 const MEETING_TRANSCRIPTIONS_SENT_PATH = path.join(__dirname, 'meeting-transcriptions-sent.json');
