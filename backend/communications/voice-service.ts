@@ -21,10 +21,36 @@ class VoiceService {
     this.client = twilio(accountSid, authToken);
   }
 
+  /** Weekdays 07:00–21:00 America/New_York only (urgent voice gate). */
+  private isWithinVoiceCallWindow(): boolean {
+    if (process.env.VOICE_CALL_POLICY_DISABLED === 'true') return true;
+    const timeZone = process.env.VOICE_CALL_TIMEZONE || process.env.VOICE_QUIET_TIMEZONE || 'America/New_York';
+    const short = new Date().toLocaleString('en-US', { timeZone, weekday: 'short' });
+    if (short === 'Sat' || short === 'Sun') return false;
+    const s = new Date().toLocaleString('en-US', {
+      timeZone,
+      hour12: false,
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+    const [hRaw, mRaw] = String(s).split(':');
+    let hour = parseInt(hRaw, 10);
+    const minute = parseInt(mRaw, 10) || 0;
+    if (!Number.isFinite(hour) || hour === 24) hour = 0;
+    const now = `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`;
+    const start = process.env.VOICE_CALL_WINDOW_START || '07:00';
+    const end = process.env.VOICE_CALL_WINDOW_END || '21:00';
+    return now >= start && now <= end;
+  }
+
   /**
-   * Make a voice call to CEO (CRITICAL EMERGENCIES ONLY)
+   * Make a voice call to CEO (CRITICAL EMERGENCIES ONLY — weekdays 7am–9pm ET)
    */
   async makeEmergencyCall(message: string): Promise<void> {
+    if (!this.isWithinVoiceCallWindow()) {
+      console.warn('🔕 Emergency voice call skipped — outside weekday 7am–9pm ET window');
+      return;
+    }
     try {
       const twiml = `
         <Response>
@@ -54,9 +80,13 @@ class VoiceService {
   }
 
   /**
-   * Make a briefing call (when requested via WhatsApp)
+   * Make a briefing call (when requested via WhatsApp) — weekdays 7am–9pm ET only
    */
   async makeBriefingCall(briefing: string): Promise<void> {
+    if (!this.isWithinVoiceCallWindow()) {
+      console.warn('🔕 Briefing voice call skipped — outside weekday 7am–9pm ET window');
+      return;
+    }
     try {
       // Split briefing into chunks for natural speech
       const chunks = this.splitForSpeech(briefing);

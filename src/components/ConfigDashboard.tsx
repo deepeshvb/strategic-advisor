@@ -51,6 +51,10 @@ interface Config {
     quietHoursEnabled: boolean;
     quietHoursStart: string;
     quietHoursEnd: string;
+    voiceCallWeekdaysOnly?: boolean;
+    voiceCallWindowStart?: string;
+    voiceCallWindowEnd?: string;
+    voiceCallsUrgentOnly?: boolean;
   };
   briefings: {
     morningTime: string;
@@ -91,6 +95,7 @@ interface Config {
     alertCadenceMinutes?: number;
     monitoringCities?: string;
     reminderCallsEnabled?: boolean;
+    reminderEmailsEnabled?: boolean;
     preferredClassOfTravel?: string;
     preferredAirlines?: string;
     maxStops?: string | number;
@@ -1854,7 +1859,7 @@ export const ConfigDashboard: React.FC = () => {
       senderLegalName: '',
       senderPhysicalAddress: '',
       ceo: { phoneNumber: '', whatsappNumber: '', email: '' },
-      monitoring: { intervalMinutes: 30, alertOnlyUrgent: true, quietHoursEnabled: true, quietHoursStart: '22:00', quietHoursEnd: '05:00' },
+      monitoring: { intervalMinutes: 30, alertOnlyUrgent: true, quietHoursEnabled: true, quietHoursStart: '22:00', quietHoursEnd: '05:00', voiceCallWeekdaysOnly: true, voiceCallWindowStart: '07:00', voiceCallWindowEnd: '21:00', voiceCallsUrgentOnly: true },
       briefings: { morningTime: '08:00', eveningTime: '18:00', voiceMorning: false, voiceEvening: false, emailMorning: true, emailEvening: true, frequency: 'weekdays', meetingPrepEnabled: true, meetingPrepTimezone: 'Eastern Standard Time', meetingTranscriptionEnabled: false, meetingTranscriptionHoursLookback: 4, meetingMinutesAcceptedOnly: true, meetingMinutesWhatsApp: true, weeklyReviewEnabled: false, weeklyReviewDay: 5, weeklyReviewTime: '18:00', weekAheadEnabled: true, weekAheadTime: '07:00' },
       notion: { enabled: false, apiKey: '', parentPageId: '', parentDatabaseId: '' },
       twilio: { phoneNumber: '', whatsappEnabled: false },
@@ -1869,6 +1874,7 @@ export const ConfigDashboard: React.FC = () => {
         alertCadenceMinutes: 10,
         monitoringCities: '',
         reminderCallsEnabled: true,
+        reminderEmailsEnabled: true,
         preferredClassOfTravel: '',
         preferredAirlines: '',
         maxStops: '',
@@ -2804,40 +2810,53 @@ export const ConfigDashboard: React.FC = () => {
                   />
                   <span>Only alert for urgent items</span>
                 </label>
-                <label className="flex items-center gap-3 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={config.monitoring.quietHoursEnabled}
-                    onChange={(e) => setConfig({ ...config, monitoring: { ...config.monitoring, quietHoursEnabled: e.target.checked }})}
-                    className="rounded border-gray-500 bg-gray-600 text-lobster-500 focus:ring-lobster-500"
-                  />
-                  <span>Enable quiet hours (no agent voice calls overnight)</span>
-                </label>
-                <p className="text-xs text-gray-500 pl-7 -mt-1">
-                  Default 10:00 PM – 5:00 AM Eastern. Briefings/reminders/alerts will not call you in this window. WhatsApp &quot;call&quot; and Config &quot;Call me now&quot; still work if you ask.
-                </p>
-                {config.monitoring.quietHoursEnabled && (
-                  <div className="grid md:grid-cols-2 gap-4 pl-7">
+                <div className="pt-2 border-t border-gray-700 mt-2">
+                  <h3 className="text-sm font-medium text-gray-300 mb-2">Voice call policy</h3>
+                  <p className="text-xs text-gray-500 mb-3">
+                    Live calls only for urgent items, weekdays within the window below (America/New_York). No weekend calls. Everything else is a reminder email with talking points.
+                  </p>
+                  <label className="flex items-center gap-3 cursor-pointer mb-2">
+                    <input
+                      type="checkbox"
+                      checked={config.monitoring.voiceCallWeekdaysOnly !== false}
+                      onChange={(e) => setConfig({ ...config, monitoring: { ...config.monitoring, voiceCallWeekdaysOnly: e.target.checked }})}
+                      className="rounded border-gray-500 bg-gray-600 text-lobster-500 focus:ring-lobster-500"
+                    />
+                    <span>Weekdays only (no calls Sat/Sun)</span>
+                  </label>
+                  <label className="flex items-center gap-3 cursor-pointer mb-3">
+                    <input
+                      type="checkbox"
+                      checked={config.monitoring.voiceCallsUrgentOnly !== false}
+                      onChange={(e) => setConfig({ ...config, monitoring: { ...config.monitoring, voiceCallsUrgentOnly: e.target.checked }})}
+                      className="rounded border-gray-500 bg-gray-600 text-lobster-500 focus:ring-lobster-500"
+                    />
+                    <span>Urgent items only (non-urgent → email reminder)</span>
+                  </label>
+                  <div className="grid md:grid-cols-2 gap-4">
                     <div>
-                      <label className="config-label">Quiet hours start (ET)</label>
+                      <label className="config-label">Call window start (ET)</label>
                       <input
                         type="time"
-                        value={config.monitoring.quietHoursStart}
-                        onChange={(e) => setConfig({ ...config, monitoring: { ...config.monitoring, quietHoursStart: e.target.value }})}
+                        value={config.monitoring.voiceCallWindowStart || '07:00'}
+                        onChange={(e) => setConfig({ ...config, monitoring: { ...config.monitoring, voiceCallWindowStart: e.target.value }})}
                         className="config-input"
                       />
                     </div>
                     <div>
-                      <label className="config-label">Quiet hours end (ET)</label>
+                      <label className="config-label">Call window end (ET)</label>
                       <input
                         type="time"
-                        value={config.monitoring.quietHoursEnd}
-                        onChange={(e) => setConfig({ ...config, monitoring: { ...config.monitoring, quietHoursEnd: e.target.value }})}
+                        value={config.monitoring.voiceCallWindowEnd || '21:00'}
+                        onChange={(e) => setConfig({ ...config, monitoring: { ...config.monitoring, voiceCallWindowEnd: e.target.value }})}
                         className="config-input"
                       />
                     </div>
                   </div>
-                )}
+                  <p className="text-xs text-gray-500 mt-2">
+                    Default 7:00 AM – 9:00 PM Eastern, Mon–Fri. &quot;Call me now&quot; / WhatsApp &quot;call&quot; also respect this window (email fallback outside it).
+                  </p>
+                </div>
               </div>
             </section>
 
@@ -3312,25 +3331,28 @@ export const ConfigDashboard: React.FC = () => {
                 </div>
               </div>
               <div className="mt-4 pt-4 border-t border-gray-700">
-                <h3 className="text-sm font-medium text-gray-300 mb-3">Voice readouts</h3>
+                <h3 className="text-sm font-medium text-gray-300 mb-1">Scheduled briefing reminders</h3>
+                <p className="text-xs text-gray-500 mb-3">
+                  Scheduled briefs never place a live call. These toggles send an email reminder with talking points (in addition to the normal briefing email/WhatsApp). Live calls are urgent-only, weekdays 7am–9pm ET.
+                </p>
                 <div className="flex flex-wrap gap-6">
                   <label className="flex items-center gap-2 cursor-pointer">
                     <input
                       type="checkbox"
-                      checked={config.briefings.voiceMorning !== false}
+                      checked={config.briefings.voiceMorning === true}
                       onChange={(e) => setConfig({ ...config, briefings: { ...config.briefings, voiceMorning: e.target.checked }})}
                       className="rounded border-gray-500 bg-gray-600 text-lobster-500 focus:ring-lobster-500"
                     />
-                    <span className="text-sm text-gray-400">Voice call with morning briefing</span>
+                    <span className="text-sm text-gray-400">Morning talking-points email</span>
                   </label>
                   <label className="flex items-center gap-2 cursor-pointer">
                     <input
                       type="checkbox"
-                      checked={config.briefings.voiceEvening !== false}
+                      checked={config.briefings.voiceEvening === true}
                       onChange={(e) => setConfig({ ...config, briefings: { ...config.briefings, voiceEvening: e.target.checked }})}
                       className="rounded border-gray-500 bg-gray-600 text-lobster-500 focus:ring-lobster-500"
                     />
-                    <span className="text-sm text-gray-400">Voice call with evening summary</span>
+                    <span className="text-sm text-gray-400">Evening talking-points email</span>
                   </label>
                 </div>
                 <div className="mt-4 flex flex-wrap gap-4">
@@ -3718,15 +3740,28 @@ export const ConfigDashboard: React.FC = () => {
                 <div className="flex items-center gap-3">
                   <input
                     type="checkbox"
+                    id="reminderEmailsEnabled"
+                    checked={config.travelAgent?.reminderEmailsEnabled !== false}
+                    onChange={(e) => setConfig({
+                      ...config,
+                      travelAgent: { ...(config.travelAgent || { enabled: false, currency: 'USD', stripePublishableKey: '', preferredBookingSites: '', preferredReservationPlatforms: 'OpenTable, Resy, Tock', monitoringEnabled: false, alertCadenceMinutes: 10, monitoringCities: '', reminderCallsEnabled: true, reminderEmailsEnabled: true }), reminderEmailsEnabled: e.target.checked },
+                    })}
+                    className="rounded border-gray-500 bg-gray-600 text-lobster-500 focus:ring-lobster-500"
+                  />
+                  <label htmlFor="reminderEmailsEnabled" className="text-sm font-medium">Reminder emails (details + talking points before travel, restaurant, or appointment)</label>
+                </div>
+                <div className="flex items-center gap-3">
+                  <input
+                    type="checkbox"
                     id="reminderCallsEnabled"
                     checked={config.travelAgent?.reminderCallsEnabled !== false}
                     onChange={(e) => setConfig({
                       ...config,
-                      travelAgent: { ...(config.travelAgent || { enabled: false, currency: 'USD', stripePublishableKey: '', preferredBookingSites: '', preferredReservationPlatforms: 'OpenTable, Resy, Tock', monitoringEnabled: false, alertCadenceMinutes: 10, monitoringCities: '', reminderCallsEnabled: true }), reminderCallsEnabled: e.target.checked },
+                      travelAgent: { ...(config.travelAgent || { enabled: false, currency: 'USD', stripePublishableKey: '', preferredBookingSites: '', preferredReservationPlatforms: 'OpenTable, Resy, Tock', monitoringEnabled: false, alertCadenceMinutes: 10, monitoringCities: '', reminderCallsEnabled: true, reminderEmailsEnabled: true }), reminderCallsEnabled: e.target.checked },
                     })}
                     className="rounded border-gray-500 bg-gray-600 text-lobster-500 focus:ring-lobster-500"
                   />
-                  <label htmlFor="reminderCallsEnabled" className="text-sm font-medium">Reminder calls (Henry calls before upcoming travel, restaurant, or appointment)</label>
+                  <label htmlFor="reminderCallsEnabled" className="text-sm font-medium">Urgent reminder calls only (weekdays 7am–9pm ET; non-urgent stays email)</label>
                 </div>
                 <div className="flex items-center gap-3">
                   <input
