@@ -4826,15 +4826,34 @@ app.get('/health', (req, res) => {
     })(),
     briefingSnapshot: briefingSnapshotHealth(),
     briefingMinMailboxes: BRIEFING_MIN_MAILBOXES,
+    voiceCallPolicy: (() => {
+      const c = loadConfig();
+      const window = getVoiceCallWindow(c);
+      const inWindow = isWithinVoiceCallWindow(c);
+      return {
+        withinWindow: inWindow,
+        weekdaysOnly: window.weekdaysOnly,
+        urgentOnly: c?.monitoring?.voiceCallsUrgentOnly !== false,
+        start: window.start,
+        end: window.end,
+        timeZone: window.timeZone,
+        now: getHhMmInTimeZone(window.timeZone).hhmm,
+        weekend: isWeekendInTz(window.timeZone),
+        disabledByEnv: process.env.VOICE_CALL_POLICY_DISABLED === 'true' || process.env.VOICE_QUIET_HOURS_DISABLED === 'true',
+      };
+    })(),
+    // Legacy alias for older dashboards
     voiceQuietHours: (() => {
       const c = loadConfig();
+      const window = getVoiceCallWindow(c);
       return {
-        active: isVoiceQuietHours(c),
-        disabledByEnv: process.env.VOICE_QUIET_HOURS_DISABLED === 'true',
-        start: c?.monitoring?.quietHoursStart || process.env.QUIET_HOURS_START || '22:00',
-        end: c?.monitoring?.quietHoursEnd || process.env.QUIET_HOURS_END || '05:00',
-        timeZone: VOICE_QUIET_TZ,
-        now: getHhMmInTimeZone(VOICE_QUIET_TZ).hhmm,
+        active: !isWithinVoiceCallWindow(c),
+        disabledByEnv: process.env.VOICE_CALL_POLICY_DISABLED === 'true' || process.env.VOICE_QUIET_HOURS_DISABLED === 'true',
+        start: window.start,
+        end: window.end,
+        timeZone: window.timeZone,
+        now: getHhMmInTimeZone(window.timeZone).hhmm,
+        note: 'Deprecated: use voiceCallPolicy. Calls allowed weekdays start–end ET, urgent only.',
       };
     })(),
     channelCache: {
@@ -4972,10 +4991,19 @@ function escapeTwiML(text) {
     .replace(/'/g, '&apos;');
 }
 
-/** Voice quiet hours: no agent-initiated calls overnight (CEO local time). */
-const VOICE_QUIET_TZ = process.env.VOICE_QUIET_TIMEZONE || 'America/New_York';
+/**
+ * Voice call policy (America/New_York):
+ * - Allowed window: weekdays Mon–Fri, 07:00–21:00 ET (inclusive).
+ * - No calls on weekends.
+ * - Agent-initiated calls only for URGENT items inside the window.
+ * - Non-urgent / outside window → reminder email with talking points (never a call).
+ * Env VOICE_CALL_POLICY_DISABLED=true turns the gate off (ops escape hatch only).
+ */
+const VOICE_CALL_TZ = process.env.VOICE_CALL_TIMEZONE || process.env.VOICE_QUIET_TIMEZONE || 'America/New_York';
+const VOICE_CALL_WINDOW_START_DEFAULT = '07:00';
+const VOICE_CALL_WINDOW_END_DEFAULT = '21:00';
 
-function getHhMmInTimeZone(timeZone = VOICE_QUIET_TZ) {
+function getHhMmInTimeZone(timeZone = VOICE_CALL_TZ) {
   const s = new Date().toLocaleString('en-US', {
     timeZone,
     hour12: false,
@@ -4994,39 +5022,153 @@ function getHhMmInTimeZone(timeZone = VOICE_QUIET_TZ) {
   };
 }
 
-/**
- * Quiet hours for outbound voice. Always ON: 22:00–05:00 America/New_York
- * (config/env can change the window; only VOICE_QUIET_HOURS_DISABLED=true turns it off).
- * User-initiated calls pass options.bypassQuietHours.
- */
-function isVoiceQuietHours(cfg = null) {
-  if (process.env.VOICE_QUIET_HOURS_DISABLED === 'true') return false;
+function getVoiceCallWindow(cfg = null) {
   const c = cfg || loadConfig();
-  const start = String(c?.monitoring?.quietHoursStart || process.env.QUIET_HOURS_START || '22:00').trim();
-  const end = String(c?.monitoring?.quietHoursEnd || process.env.QUIET_HOURS_END || '05:00').trim();
-  const { hhmm: now } = getHhMmInTimeZone(VOICE_QUIET_TZ);
-  if (start <= end) {
-    // Same-day window e.g. 13:00–17:00
-    return now >= start && now < end;
-  }
-  // Overnight window e.g. 22:00–05:00
-  return now >= start || now < end;
+  const start = String(
+    c?.monitoring?.voiceCallWindowStart
+      || process.env.VOICE_CALL_WINDOW_START
+      || VOICE_CALL_WINDOW_START_DEFAULT
+  ).trim() || VOICE_CALL_WINDOW_START_DEFAULT;
+  const end = String(
+    c?.monitoring?.voiceCallWindowEnd
+      || process.env.VOICE_CALL_WINDOW_END
+      || VOICE_CALL_WINDOW_END_DEFAULT
+  ).trim() || VOICE_CALL_WINDOW_END_DEFAULT;
+  const weekdaysOnly = c?.monitoring?.voiceCallWeekdaysOnly !== false;
+  return { start, end, weekdaysOnly, timeZone: VOICE_CALL_TZ };
 }
 
-// Make voice call - toNumber: optional override; options.agent === 'henry' uses Henry sign-off
-// options.bypassQuietHours: true for explicit user-initiated calls ("call me now", WhatsApp "call")
+/** True when current ET time is inside the allowed voice call window (weekdays + hours). */
+function isWithinVoiceCallWindow(cfg = null) {
+  if (process.env.VOICE_CALL_POLICY_DISABLED === 'true' || process.env.VOICE_QUIET_HOURS_DISABLED === 'true') {
+    return true;
+  }
+  const c = cfg || loadConfig();
+  const { start, end, weekdaysOnly, timeZone } = getVoiceCallWindow(c);
+  if (weekdaysOnly && isWeekendInTz(timeZone)) return false;
+  const { hhmm: now } = getHhMmInTimeZone(timeZone);
+  // Inclusive window e.g. 07:00–21:00 → allow through 21:00.
+  return now >= start && now <= end;
+}
+
+/** @deprecated Use !isWithinVoiceCallWindow — kept for status/compat. */
+function isVoiceQuietHours(cfg = null) {
+  return !isWithinVoiceCallWindow(cfg);
+}
+
+/**
+ * Decide whether an outbound voice call is allowed.
+ * options.userInitiated — CEO asked via "Call me now" / WhatsApp "call" (still requires window).
+ * options.urgent — agent-initiated critical item (requires window + urgent).
+ */
+function canPlaceVoiceCall(cfg = null, options = {}) {
+  if (process.env.VOICE_CALL_POLICY_DISABLED === 'true' || process.env.VOICE_QUIET_HOURS_DISABLED === 'true') {
+    return { ok: true, reason: 'policy_disabled' };
+  }
+  const c = cfg || loadConfig();
+  const window = getVoiceCallWindow(c);
+  const { hhmm: now } = getHhMmInTimeZone(window.timeZone);
+  const weekend = window.weekdaysOnly && isWeekendInTz(window.timeZone);
+  const inWindow = !weekend && now >= window.start && now <= window.end;
+
+  if (!inWindow) {
+    return {
+      ok: false,
+      reason: weekend ? 'weekend' : 'outside_window',
+      window,
+      now,
+      message: weekend
+        ? `No voice calls on weekends (${window.timeZone}). Reminder email sent instead.`
+        : `Outside voice call window (${window.start}–${window.end} ${window.timeZone} weekdays). Now ${now}. Reminder email sent instead.`,
+    };
+  }
+
+  if (options.userInitiated) return { ok: true, reason: 'user_initiated', window, now };
+  if (options.urgent) return { ok: true, reason: 'urgent', window, now };
+
+  const urgentOnly = c?.monitoring?.voiceCallsUrgentOnly !== false;
+  if (!urgentOnly) return { ok: true, reason: 'urgent_only_disabled', window, now };
+
+  return {
+    ok: false,
+    reason: 'not_urgent',
+    window,
+    now,
+    message: `Voice calls are urgent-only during ${window.start}–${window.end} ${window.timeZone} weekdays. Reminder email sent instead.`,
+  };
+}
+
+/** Email a call reminder with details + talking points when a live call is not placed. */
+async function sendVoiceCallReminderEmail({
+  subject,
+  summary,
+  talkingPoints = [],
+  details = '',
+  agent = null,
+  reason = null,
+} = {}) {
+  const toEmail = getAdminEmail();
+  if (!toEmail || (!useSendGrid && !emailTransporter)) {
+    console.warn('📧 Voice reminder email skipped — no admin email or mail transport');
+    return { sent: false };
+  }
+  const who = agent === 'henry' ? 'Henry' : 'Strategic AI Advisor (Chanakya)';
+  const window = getVoiceCallWindow();
+  const points = (Array.isArray(talkingPoints) ? talkingPoints : [])
+    .map((p) => String(p || '').trim())
+    .filter(Boolean);
+  const pointsBlock = points.length
+    ? points.map((p, i) => `${i + 1}. ${p}`).join('\n')
+    : '1. Review the details below.\n2. Decide if any action is needed today.\n3. Reply by email or WhatsApp if you want a follow-up.';
+  const body =
+    `${who} — call reminder (no live call placed)\n\n` +
+    `Why no call: ${reason || 'Non-urgent or outside the weekday voice window.'}\n` +
+    `Voice policy: weekdays ${window.start}–${window.end} ${window.timeZone}; urgent items only.\n\n` +
+    `Summary:\n${String(summary || '').trim() || '(none)'}\n\n` +
+    `What to ask / talk about:\n${pointsBlock}\n` +
+    (details ? `\nDetails:\n${String(details).trim()}\n` : '') +
+    `\n— ${who}`;
+  const subj = subject || `${who} — reminder (no call)`;
+  await sendEmailReply(toEmail, subj, body);
+  console.log(`📧 Voice reminder email sent to ${toEmail}: ${subj}`);
+  return { sent: true, to: toEmail };
+}
+
+// Make voice call — toNumber optional; options.agent === 'henry' uses Henry sign-off.
+// options.userInitiated / options.urgent gate the call; otherwise email reminder.
+// options.skipEmailFallback: true to skip the automatic reminder email.
+// options.emailSubject / talkingPoints / emailDetails customize the fallback email.
 async function makeVoiceCall(message, toNumber = null, options = {}) {
   if (!twilioClient) throw new Error('Twilio not configured');
 
   const cfg = loadConfig();
-  if (!options.bypassQuietHours && isVoiceQuietHours(cfg)) {
-    const { hhmm } = getHhMmInTimeZone(VOICE_QUIET_TZ);
-    const start = cfg?.monitoring?.quietHoursStart || process.env.QUIET_HOURS_START || '22:00';
-    const end = cfg?.monitoring?.quietHoursEnd || process.env.QUIET_HOURS_END || '05:00';
-    const msg = `Quiet hours (${start}–${end} ${VOICE_QUIET_TZ}) — voice call skipped (now ${hhmm})`;
-    console.warn(`🔕 ${msg}`);
-    const err = new Error(msg);
-    err.code = 'QUIET_HOURS';
+  // Legacy bypassQuietHours treated as userInitiated (still must be inside weekday window).
+  const opts = {
+    ...options,
+    userInitiated: !!(options.userInitiated || options.bypassQuietHours),
+  };
+  const decision = canPlaceVoiceCall(cfg, opts);
+  if (!decision.ok) {
+    if (!opts.skipEmailFallback) {
+      try {
+        await sendVoiceCallReminderEmail({
+          subject: opts.emailSubject || (opts.agent === 'henry' ? 'Henry — call reminder' : 'Chanakya — call reminder'),
+          summary: message,
+          talkingPoints: opts.talkingPoints,
+          details: opts.emailDetails,
+          agent: opts.agent,
+          reason: decision.message,
+        });
+      } catch (e) {
+        console.warn('Voice reminder email failed:', e.message);
+      }
+    }
+    console.warn(`🔕 Voice call blocked (${decision.reason}): ${decision.message}`);
+    const err = new Error(decision.message);
+    err.code = decision.reason === 'not_urgent' ? 'NOT_URGENT' : 'VOICE_POLICY';
+    // Keep QUIET_HOURS alias so older catch blocks still defer correctly.
+    if (decision.reason === 'outside_window' || decision.reason === 'weekend') err.code = 'QUIET_HOURS';
+    err.voiceDecision = decision;
     throw err;
   }
 
@@ -5040,7 +5182,7 @@ async function makeVoiceCall(message, toNumber = null, options = {}) {
   const safeMsg = escapeTwiML(message);
   const twiml = `<Response><Say voice="Polly.Matthew-Neural">${safeMsg}. ${signOff}</Say></Response>`;
 
-  console.log(`📞 Initiating voice call: from=${fromNum} to=${to}${options.agent ? ` (${options.agent})` : ''}`);
+  console.log(`📞 Initiating voice call: from=${fromNum} to=${to}${options.agent ? ` (${options.agent})` : ''}${opts.urgent ? ' [urgent]' : ''}${opts.userInitiated ? ' [user]' : ''}`);
   const call = await twilioClient.calls.create({
     from: fromNum,
     to: to,
@@ -5772,7 +5914,7 @@ app.post('/webhook/whatsapp', async (req, res) => {
 • "cos invent" / "new agents" - Invent efficiency + marketable agents
 • "BUILD B1" / "BUILD <name>" / "approve <name>" - Green-light an idea
 • "critical" - Show urgent items
-• "call" - Voice briefing call
+• "call" - Voice briefing (weekdays 7am–9pm ET only; otherwise email reminder)
 • "help" - Show this menu
 
 Or ask me anything! You can also send a voice note. Examples:
@@ -5780,8 +5922,28 @@ Or ask me anything! You can also send a voice note. Examples:
 • "Check Mohammed's messages from last week"
 • "What's happening across my companies?"`;
       } else if (lowerBody === 'call' || lowerBody === 'call me') {
-        await makeVoiceCall('This is a test briefing. Your Strategic AI Advisor is working correctly.', null, { bypassQuietHours: true });
-        response = '📞 Calling you now...';
+        try {
+          await makeVoiceCall(
+            'This is a test briefing. Your Strategic AI Advisor is working correctly.',
+            null,
+            {
+              userInitiated: true,
+              emailSubject: 'Chanakya — you asked for a voice briefing',
+              talkingPoints: [
+                'Confirm systems are operational.',
+                'Ask for any urgent items that need attention today.',
+                'Decide whether you want a full briefing by email or WhatsApp.',
+              ],
+            }
+          );
+          response = '📞 Calling you now...';
+        } catch (callErr) {
+          if (callErr?.code === 'QUIET_HOURS' || callErr?.code === 'VOICE_POLICY' || callErr?.code === 'NOT_URGENT') {
+            response = `📧 Outside the voice window (weekdays 7am–9pm ET) or call not allowed — sent you a reminder email instead.\n\n${callErr.message}`;
+          } else {
+            throw callErr;
+          }
+        }
       } else {
         // Fetch + Claude - wrap so we ALWAYS return a response (never throw to user)
         try {
@@ -6188,6 +6350,10 @@ function ensureChanakyaOperatingDefaults() {
       quietHoursEnabled: true,
       quietHoursStart: cfg.monitoring?.quietHoursStart || '22:00',
       quietHoursEnd: cfg.monitoring?.quietHoursEnd === '07:00' ? '05:00' : (cfg.monitoring?.quietHoursEnd || '05:00'),
+      voiceCallWeekdaysOnly: true,
+      voiceCallWindowStart: '07:00',
+      voiceCallWindowEnd: '21:00',
+      voiceCallsUrgentOnly: true,
     };
     cfg.starkNavigator = {
       ...(cfg.starkNavigator || {}),
@@ -6243,6 +6409,42 @@ function ensureWeekdayBriefingFrequency() {
   }
 }
 
+/**
+ * One-time: voice calls = weekdays 07:00–21:00 ET, urgent only;
+ * non-urgent reminders go out as email with talking points.
+ */
+function ensureVoiceCallPolicy() {
+  try {
+    const cfg = loadConfig() || {};
+    if (Number(cfg.voiceCallPolicyVersion) >= 1) return;
+    cfg.monitoring = {
+      ...(cfg.monitoring || {}),
+      voiceCallWeekdaysOnly: true,
+      voiceCallWindowStart: '07:00',
+      voiceCallWindowEnd: '21:00',
+      voiceCallsUrgentOnly: true,
+      quietHoursEnabled: true,
+    };
+    cfg.briefings = {
+      ...(cfg.briefings || {}),
+      // Scheduled briefing voice is non-urgent — keep off; email/WhatsApp carry the brief.
+      voiceMorning: false,
+      voiceEvening: false,
+    };
+    cfg.travelAgent = {
+      ...(cfg.travelAgent || {}),
+      reminderEmailsEnabled: true,
+      // Voice only when a reminder is marked urgent and inside the weekday window.
+      reminderCallsEnabled: cfg.travelAgent?.reminderCallsEnabled !== false,
+    };
+    cfg.voiceCallPolicyVersion = 1;
+    fs.writeFileSync(CONFIG_PATH, JSON.stringify(cfg, null, 2), 'utf8');
+    console.log('📞 Voice policy v1: weekdays 07:00–21:00 ET, urgent-only calls; otherwise reminder emails');
+  } catch (e) {
+    console.warn('Voice call policy default failed:', e.message);
+  }
+}
+
 // Retired Anthropic model IDs → current Sonnet (keeps saved config.json from breaking chat/email)
 const DEFAULT_CLOUD_MODEL = 'claude-sonnet-5-5';
 const RETIRED_CLOUD_MODELS = new Set([
@@ -6290,10 +6492,14 @@ app.get('/api/config', (req, res) => {
     monitoring: {
       intervalMinutes: parseInt(String(intervalVal), 10),
       alertOnlyUrgent: cfg?.monitoring?.alertOnlyUrgent !== false,
-      // Voice quiet hours default ON 22:00–05:00 ET (agent will not place outbound calls overnight).
+      // Voice: weekdays 07:00–21:00 ET, urgent only (legacy quietHours* kept for older clients).
       quietHoursEnabled: cfg?.monitoring?.quietHoursEnabled !== false && process.env.QUIET_HOURS_ENABLED !== 'false',
       quietHoursStart: cfg?.monitoring?.quietHoursStart ?? process.env.QUIET_HOURS_START ?? '22:00',
       quietHoursEnd: cfg?.monitoring?.quietHoursEnd ?? process.env.QUIET_HOURS_END ?? '05:00',
+      voiceCallWeekdaysOnly: cfg?.monitoring?.voiceCallWeekdaysOnly !== false,
+      voiceCallWindowStart: cfg?.monitoring?.voiceCallWindowStart ?? process.env.VOICE_CALL_WINDOW_START ?? '07:00',
+      voiceCallWindowEnd: cfg?.monitoring?.voiceCallWindowEnd ?? process.env.VOICE_CALL_WINDOW_END ?? '21:00',
+      voiceCallsUrgentOnly: cfg?.monitoring?.voiceCallsUrgentOnly !== false,
     },
     briefings: {
       morningTime: cfg?.briefings?.morningTime ?? process.env.MORNING_BRIEFING_TIME ?? '08:00',
@@ -6335,6 +6541,7 @@ app.get('/api/config', (req, res) => {
       alertCadenceMinutes: cfg?.travelAgent?.alertCadenceMinutes ?? 10,
       monitoringCities: cfg?.travelAgent?.monitoringCities ?? '',
       reminderCallsEnabled: cfg?.travelAgent?.reminderCallsEnabled ?? true,
+      reminderEmailsEnabled: cfg?.travelAgent?.reminderEmailsEnabled !== false,
       preferredClassOfTravel: cfg?.travelAgent?.preferredClassOfTravel ?? '',
       preferredAirlines: cfg?.travelAgent?.preferredAirlines ?? '',
       maxStops: cfg?.travelAgent?.maxStops ?? '',
@@ -9673,9 +9880,31 @@ app.post('/api/henry/call-with-plan', express.json(), async (req, res) => {
       script = script.slice(0, maxVoiceLen) + '... Full plan is in the app.';
     }
     const message = `Henry here. Your travel plan for ${dest}: ${script}`;
-    // User requested the call from the app — allow during quiet hours.
-    await makeVoiceCall(message, null, { agent: 'henry', bypassQuietHours: true });
-    res.json({ success: true, message: `Henry is calling you with your ${dest} plan.` });
+    const talkingPoints = [
+      `Review the ${dest} itinerary and confirm dates still work.`,
+      'Note any flights, hotels, or restaurants that still need booking.',
+      'Ask Henry (email/WhatsApp) to adjust budget, class of travel, or timing if needed.',
+    ];
+    try {
+      // User asked from the app — still only within weekday 7am–9pm ET.
+      await makeVoiceCall(message, null, {
+        agent: 'henry',
+        userInitiated: true,
+        emailSubject: `Henry — travel plan for ${dest}`,
+        talkingPoints,
+        emailDetails: plan,
+      });
+      res.json({ success: true, message: `Henry is calling you with your ${dest} plan.` });
+    } catch (callErr) {
+      if (callErr?.code === 'QUIET_HOURS' || callErr?.code === 'VOICE_POLICY' || callErr?.code === 'NOT_URGENT') {
+        return res.json({
+          success: true,
+          emailed: true,
+          message: `Outside the voice window (weekdays 7am–9pm ET). Henry emailed your ${dest} plan and talking points instead.`,
+        });
+      }
+      throw callErr;
+    }
   } catch (e) {
     console.error('Henry call-with-plan failed:', e.message);
     res.status(500).json({ success: false, error: e.message });
@@ -9926,14 +10155,33 @@ app.post('/api/voice-call', express.json(), async (req, res) => {
       return res.status(400).json({ success: false, error: 'No phone number configured. Set Contact Information → Phone Number in Config Dashboard and Save.' });
     }
     const message = req.body?.message || 'This is your Strategic AI Advisor. You requested an on-demand voice briefing. All systems operational.';
-    // User clicked "Call me now" — allow even during quiet hours.
-    const call = await makeVoiceCall(message, toNumber, { bypassQuietHours: true });
-    res.json({
-      success: true,
-      message: `Voice call initiated to ${toNumber}. You should receive a call shortly.`,
-      callSid: call.sid,
-      debugUrl: `https://console.twilio.com/us1/monitor/logs/calls?sid=${call.sid}`,
-    });
+    // User clicked "Call me now" — still only weekdays 7am–9pm ET; otherwise email reminder.
+    try {
+      const call = await makeVoiceCall(message, toNumber, {
+        userInitiated: true,
+        emailSubject: 'Chanakya — you requested a voice briefing',
+        talkingPoints: [
+          'Confirm systems are operational.',
+          'Ask about any urgent items that need attention today.',
+          'Request a full briefing by email or WhatsApp if preferred.',
+        ],
+      });
+      res.json({
+        success: true,
+        message: `Voice call initiated to ${toNumber}. You should receive a call shortly.`,
+        callSid: call.sid,
+        debugUrl: `https://console.twilio.com/us1/monitor/logs/calls?sid=${call.sid}`,
+      });
+    } catch (callErr) {
+      if (callErr?.code === 'QUIET_HOURS' || callErr?.code === 'VOICE_POLICY' || callErr?.code === 'NOT_URGENT') {
+        return res.json({
+          success: true,
+          emailed: true,
+          message: callErr.message || 'Outside the voice window (weekdays 7am–9pm ET). Reminder email sent instead.',
+        });
+      }
+      throw callErr;
+    }
   } catch (e) {
     console.error('Voice call failed:', e.message, 'code:', e.code, 'more:', e.moreInfo);
     const errMsg = e.code === 21608
@@ -10424,12 +10672,23 @@ function startMonitoring(boundPort) {
         console.error('Morning briefing email failed:', e.message);
       }
     }
-    if (voiceEnabled && twilioClient && process.env.CEO_PHONE_NUMBER) {
+    // Scheduled morning voice is non-urgent — never place a live call; email talking points instead.
+    if (voiceEnabled) {
       try {
-        const script = voiceSummary || 'Your morning briefing is ready on WhatsApp.';
-        await makeVoiceCall(`Good morning. This is your Strategic AI Advisor. ${script}`);
+        const script = voiceSummary || 'Your morning briefing is ready on WhatsApp and email.';
+        await sendVoiceCallReminderEmail({
+          subject: 'Chanakya — morning briefing reminder (no call)',
+          summary: `Good morning. ${script}`,
+          talkingPoints: [
+            'Skim the morning briefing email/WhatsApp for the single most important item.',
+            'Flag anything that needs a decision today.',
+            'Reply "call" on WhatsApp during weekdays 7am–9pm ET only if something is urgent.',
+          ],
+          details: script,
+          reason: 'Scheduled briefings are email/WhatsApp only. Live calls are reserved for urgent items during weekdays 7am–9pm ET.',
+        });
       } catch (e) {
-        console.error('Morning voice briefing failed:', e.message);
+        console.error('Morning voice reminder email failed:', e.message);
       }
     }
     try {
@@ -10479,12 +10738,23 @@ function startMonitoring(boundPort) {
         console.error('Evening summary email failed:', e.message);
       }
     }
-    if (voiceEnabled && twilioClient && process.env.CEO_PHONE_NUMBER) {
+    // Scheduled evening voice is non-urgent — never place a live call; email talking points instead.
+    if (voiceEnabled) {
       try {
-        const script = voiceSummary || 'Your end of day summary is ready on WhatsApp.';
-        await makeVoiceCall(`Good evening. This is your Strategic AI Advisor. ${script}`);
+        const script = voiceSummary || 'Your end of day summary is ready on WhatsApp and email.';
+        await sendVoiceCallReminderEmail({
+          subject: 'Chanakya — evening summary reminder (no call)',
+          summary: `Good evening. ${script}`,
+          talkingPoints: [
+            'Review open items that should carry into tomorrow.',
+            'Confirm nothing urgent is left unresolved tonight.',
+            'Reply "call" on WhatsApp during weekdays 7am–9pm ET only if something is urgent.',
+          ],
+          details: script,
+          reason: 'Scheduled briefings are email/WhatsApp only. Live calls are reserved for urgent items during weekdays 7am–9pm ET.',
+        });
       } catch (e) {
-        console.error('Evening voice briefing failed:', e.message);
+        console.error('Evening voice reminder email failed:', e.message);
       }
     }
     try {
@@ -10630,38 +10900,105 @@ function startMonitoring(boundPort) {
     console.log(`🍽 Henry: hard-to-get restaurant alerts enabled for ${hardToGetCount} restaurant(s); will alert at configured day/time ET.`);
   }
 
-  // Henry reminder calls: check every 15 min for upcoming travel/restaurant/appointment reminders
+  // Henry reminders: email with talking points; live call only if urgent + weekday 7am–9pm ET
+  // (urgent overnight → email now, defer call until the window opens).
   cron.schedule('*/15 * * * *', async () => {
     const c = loadConfig();
-    if (!(c?.travelAgent?.reminderCallsEnabled !== false && twilioClient && (c?.ceo?.phoneNumber || process.env.CEO_PHONE_NUMBER))) return;
-    if (isVoiceQuietHours(c)) {
-      console.log('🔕 Henry reminders: quiet hours — deferring voice calls until morning');
-      return;
-    }
+    const emailsOn = c?.travelAgent?.reminderEmailsEnabled !== false;
+    const callsOn = c?.travelAgent?.reminderCallsEnabled !== false;
+    if (!(emailsOn || callsOn)) return;
+    if (!(getAdminEmail() || twilioClient)) return;
     try {
       const items = readHenryItems();
       const now = new Date();
       const in30 = new Date(now.getTime() + 30 * 60 * 1000);
-      // Include reminders that came due overnight during quiet hours (up to 12h overdue).
+      // Include reminders that came due overnight outside the voice window (up to 12h overdue).
       const overdueFloor = new Date(now.getTime() - 12 * 60 * 60 * 1000);
+      // Urgent items emailed overnight/weekend may wait until Mon 7am — keep them eligible longer.
+      const urgentDeferFloor = new Date(now.getTime() - 72 * 60 * 60 * 1000);
+      const inCallWindow = isWithinVoiceCallWindow(c);
       let changed = false;
       for (const item of items) {
         if (item.reminderNotified) continue;
         const at = new Date(item.reminderAt || item.at);
-        if (at <= in30 && at >= overdueFloor) {
+        const urgent = item.urgent === true || item.priority === 'urgent' || item.priority === 'critical';
+        const floor = (urgent && item.reminderEmailed) ? urgentDeferFloor : overdueFloor;
+        if (at <= in30 && at >= floor) {
           const typeLabel = item.type === 'travel' ? 'Trip' : item.type === 'restaurant' ? 'Restaurant reservation' : 'Appointment';
-          const msg = `Reminder: ${typeLabel} — ${item.title}. ${item.destination ? `Destination: ${item.destination}. ` : ''}Coming up soon.`;
-          try {
-            await makeVoiceCall(msg, null, { agent: 'henry' });
+          const whenStr = at.toLocaleString('en-US', { timeZone: VOICE_CALL_TZ, weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+          const msg = `Reminder: ${typeLabel} — ${item.title}. ${item.destination ? `Destination: ${item.destination}. ` : ''}Coming up soon (${whenStr} ET).`;
+          const talkingPoints = [
+            `Confirm the ${typeLabel.toLowerCase()} details and timing (${whenStr} ET).`,
+            item.destination ? `Check travel/logistics for ${item.destination}.` : 'Check location, party size, and any confirmation emails.',
+            'Decide if you need Henry to rebook, cancel, or send a follow-up.',
+            item.notes ? `Review notes: ${String(item.notes).slice(0, 200)}` : 'Note anything you want to ask or raise when this comes up.',
+          ];
+
+          // Email once with talking points (default path for all reminders).
+          if (emailsOn && !item.reminderEmailed) {
+            try {
+              const result = await sendVoiceCallReminderEmail({
+                subject: `Henry reminder — ${typeLabel}: ${item.title}`,
+                summary: msg,
+                talkingPoints,
+                details: [
+                  `Type: ${typeLabel}`,
+                  `Title: ${item.title}`,
+                  item.destination ? `Destination: ${item.destination}` : null,
+                  `When: ${whenStr} ET`,
+                  item.notes ? `Notes: ${item.notes}` : null,
+                  urgent ? 'Marked: URGENT' : 'Marked: normal (email reminder; no call unless urgent)',
+                ].filter(Boolean).join('\n'),
+                agent: 'henry',
+                reason: urgent
+                  ? 'Urgent reminder — live call attempted only inside weekdays 7am–9pm ET.'
+                  : 'Non-urgent reminder — email only. Live calls are reserved for urgent items during weekdays 7am–9pm ET.',
+              });
+              if (result?.sent) {
+                item.reminderEmailed = true;
+                changed = true;
+                console.log('📧 Henry reminder email sent for', item.type, item.title);
+              }
+            } catch (emailErr) {
+              console.warn('Henry reminder email failed:', emailErr.message);
+            }
+          }
+
+          // Live call only for urgent items inside the weekday window.
+          let called = false;
+          if (urgent && callsOn && inCallWindow && twilioClient && (c?.ceo?.phoneNumber || process.env.CEO_PHONE_NUMBER)) {
+            try {
+              await makeVoiceCall(msg, null, {
+                agent: 'henry',
+                urgent: true,
+                skipEmailFallback: true,
+                talkingPoints,
+              });
+              called = true;
+              console.log('📞 Henry URGENT reminder call sent for', item.type, item.title);
+            } catch (callErr) {
+              if (callErr?.code === 'QUIET_HOURS' || callErr?.code === 'VOICE_POLICY' || callErr?.code === 'NOT_URGENT') {
+                console.warn('🔕 Henry urgent reminder deferred (outside voice window):', item.title);
+              } else {
+                throw callErr;
+              }
+            }
+          } else if (urgent && callsOn && !inCallWindow) {
+            console.log('🔕 Henry urgent reminder waiting for weekday 7am–9pm ET window:', item.title);
+          }
+
+          // Non-urgent: email completes the reminder. Urgent: complete after call, or after email if calls disabled.
+          if (!urgent) {
+            if (item.reminderEmailed || !emailsOn) {
+              item.reminderNotified = true;
+              changed = true;
+            }
+          } else if (called || !callsOn) {
             item.reminderNotified = true;
             changed = true;
-            console.log('📞 Henry reminder call sent for', item.type, item.title);
-          } catch (callErr) {
-            if (callErr?.code === 'QUIET_HOURS') {
-              console.warn('🔕 Henry reminder deferred (quiet hours):', item.title);
-            } else {
-              throw callErr;
-            }
+          } else if (item.reminderEmailed && !callsOn) {
+            item.reminderNotified = true;
+            changed = true;
           }
         }
       }
@@ -10755,7 +11092,7 @@ function startServer() {
       if (twilioClient && port === primaryPort && !skipStartupWhatsApp) {
         try {
           await sendWhatsApp(
-            `🤖 Strategic AI Advisor is now online!\n\nMonitoring every ${process.env.MONITORING_INTERVAL_MINUTES || 15} minutes.\n\nReply anytime:\n• "brief" - Current status\n• "critical" - Urgent items\n• "call" - Voice briefing\n• "help" - All commands\n\nOr just ask me anything!`,
+            `🤖 Strategic AI Advisor is now online!\n\nMonitoring every ${process.env.MONITORING_INTERVAL_MINUTES || 15} minutes.\n\nReply anytime:\n• "brief" - Current status\n• "critical" - Urgent items\n• "call" - Voice briefing (weekdays 7am–9pm ET only)\n• "help" - All commands\n\nOr just ask me anything!`,
             false
           );
         } catch (error) {
@@ -10800,6 +11137,7 @@ function startServer() {
   ensureChanakyaOperatingDefaults();
   ensureWeeklyReviewFridayDefault();
   ensureWeekdayBriefingFrequency();
+  ensureVoiceCallPolicy();
   if (IS_CLOUD && !DASHBOARD_ACCESS_TOKEN) {
     console.warn('🔐 SECURITY: DASHBOARD_ACCESS_TOKEN is not set — Config API/UI are open to the internet. Set a long random token on Render and unlock the Vercel UI.');
   } else if (DASHBOARD_ACCESS_TOKEN) {

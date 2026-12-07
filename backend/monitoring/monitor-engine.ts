@@ -250,14 +250,18 @@ class MonitoringEngine {
   }
 
   /**
-   * Check if we're in quiet hours
+   * Outside the weekday voice call window (default Mon–Fri 07:00–21:00 ET).
+   * Legacy name kept; returns true when calls must NOT be placed.
    */
   private isQuietHours(): boolean {
-    if (!this.config.quietHoursEnabled) return false;
+    if (process.env.VOICE_CALL_POLICY_DISABLED === 'true') return false;
 
-    // Always evaluate in America/New_York — Render hosts run UTC.
+    const timeZone = process.env.VOICE_CALL_TIMEZONE || process.env.VOICE_QUIET_TIMEZONE || 'America/New_York';
+    const short = new Date().toLocaleString('en-US', { timeZone, weekday: 'short' });
+    if (short === 'Sat' || short === 'Sun') return true;
+
     const s = new Date().toLocaleString('en-US', {
-      timeZone: process.env.VOICE_QUIET_TIMEZONE || 'America/New_York',
+      timeZone,
       hour12: false,
       hour: '2-digit',
       minute: '2-digit',
@@ -267,10 +271,10 @@ class MonitoringEngine {
     const minute = parseInt(mRaw, 10) || 0;
     if (!Number.isFinite(hour) || hour === 24) hour = 0;
     const currentTime = `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`;
-    const start = this.config.quietHoursStart;
-    const end = this.config.quietHoursEnd;
-    if (start <= end) return currentTime >= start && currentTime < end;
-    return currentTime >= start || currentTime < end;
+    const start = this.config.voiceCallWindowStart || process.env.VOICE_CALL_WINDOW_START || '07:00';
+    const end = this.config.voiceCallWindowEnd || process.env.VOICE_CALL_WINDOW_END || '21:00';
+    // Quiet when outside the inclusive call window.
+    return !(currentTime >= start && currentTime <= end);
   }
 
   /**
