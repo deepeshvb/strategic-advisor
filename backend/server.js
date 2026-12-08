@@ -1,5 +1,5 @@
 /** Version marker - bump to verify new code is deployed */
-const BACKEND_VERSION = '2026-12-08-overnight-block-bulk-suppress';
+const BACKEND_VERSION = '2026-12-08-kill-meeting-twilio-alerts';
 
 /** Effective cloud briefing Graph caps (safe to expose on /health — not secrets). */
 function getCloudBriefingCaps() {
@@ -3775,7 +3775,7 @@ async function runMeetingPrep(nextHours = 24, opts = {}) {
     emailSent = true;
     console.log('📧 Chanakya: meeting prep sent by email to', toEmail);
   }
-  if (deliverWhatsApp && toWhatsApp && twilioClient) {
+  if (deliverWhatsApp && toWhatsApp && twilioClient && meetingPrepWhatsAppAllowed(cfg)) {
     // Compact reminder card leads with Reminder + who / about / prepare — never a one-liner.
     let msg = whatsappCompact || (prepPlain.length > 1400 ? prepPlain.slice(0, 1380) + '\n\n… Full prep in email.' : prepPlain);
     if (isThinMeetingReminderMessage(msg) && events?.[0]) {
@@ -3792,6 +3792,8 @@ async function runMeetingPrep(nextHours = 24, opts = {}) {
       const code = err.code != null ? ` [Twilio ${err.code}]` : '';
       console.error('📱 Chanakya: WhatsApp send failed:', whatsappError + code);
     }
+  } else if (deliverWhatsApp && toWhatsApp && !meetingPrepWhatsAppAllowed(cfg)) {
+    console.log('🔕 Meeting prep WhatsApp skipped (Twilio meeting alerts off) — email only');
   }
   return {
     meetingsCount: events?.length ?? 0,
@@ -3865,7 +3867,8 @@ async function sendMeetingPrepForOneMeeting(ev, minutesBefore, opts = {}) {
       console.log('📧 Chanakya: meeting prep sent by email for', ev.subject, `(${prepPlain.length} chars plain)`);
     }
   }
-  if (toWhatsApp && twilioClient) {
+  const cfg = loadConfig();
+  if (toWhatsApp && twilioClient && meetingPrepWhatsAppAllowed(cfg)) {
     let msg = card.whatsapp
       || out.whatsappCompact
       || buildCompactMeetingPrepWhatsApp(enrichedEv, { minutesBefore, emailNote: canEmail ? 'Full detail emailed.' : null });
@@ -3883,11 +3886,12 @@ async function sendMeetingPrepForOneMeeting(ev, minutesBefore, opts = {}) {
       whatsappSent = true;
       console.log('📱 Chanakya: meeting prep sent by WhatsApp for', ev.subject, `(${msg.length} chars)`);
     }
+  } else if (toWhatsApp && !meetingPrepWhatsAppAllowed(cfg)) {
+    console.log('🔕 Meeting prep WhatsApp skipped for', ev.subject, '(Twilio meeting alerts off)');
   }
 
   // Persist last payload for ops debugging (Confirm body was full before SendGrid).
   // Optionally turn off Outlook/Teams popup reminders so the only nudge is this full prep.
-  const cfg = loadConfig();
   const suppressOutlook = cfg?.briefings?.suppressOutlookReminders !== false;
   let outlookReminderSuppressed = false;
   if (suppressOutlook && emailed && enrichedEv?.id && creds?.tenantId && ceoUpn) {
@@ -3898,7 +3902,8 @@ async function sendMeetingPrepForOneMeeting(ev, minutesBefore, opts = {}) {
         creds.azureAppId,
         creds.clientSecret,
         ceoUpn,
-        enrichedEv.id
+        enrichedEv.id,
+        { seriesMasterId: enrichedEv.seriesMasterId || null }
       );
       outlookReminderSuppressed = !!r?.ok;
       if (r?.ok) console.log('🔕 Outlook reminder disabled for', ev.subject);
@@ -3949,8 +3954,8 @@ app.post('/api/meeting-prep', express.json(), async (req, res) => {
  * Needs Azure Calendars.ReadWrite.
  */
 async function suppressOutlookRemindersUpcoming(opts = {}) {
-  const nextHours = Math.min(168, Math.max(1, parseInt(opts.nextHours, 10) || 48));
-  const maxEvents = Math.min(80, Math.max(1, parseInt(opts.maxEvents, 10) || 40));
+  const nextHours = Math.min(168, Math.max(1, parseInt(opts.nextHours, 10) || 168));
+  const maxEvents = Math.min(120, Math.max(1, parseInt(opts.maxEvents, 10) || 80));
   const companiesCfg = loadCompaniesConfig({ silent: true });
   const creds = companiesCfg?.companies?.[0]?.channels?.teams || companiesCfg?.companies?.[0]?.channels?.calendar;
   const userPrincipalName = creds?.userPrincipalName || companiesCfg?.companies?.[0]?.channels?.email?.adminEmail || getAdminEmail();
@@ -3971,24 +3976,38 @@ async function suppressOutlookRemindersUpcoming(opts = {}) {
   const list = Array.isArray(events) ? events : [];
   let ok = 0;
   let failed = 0;
+  let skipped = 0;
   const errors = [];
+  const seenMasters = new Set();
   for (const ev of list) {
     if (!ev?.id) continue;
+    // Already off — still clear series master once if present.
+    if (ev.isReminderOn === false && !ev.seriesMasterId) {
+      skipped += 1;
+      continue;
+    }
+    const masterId = ev.seriesMasterId || null;
+    if (masterId && seenMasters.has(masterId) && ev.isReminderOn === false) {
+      skipped += 1;
+      continue;
+    }
     const r = await disableCalendarEventReminder(
       creds.tenantId,
       creds.azureAppId,
       creds.clientSecret,
       userPrincipalName,
-      ev.id
+      ev.id,
+      { seriesMasterId: masterId }
     );
+    if (masterId) seenMasters.add(masterId);
     if (r?.ok) ok += 1;
     else {
       failed += 1;
       if (r?.error && errors.length < 5) errors.push(`${ev.subject || ev.id}: ${r.error}`);
     }
   }
-  console.log(`🔕 Outlook reminders suppressed: ${ok} ok, ${failed} failed (next ${nextHours}h, ${list.length} events)`);
-  return { ok, failed, scanned: list.length, nextHours, errors };
+  console.log(`🔕 Outlook reminders suppressed: ${ok} ok, ${failed} failed, ${skipped} already-off (next ${nextHours}h, ${list.length} events)`);
+  return { ok, failed, skipped, scanned: list.length, nextHours, errors };
 }
 
 app.post('/api/meeting-prep/suppress-outlook-reminders', express.json(), async (req, res) => {
@@ -5463,10 +5482,43 @@ async function sendVoiceCallReminderEmail({
 // options.userInitiated / options.urgent gate the call; otherwise email reminder.
 // options.skipEmailFallback: true to skip the automatic reminder email.
 // options.emailSubject / talkingPoints / emailDetails customize the fallback email.
+/** Detect meeting / appointment reminder scripts that must never burn Twilio voice spend. */
+function looksLikeMeetingReminderCall(message, options = {}) {
+  if (options.meetingRelated === true || options.kind === 'meeting' || options.kind === 'appointment') return true;
+  if (options.agent === 'henry' && (options.itemType === 'appointment' || options.kind === 'reminder')) return true;
+  const text = String(message || '').trim();
+  if (!text) return false;
+  if (/^Reminder:\s+/i.test(text) && /(meeting|appointment|huddle|standup|sync)\b/i.test(text)) return true;
+  if (/Reminder:\s+Appointment\s+—/i.test(text)) return true;
+  if (/Coming up soon/i.test(text) && /Reminder:/i.test(text)) return true;
+  return false;
+}
+
 async function makeVoiceCall(message, toNumber = null, options = {}) {
   if (!twilioClient) throw new Error('Twilio not configured');
 
   const cfg = loadConfig();
+  // Hard kill: meeting/appointment reminder calls never place — even if marked urgent.
+  if (!meetingTwilioAlertsAllowed(cfg) && looksLikeMeetingReminderCall(message, options)) {
+    if (!options.skipEmailFallback) {
+      try {
+        await sendVoiceCallReminderEmail({
+          subject: options.emailSubject || (options.agent === 'henry' ? 'Henry — reminder (no call)' : 'Chanakya — reminder (no call)'),
+          summary: message,
+          talkingPoints: options.talkingPoints,
+          details: options.emailDetails,
+          agent: options.agent,
+          reason: 'Meeting/appointment Twilio voice alerts are disabled (Config → Meeting prep).',
+        });
+      } catch (e) {
+        console.warn('Meeting-reminder email fallback failed:', e.message);
+      }
+    }
+    console.warn('🔕 Meeting Twilio voice blocked (kill switch):', String(message || '').slice(0, 120));
+    const err = new Error('Meeting/appointment voice alerts are disabled to stop Twilio spend. Email only.');
+    err.code = 'MEETING_TWILIO_DISABLED';
+    throw err;
+  }
   // Legacy bypassQuietHours treated as userInitiated (still must be inside weekday window).
   const opts = {
     ...options,
@@ -6788,6 +6840,53 @@ function ensureVoiceCallPolicy() {
   }
 }
 
+/**
+ * One-time: stop meeting-related Twilio spend (voice + WhatsApp prep).
+ * Meeting prep stays email-only; Henry reminder calls off; Outlook suppress stays on.
+ */
+function ensureKillMeetingTwilioAlerts() {
+  try {
+    const cfg = loadConfig() || {};
+    if (Number(cfg.killMeetingTwilioAlertsVersion) >= 1) return;
+    cfg.briefings = {
+      ...(cfg.briefings || {}),
+      // Email-only meeting prep — WhatsApp/Twilio meeting pings burn spend with no value.
+      meetingPrepWhatsAppEnabled: false,
+      meetingTwilioAlertsEnabled: false,
+      suppressOutlookReminders: true,
+    };
+    cfg.travelAgent = {
+      ...(cfg.travelAgent || {}),
+      reminderEmailsEnabled: true,
+      // Hard-off: no Henry phone calls for appointments / travel reminders.
+      reminderCallsEnabled: false,
+    };
+    cfg.killMeetingTwilioAlertsVersion = 1;
+    fs.writeFileSync(CONFIG_PATH, JSON.stringify(cfg, null, 2), 'utf8');
+    console.log('🔕 Kill meeting Twilio alerts v1: meeting prep email-only, Henry reminder calls off, Outlook suppress on');
+  } catch (e) {
+    console.warn('Kill meeting Twilio alerts default failed:', e.message);
+  }
+}
+
+/** True when meeting-related Twilio voice/WhatsApp should stay off (default after kill migration). */
+function meetingTwilioAlertsAllowed(cfg = null) {
+  const c = cfg || loadConfig();
+  // Explicit false (or missing after migration wrote false) → blocked.
+  // Only true when the operator re-enables in Config.
+  if (c?.briefings?.meetingTwilioAlertsEnabled === true) return true;
+  // Pre-migration installs without the flag: treat as blocked once ops version is set,
+  // otherwise allow until ensureKillMeetingTwilioAlerts runs (it runs at boot).
+  if (Number(c?.killMeetingTwilioAlertsVersion) >= 1) return false;
+  return c?.briefings?.meetingTwilioAlertsEnabled !== false;
+}
+
+function meetingPrepWhatsAppAllowed(cfg = null) {
+  const c = cfg || loadConfig();
+  if (!meetingTwilioAlertsAllowed(c)) return false;
+  return c?.briefings?.meetingPrepWhatsAppEnabled === true;
+}
+
 // Retired Anthropic model IDs → current Sonnet (keeps saved config.json from breaking chat/email)
 const DEFAULT_CLOUD_MODEL = 'claude-sonnet-5-5';
 const RETIRED_CLOUD_MODELS = new Set([
@@ -6857,6 +6956,9 @@ app.get('/api/config', (req, res) => {
       meetingPrepTimezone: cfg?.briefings?.meetingPrepTimezone || process.env.MEETING_PREP_TIMEZONE || 'Eastern Standard Time',
       // Default ON: after Chanakya sends full prep, turn off Outlook/Teams popup reminders for that event.
       suppressOutlookReminders: cfg?.briefings?.suppressOutlookReminders !== false,
+      // Default OFF after kill migration — stop Twilio WhatsApp/voice spend on meeting pings.
+      meetingPrepWhatsAppEnabled: cfg?.briefings?.meetingPrepWhatsAppEnabled === true,
+      meetingTwilioAlertsEnabled: cfg?.briefings?.meetingTwilioAlertsEnabled === true,
       meetingTranscriptionEnabled: cfg?.briefings?.meetingTranscriptionEnabled === true,
       meetingTranscriptionHoursLookback: Math.min(24, Math.max(1, parseInt(cfg?.briefings?.meetingTranscriptionHoursLookback, 10) || MEETING_TRANSCRIPTION_HOURS_LOOKBACK_DEFAULT)),
       meetingMinutesAcceptedOnly: cfg?.briefings?.meetingMinutesAcceptedOnly !== false,
@@ -6885,7 +6987,7 @@ app.get('/api/config', (req, res) => {
       monitoringEnabled: cfg?.travelAgent?.monitoringEnabled ?? false,
       alertCadenceMinutes: cfg?.travelAgent?.alertCadenceMinutes ?? 10,
       monitoringCities: cfg?.travelAgent?.monitoringCities ?? '',
-      reminderCallsEnabled: cfg?.travelAgent?.reminderCallsEnabled ?? true,
+      reminderCallsEnabled: cfg?.travelAgent?.reminderCallsEnabled === true,
       reminderEmailsEnabled: cfg?.travelAgent?.reminderEmailsEnabled !== false,
       preferredClassOfTravel: cfg?.travelAgent?.preferredClassOfTravel ?? '',
       preferredAirlines: cfg?.travelAgent?.preferredAirlines ?? '',
@@ -9264,7 +9366,10 @@ Produce the best itinerary: optimal route order (most economical), inter-city tr
       }
     }
 
-    if (startDate && (cfg?.travelAgent?.reminderCallsEnabled !== false)) {
+    // Save travel reminder for email (and optional call) — calls no longer required to store it.
+    const saveTravelReminder = cfg?.travelAgent?.reminderEmailsEnabled !== false
+      || cfg?.travelAgent?.reminderCallsEnabled === true;
+    if (startDate && saveTravelReminder) {
       try {
         const items = readHenryItems();
         const reminderAt = new Date(startDate);
@@ -11176,23 +11281,23 @@ function startMonitoring(boundPort) {
         console.warn('Meeting prep (15 min) cron error:', e.message);
       }
     });
-    console.log('📋 Meeting prep: will send 15 minutes before each meeting via email + WhatsApp (check every minute)');
+    console.log('📋 Meeting prep: will send 15 minutes before each meeting via email (WhatsApp only if re-enabled in Config)');
   }
 
-  // Proactively clear Outlook/Teams popup reminders on the next 48h of meetings (every 30 min).
-  // The one-line "Reminder: … at … ET" self-emails / phone buzzes are Outlook — not Chanakya.
+  // Proactively clear Outlook/Teams popup reminders on the next 7d of meetings (every 30 min),
+  // including recurring series masters — stops device Reminder: one-liners and phone buzzes.
   if (cfg?.briefings?.suppressOutlookReminders !== false) {
     cron.schedule('7,37 * * * *', async () => {
       try {
-        await suppressOutlookRemindersUpcoming({ nextHours: 48, maxEvents: 40 });
+        await suppressOutlookRemindersUpcoming({ nextHours: 168, maxEvents: 80 });
       } catch (e) {
         console.warn('Bulk Outlook reminder suppress cron error:', e.message);
       }
     });
-    console.log('🔕 Outlook reminder suppress: every 30 min for next 48h of calendar events (needs Calendars.ReadWrite)');
+    console.log('🔕 Outlook reminder suppress: every 30 min for next 7d of calendar events incl. series masters (needs Calendars.ReadWrite)');
     // First pass shortly after boot so tonight's 3am huddles lose Outlook reminders.
     setTimeout(() => {
-      suppressOutlookRemindersUpcoming({ nextHours: 48, maxEvents: 40 }).catch((e) =>
+      suppressOutlookRemindersUpcoming({ nextHours: 168, maxEvents: 80 }).catch((e) =>
         console.warn('Startup Outlook reminder suppress failed:', e.message)
       );
     }, IS_CLOUD ? 90_000 : 15_000);
@@ -11275,12 +11380,13 @@ function startMonitoring(boundPort) {
     console.log(`🍽 Henry: hard-to-get restaurant alerts enabled for ${hardToGetCount} restaurant(s); will alert at configured day/time ET.`);
   }
 
-  // Henry reminders: email with talking points; live call only if urgent + weekday 7am–9pm ET
-  // (urgent overnight → email now, defer call until the window opens).
+  // Henry reminders: email with talking points. Live calls off by default (Twilio spend kill).
+  // Appointments never call when meeting Twilio alerts are disabled.
   cron.schedule('*/15 * * * *', async () => {
     const c = loadConfig();
     const emailsOn = c?.travelAgent?.reminderEmailsEnabled !== false;
-    const callsOn = c?.travelAgent?.reminderCallsEnabled !== false;
+    const twilioMeetingOk = meetingTwilioAlertsAllowed(c);
+    const callsOn = c?.travelAgent?.reminderCallsEnabled === true && twilioMeetingOk;
     if (!(emailsOn || callsOn)) return;
     if (!(getAdminEmail() || twilioClient)) return;
     try {
@@ -11300,6 +11406,7 @@ function startMonitoring(boundPort) {
         const floor = (urgent && item.reminderEmailed) ? urgentDeferFloor : overdueFloor;
         if (at <= in30 && at >= floor) {
           const typeLabel = item.type === 'travel' ? 'Trip' : item.type === 'restaurant' ? 'Restaurant reservation' : 'Appointment';
+          const isAppointment = item.type === 'appointment' || !item.type;
           const whenStr = at.toLocaleString('en-US', { timeZone: VOICE_CALL_TZ, weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
           const msg = `Reminder: ${typeLabel} — ${item.title}. ${item.destination ? `Destination: ${item.destination}. ` : ''}Coming up soon (${whenStr} ET).`;
           const talkingPoints = [
@@ -11322,12 +11429,12 @@ function startMonitoring(boundPort) {
                   item.destination ? `Destination: ${item.destination}` : null,
                   `When: ${whenStr} ET`,
                   item.notes ? `Notes: ${item.notes}` : null,
-                  urgent ? 'Marked: URGENT' : 'Marked: normal (email reminder; no call unless urgent)',
+                  urgent ? 'Marked: URGENT' : 'Marked: normal (email reminder; no call)',
                 ].filter(Boolean).join('\n'),
                 agent: 'henry',
-                reason: urgent
+                reason: callsOn
                   ? 'Urgent reminder — live call attempted only inside weekdays 7am–9pm ET.'
-                  : 'Non-urgent reminder — email only. Live calls are reserved for urgent items during weekdays 7am–9pm ET.',
+                  : 'Reminder calls disabled — email only (stops Twilio spend on meeting/appointment pings).',
               });
               if (result?.sent) {
                 item.reminderEmailed = true;
@@ -11339,36 +11446,42 @@ function startMonitoring(boundPort) {
             }
           }
 
-          // Live call only for urgent items inside the weekday window.
+          // Live call only when explicitly re-enabled AND not an appointment under the kill switch.
           let called = false;
-          if (urgent && callsOn && inCallWindow && twilioClient && (c?.ceo?.phoneNumber || process.env.CEO_PHONE_NUMBER)) {
+          const allowCall = urgent && callsOn && !isAppointment && inCallWindow
+            && twilioClient && (c?.ceo?.phoneNumber || process.env.CEO_PHONE_NUMBER);
+          if (allowCall) {
             try {
               await makeVoiceCall(msg, null, {
                 agent: 'henry',
                 urgent: true,
                 skipEmailFallback: true,
                 talkingPoints,
+                itemType: item.type,
+                kind: 'reminder',
               });
               called = true;
               console.log('📞 Henry URGENT reminder call sent for', item.type, item.title);
             } catch (callErr) {
-              if (callErr?.code === 'QUIET_HOURS' || callErr?.code === 'VOICE_POLICY' || callErr?.code === 'NOT_URGENT') {
-                console.warn('🔕 Henry urgent reminder deferred (outside voice window):', item.title);
+              if (callErr?.code === 'QUIET_HOURS' || callErr?.code === 'VOICE_POLICY' || callErr?.code === 'NOT_URGENT' || callErr?.code === 'MEETING_TWILIO_DISABLED') {
+                console.warn('🔕 Henry urgent reminder deferred/blocked:', item.title, callErr.code);
               } else {
                 throw callErr;
               }
             }
+          } else if (urgent && callsOn && isAppointment) {
+            console.log('🔕 Henry appointment call skipped (meeting Twilio alerts off):', item.title);
           } else if (urgent && callsOn && !inCallWindow) {
             console.log('🔕 Henry urgent reminder waiting for weekday 7am–9pm ET window:', item.title);
           }
 
-          // Non-urgent: email completes the reminder. Urgent: complete after call, or after email if calls disabled.
+          // Non-urgent: email completes the reminder. Urgent: complete after call, or after email when calls/appointments blocked.
           if (!urgent) {
             if (item.reminderEmailed || !emailsOn) {
               item.reminderNotified = true;
               changed = true;
             }
-          } else if (called || !callsOn) {
+          } else if (called || !callsOn || isAppointment) {
             item.reminderNotified = true;
             changed = true;
           } else if (item.reminderEmailed && !callsOn) {
@@ -11513,6 +11626,7 @@ function startServer() {
   ensureWeeklyReviewFridayDefault();
   ensureWeekdayBriefingFrequency();
   ensureVoiceCallPolicy();
+  ensureKillMeetingTwilioAlerts();
   if (IS_CLOUD && !DASHBOARD_ACCESS_TOKEN) {
     console.warn('🔐 SECURITY: DASHBOARD_ACCESS_TOKEN is not set — Config API/UI are open to the internet. Set a long random token on Render and unlock the Vercel UI.');
   } else if (DASHBOARD_ACCESS_TOKEN) {
