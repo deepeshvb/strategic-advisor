@@ -2980,11 +2980,36 @@ export const ConfigDashboard: React.FC = () => {
                       onChange={(e) => setConfig({ ...config, briefings: { ...config.briefings, suppressOutlookReminders: e.target.checked }})}
                       className="rounded border-gray-500 bg-gray-600 text-lobster-500 focus:ring-lobster-500"
                     />
-                    <span className="text-sm text-gray-400">After prep is sent, turn off Outlook/Teams popup reminder for that meeting</span>
+                    <span className="text-sm text-gray-400">Turn off Outlook/Teams reminders on upcoming meetings (stops 2am one-liner Reminder emails / phone buzzes)</span>
                   </label>
                   <p className="text-xs text-gray-500 -mt-1 pl-7">
-                    Also set Outlook default reminder to None (Outlook → Settings → Calendar → Events and invitations → Default reminder) so you do not get duplicate one-line Reminder emails. Azure app needs Calendars.ReadWrite for auto-suppress.
+                    Those From-yourself &quot;Reminder: … at 3:00 AM ET&quot; mails are Outlook, not Chanakya. Also set Outlook → Settings → Calendar → Default reminder → <span className="text-gray-400">None</span>, and check Power Automate for a &quot;email me before meetings&quot; flow. Azure app needs Calendars.ReadWrite.
                   </p>
+                  <div className="flex items-center gap-3 flex-wrap pl-7">
+                    <button
+                      type="button"
+                      className="btn-secondary text-sm py-2 px-4"
+                      onClick={async () => {
+                        try {
+                          const res = await fetch('/api/meeting-prep/suppress-outlook-reminders', {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ nextHours: 48 }),
+                          });
+                          const data = await res.json();
+                          setMessage({
+                            type: res.ok && data.success ? 'success' : 'error',
+                            text: data.message || data.error || 'Suppress failed.',
+                          });
+                        } catch {
+                          setMessage({ type: 'error', text: 'Could not reach backend to suppress Outlook reminders.' });
+                        }
+                        setTimeout(() => setMessage(null), 8000);
+                      }}
+                    >
+                      Disable Outlook reminders now (next 48h)
+                    </button>
+                  </div>
                   <div>
                     <label className="config-label">Calendar timezone (for meeting times)</label>
                     <input

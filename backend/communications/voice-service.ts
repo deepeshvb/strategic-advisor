@@ -21,9 +21,8 @@ class VoiceService {
     this.client = twilio(accountSid, authToken);
   }
 
-  /** Weekdays 07:00–21:00 America/New_York only (urgent voice gate). */
+  /** Weekdays 07:00–21:00 America/New_York only — hard block overnight/weekends. */
   private isWithinVoiceCallWindow(): boolean {
-    if (process.env.VOICE_CALL_POLICY_DISABLED === 'true') return true;
     const timeZone = process.env.VOICE_CALL_TIMEZONE || process.env.VOICE_QUIET_TIMEZONE || 'America/New_York';
     const short = new Date().toLocaleString('en-US', { timeZone, weekday: 'short' });
     if (short === 'Sat' || short === 'Sun') return false;
