@@ -1,5 +1,5 @@
 /** Version marker - bump to verify new code is deployed */
-const BACKEND_VERSION = '2026-12-07-suppress-outlook-fix-prep-tz';
+const BACKEND_VERSION = '2026-12-08-overnight-block-bulk-suppress';
 
 /** Effective cloud briefing Graph caps (safe to expose on /health — not secrets). */
 function getCloudBriefingCaps() {
@@ -3240,12 +3240,13 @@ function formatMeetingWhenRangeEt(ev) {
 }
 
 /** One-line reminder header users already expect — always followed by full prep body. */
+/** Internal label only — never ship this as a standalone email subject/body (looks like Outlook). */
 function buildMeetingReminderHeadline(ev, minutesBefore = null) {
   const subject = ev?.subject || '(No subject)';
   const when = formatMeetingTimeEt(ev?.start);
-  if (when) return `Reminder: ${subject} starts at ${when}.`;
-  if (minutesBefore != null) return `Reminder: ${subject} starts in ~${minutesBefore} min.`;
-  return `Reminder: ${subject}.`;
+  if (when) return `Chanakya prep: ${subject} (${when})`;
+  if (minutesBefore != null) return `Chanakya prep: ${subject} (in ~${minutesBefore} min)`;
+  return `Chanakya prep: ${subject}`;
 }
 
 function splitMeetingAttendees(ev) {
@@ -3938,6 +3939,70 @@ app.post('/api/meeting-prep', express.json(), async (req, res) => {
     res.json({ success: true, message: msg, meetingsCount: result.meetingsCount, email: result.email, whatsapp: result.whatsapp, whatsappError: result.whatsappError || null });
   } catch (e) {
     console.error('Meeting prep error:', e.message);
+    res.status(500).json({ success: false, error: e.message });
+  }
+});
+
+/**
+ * Turn off Outlook/Teams popup reminders on upcoming calendar events.
+ * Stops device "reminder" noise; Chanakya full prep remains the briefing channel.
+ * Needs Azure Calendars.ReadWrite.
+ */
+async function suppressOutlookRemindersUpcoming(opts = {}) {
+  const nextHours = Math.min(168, Math.max(1, parseInt(opts.nextHours, 10) || 48));
+  const maxEvents = Math.min(80, Math.max(1, parseInt(opts.maxEvents, 10) || 40));
+  const companiesCfg = loadCompaniesConfig({ silent: true });
+  const creds = companiesCfg?.companies?.[0]?.channels?.teams || companiesCfg?.companies?.[0]?.channels?.calendar;
+  const userPrincipalName = creds?.userPrincipalName || companiesCfg?.companies?.[0]?.channels?.email?.adminEmail || getAdminEmail();
+  if (!creds?.tenantId || !creds?.azureAppId || !creds?.clientSecret || !userPrincipalName) {
+    throw new Error('Calendar/Teams Azure credentials or userPrincipalName not configured.');
+  }
+  const cfg = loadConfig();
+  const outlookTimezone = cfg?.briefings?.meetingPrepTimezone || process.env.MEETING_PREP_TIMEZONE || 'Eastern Standard Time';
+  const { fetchUpcomingCalendarEvents, disableCalendarEventReminder } = await import('./services/graph-service.js');
+  const { events, error: fetchError } = await fetchUpcomingCalendarEvents(
+    creds.tenantId,
+    creds.azureAppId,
+    creds.clientSecret,
+    userPrincipalName,
+    { nextHours, maxEvents, outlookTimezone }
+  );
+  if (fetchError) throw new Error(`Calendar fetch failed: ${fetchError}`);
+  const list = Array.isArray(events) ? events : [];
+  let ok = 0;
+  let failed = 0;
+  const errors = [];
+  for (const ev of list) {
+    if (!ev?.id) continue;
+    const r = await disableCalendarEventReminder(
+      creds.tenantId,
+      creds.azureAppId,
+      creds.clientSecret,
+      userPrincipalName,
+      ev.id
+    );
+    if (r?.ok) ok += 1;
+    else {
+      failed += 1;
+      if (r?.error && errors.length < 5) errors.push(`${ev.subject || ev.id}: ${r.error}`);
+    }
+  }
+  console.log(`🔕 Outlook reminders suppressed: ${ok} ok, ${failed} failed (next ${nextHours}h, ${list.length} events)`);
+  return { ok, failed, scanned: list.length, nextHours, errors };
+}
+
+app.post('/api/meeting-prep/suppress-outlook-reminders', express.json(), async (req, res) => {
+  try {
+    const result = await suppressOutlookRemindersUpcoming({
+      nextHours: req.body?.nextHours,
+      maxEvents: req.body?.maxEvents,
+    });
+    const msg = result.failed
+      ? `Disabled reminders on ${result.ok}/${result.scanned} upcoming meetings. ${result.failed} failed (need Calendars.ReadWrite?).`
+      : `Disabled Outlook/Teams reminders on ${result.ok} upcoming meeting(s).`;
+    res.json({ success: true, message: msg, ...result });
+  } catch (e) {
+    console.error('suppress-outlook-reminders failed:', e.message);
     res.status(500).json({ success: false, error: e.message });
   }
 });
@@ -5256,7 +5321,8 @@ function escapeTwiML(text) {
  * - No calls on weekends.
  * - Agent-initiated calls only for URGENT items inside the window.
  * - Non-urgent / outside window → reminder email with talking points (never a call).
- * Env VOICE_CALL_POLICY_DISABLED=true turns the gate off (ops escape hatch only).
+ * Weekday 7am–9pm ET window is hard — never disabled by env.
+ * VOICE_CALL_POLICY_DISABLED only relaxes urgent-only inside the window.
  */
 const VOICE_CALL_TZ = process.env.VOICE_CALL_TIMEZONE || process.env.VOICE_QUIET_TIMEZONE || 'America/New_York';
 const VOICE_CALL_WINDOW_START_DEFAULT = '07:00';
@@ -5299,9 +5365,6 @@ function getVoiceCallWindow(cfg = null) {
 
 /** True when current ET time is inside the allowed voice call window (weekdays + hours). */
 function isWithinVoiceCallWindow(cfg = null) {
-  if (process.env.VOICE_CALL_POLICY_DISABLED === 'true' || process.env.VOICE_QUIET_HOURS_DISABLED === 'true') {
-    return true;
-  }
   const c = cfg || loadConfig();
   const { start, end, weekdaysOnly, timeZone } = getVoiceCallWindow(c);
   if (weekdaysOnly && isWeekendInTz(timeZone)) return false;
@@ -5321,9 +5384,8 @@ function isVoiceQuietHours(cfg = null) {
  * options.urgent — agent-initiated critical item (requires window + urgent).
  */
 function canPlaceVoiceCall(cfg = null, options = {}) {
-  if (process.env.VOICE_CALL_POLICY_DISABLED === 'true' || process.env.VOICE_QUIET_HOURS_DISABLED === 'true') {
-    return { ok: true, reason: 'policy_disabled' };
-  }
+  // Overnight / weekend block is absolute — no env escape hatch for placing calls at 2am.
+  // (VOICE_CALL_POLICY_DISABLED only relaxes urgent-only, never the weekday 7am–9pm window.)
   const c = cfg || loadConfig();
   const window = getVoiceCallWindow(c);
   const { hhmm: now } = getHhMmInTimeZone(window.timeZone);
@@ -5344,6 +5406,10 @@ function canPlaceVoiceCall(cfg = null, options = {}) {
 
   if (options.userInitiated) return { ok: true, reason: 'user_initiated', window, now };
   if (options.urgent) return { ok: true, reason: 'urgent', window, now };
+
+  if (process.env.VOICE_CALL_POLICY_DISABLED === 'true' || process.env.VOICE_QUIET_HOURS_DISABLED === 'true') {
+    return { ok: true, reason: 'policy_disabled', window, now };
+  }
 
   const urgentOnly = c?.monitoring?.voiceCallsUrgentOnly !== false;
   if (!urgentOnly) return { ok: true, reason: 'urgent_only_disabled', window, now };
@@ -5442,6 +5508,12 @@ async function makeVoiceCall(message, toNumber = null, options = {}) {
   const twiml = `<Response><Say voice="Polly.Matthew-Neural">${safeMsg}. ${signOff}</Say></Response>`;
 
   console.log(`📞 Initiating voice call: from=${fromNum} to=${to}${options.agent ? ` (${options.agent})` : ''}${opts.urgent ? ' [urgent]' : ''}${opts.userInitiated ? ' [user]' : ''}`);
+  // Double-check window immediately before Twilio create (belt + suspenders).
+  if (!isWithinVoiceCallWindow(cfg)) {
+    const err = new Error('Voice call aborted — outside weekday 7am–9pm ET window');
+    err.code = 'QUIET_HOURS';
+    throw err;
+  }
   const call = await twilioClient.calls.create({
     from: fromNum,
     to: to,
@@ -5449,6 +5521,18 @@ async function makeVoiceCall(message, toNumber = null, options = {}) {
   });
 
   console.log(`✅ Voice call initiated to ${to}: sid=${call.sid} status=${call.status}`);
+  try {
+    const logPath = path.join(DATA_DIR || __dirname, 'voice-call-log.jsonl');
+    fs.appendFileSync(logPath, `${JSON.stringify({
+      at: new Date().toISOString(),
+      to,
+      sid: call.sid,
+      agent: opts.agent || null,
+      urgent: !!opts.urgent,
+      userInitiated: !!opts.userInitiated,
+      preview: String(message || '').slice(0, 160),
+    })}\n`, 'utf8');
+  } catch (_) {}
   return call;
 }
 
@@ -11093,6 +11177,25 @@ function startMonitoring(boundPort) {
       }
     });
     console.log('📋 Meeting prep: will send 15 minutes before each meeting via email + WhatsApp (check every minute)');
+  }
+
+  // Proactively clear Outlook/Teams popup reminders on the next 48h of meetings (every 30 min).
+  // The one-line "Reminder: … at … ET" self-emails / phone buzzes are Outlook — not Chanakya.
+  if (cfg?.briefings?.suppressOutlookReminders !== false) {
+    cron.schedule('7,37 * * * *', async () => {
+      try {
+        await suppressOutlookRemindersUpcoming({ nextHours: 48, maxEvents: 40 });
+      } catch (e) {
+        console.warn('Bulk Outlook reminder suppress cron error:', e.message);
+      }
+    });
+    console.log('🔕 Outlook reminder suppress: every 30 min for next 48h of calendar events (needs Calendars.ReadWrite)');
+    // First pass shortly after boot so tonight's 3am huddles lose Outlook reminders.
+    setTimeout(() => {
+      suppressOutlookRemindersUpcoming({ nextHours: 48, maxEvents: 40 }).catch((e) =>
+        console.warn('Startup Outlook reminder suppress failed:', e.message)
+      );
+    }, IS_CLOUD ? 90_000 : 15_000);
   }
 
   // Chanakya weekly review: HARD-LOCKED Friday 18:00 America/New_York, once per week
