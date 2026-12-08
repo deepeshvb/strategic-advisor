@@ -68,6 +68,10 @@ interface Config {
     meetingPrepTimezone?: string;
     /** After Chanakya sends full prep, disable Outlook/Teams popup reminders for that event */
     suppressOutlookReminders?: boolean;
+    /** WhatsApp for meeting prep (Twilio) — off by default to stop spend */
+    meetingPrepWhatsAppEnabled?: boolean;
+    /** Master kill for meeting/appointment Twilio voice + WhatsApp — off by default */
+    meetingTwilioAlertsEnabled?: boolean;
     meetingTranscriptionEnabled?: boolean;
     meetingTranscriptionHoursLookback?: number;
     meetingMinutesAcceptedOnly?: boolean;
@@ -1862,7 +1866,7 @@ export const ConfigDashboard: React.FC = () => {
       senderPhysicalAddress: '',
       ceo: { phoneNumber: '', whatsappNumber: '', email: '' },
       monitoring: { intervalMinutes: 30, alertOnlyUrgent: true, quietHoursEnabled: true, quietHoursStart: '22:00', quietHoursEnd: '05:00', voiceCallWeekdaysOnly: true, voiceCallWindowStart: '07:00', voiceCallWindowEnd: '21:00', voiceCallsUrgentOnly: true },
-      briefings: { morningTime: '08:00', eveningTime: '18:00', voiceMorning: false, voiceEvening: false, emailMorning: true, emailEvening: true, frequency: 'weekdays', meetingPrepEnabled: true, meetingPrepTimezone: 'Eastern Standard Time', meetingTranscriptionEnabled: false, meetingTranscriptionHoursLookback: 4, meetingMinutesAcceptedOnly: true, meetingMinutesWhatsApp: true, weeklyReviewEnabled: false, weeklyReviewDay: 5, weeklyReviewTime: '18:00', weekAheadEnabled: true, weekAheadTime: '07:00' },
+      briefings: { morningTime: '08:00', eveningTime: '18:00', voiceMorning: false, voiceEvening: false, emailMorning: true, emailEvening: true, frequency: 'weekdays', meetingPrepEnabled: true, meetingPrepTimezone: 'Eastern Standard Time', suppressOutlookReminders: true, meetingPrepWhatsAppEnabled: false, meetingTwilioAlertsEnabled: false, meetingTranscriptionEnabled: false, meetingTranscriptionHoursLookback: 4, meetingMinutesAcceptedOnly: true, meetingMinutesWhatsApp: true, weeklyReviewEnabled: false, weeklyReviewDay: 5, weeklyReviewTime: '18:00', weekAheadEnabled: true, weekAheadTime: '07:00' },
       notion: { enabled: false, apiKey: '', parentPageId: '', parentDatabaseId: '' },
       twilio: { phoneNumber: '', whatsappEnabled: false },
       llm: { strategy: 'cloud', cloudModel: 'claude-sonnet-5-5', localModel: 'llama3.1:8b' },
@@ -1875,7 +1879,7 @@ export const ConfigDashboard: React.FC = () => {
         monitoringEnabled: false,
         alertCadenceMinutes: 10,
         monitoringCities: '',
-        reminderCallsEnabled: true,
+        reminderCallsEnabled: false,
         reminderEmailsEnabled: true,
         preferredClassOfTravel: '',
         preferredAirlines: '',
@@ -2959,7 +2963,7 @@ export const ConfigDashboard: React.FC = () => {
               <div className="mt-4 pt-4 border-t border-gray-700">
                 <h3 className="text-sm font-medium text-gray-300 mb-3">Meeting prep</h3>
                 <p className="text-xs text-gray-500 mb-2">
-                  Chanakya emails ~15 min before each meeting from <span className="text-gray-400">Strategic AI Advisor</span> with subject <span className="text-gray-400">Chanakya meeting prep: …</span> — attendees, purpose, and questions to ask. A one-line self-email like <span className="text-gray-400">Reminder: … at 10:30 AM ET</span> from your own name is Outlook, not Chanakya.
+                  Chanakya emails ~15 min before each meeting from <span className="text-gray-400">Strategic AI Advisor</span> with subject <span className="text-gray-400">Chanakya meeting prep: …</span> — attendees, purpose, and questions to ask. A one-line self-email like <span className="text-gray-400">Reminder: … at 10:30 AM ET</span> from your own name is Outlook, not Chanakya. Meeting WhatsApp/voice alerts are <span className="text-gray-400">off by default</span> to stop Twilio spend.
                 </p>
                 <div className="flex flex-col gap-3">
                   <div className="flex items-center gap-4 flex-wrap">
@@ -2970,9 +2974,40 @@ export const ConfigDashboard: React.FC = () => {
                         onChange={(e) => setConfig({ ...config, briefings: { ...config.briefings, meetingPrepEnabled: e.target.checked }})}
                         className="rounded border-gray-500 bg-gray-600 text-lobster-500 focus:ring-lobster-500"
                       />
-                      <span className="text-sm text-gray-400">Send full prep reminder automatically 15 minutes before each meeting</span>
+                      <span className="text-sm text-gray-400">Send full prep email automatically 15 minutes before each meeting</span>
                     </label>
                   </div>
+                  <label className="flex items-center gap-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={config.briefings.meetingTwilioAlertsEnabled === true}
+                      onChange={(e) => setConfig({
+                        ...config,
+                        briefings: {
+                          ...config.briefings,
+                          meetingTwilioAlertsEnabled: e.target.checked,
+                          // Turning the master switch off also clears WhatsApp prep.
+                          ...(e.target.checked ? {} : { meetingPrepWhatsAppEnabled: false }),
+                        },
+                        travelAgent: {
+                          ...(config.travelAgent || { enabled: false, currency: 'USD', stripePublishableKey: '', preferredBookingSites: '', preferredReservationPlatforms: 'OpenTable, Resy, Tock', monitoringEnabled: false, alertCadenceMinutes: 10, monitoringCities: '', reminderCallsEnabled: false, reminderEmailsEnabled: true }),
+                          ...(e.target.checked ? {} : { reminderCallsEnabled: false }),
+                        },
+                      })}
+                      className="rounded border-gray-500 bg-gray-600 text-lobster-500 focus:ring-lobster-500"
+                    />
+                    <span className="text-sm text-gray-400">Allow meeting/appointment Twilio alerts (WhatsApp prep + Henry reminder calls) — leave off to cut spend</span>
+                  </label>
+                  <label className="flex items-center gap-2 cursor-pointer pl-7">
+                    <input
+                      type="checkbox"
+                      disabled={config.briefings.meetingTwilioAlertsEnabled !== true}
+                      checked={config.briefings.meetingPrepWhatsAppEnabled === true && config.briefings.meetingTwilioAlertsEnabled === true}
+                      onChange={(e) => setConfig({ ...config, briefings: { ...config.briefings, meetingPrepWhatsAppEnabled: e.target.checked }})}
+                      className="rounded border-gray-500 bg-gray-600 text-lobster-500 focus:ring-lobster-500 disabled:opacity-40"
+                    />
+                    <span className="text-sm text-gray-400">Also send meeting prep on WhatsApp (costs Twilio)</span>
+                  </label>
                   <label className="flex items-center gap-2 cursor-pointer">
                     <input
                       type="checkbox"
@@ -2994,7 +3029,7 @@ export const ConfigDashboard: React.FC = () => {
                           const res = await fetch('/api/meeting-prep/suppress-outlook-reminders', {
                             method: 'POST',
                             headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({ nextHours: 48 }),
+                            body: JSON.stringify({ nextHours: 168, maxEvents: 80 }),
                           });
                           const data = await res.json();
                           setMessage({
@@ -3007,7 +3042,7 @@ export const ConfigDashboard: React.FC = () => {
                         setTimeout(() => setMessage(null), 8000);
                       }}
                     >
-                      Disable Outlook reminders now (next 48h)
+                      Disable Outlook reminders now (next 7 days)
                     </button>
                   </div>
                   <div>
@@ -3715,7 +3750,7 @@ export const ConfigDashboard: React.FC = () => {
                     checked={config.travelAgent?.enabled ?? false}
                     onChange={(e) => setConfig({
                       ...config,
-                      travelAgent: { ...(config.travelAgent || { enabled: false, currency: 'USD', stripePublishableKey: '', preferredBookingSites: '', preferredReservationPlatforms: 'OpenTable, Resy, Tock', monitoringEnabled: false, alertCadenceMinutes: 10, monitoringCities: '', reminderCallsEnabled: true }), enabled: e.target.checked },
+                      travelAgent: { ...(config.travelAgent || { enabled: false, currency: 'USD', stripePublishableKey: '', preferredBookingSites: '', preferredReservationPlatforms: 'OpenTable, Resy, Tock', monitoringEnabled: false, alertCadenceMinutes: 10, monitoringCities: '', reminderCallsEnabled: false }), enabled: e.target.checked },
                     })}
                     className="rounded border-gray-500 bg-gray-600 text-lobster-500 focus:ring-lobster-500"
                   />
@@ -3727,7 +3762,7 @@ export const ConfigDashboard: React.FC = () => {
                     value={config.travelAgent?.currency ?? 'USD'}
                     onChange={(e) => setConfig({
                       ...config,
-                      travelAgent: { ...(config.travelAgent || { enabled: false, currency: 'USD', stripePublishableKey: '', preferredBookingSites: '', preferredReservationPlatforms: 'OpenTable, Resy, Tock', monitoringEnabled: false, alertCadenceMinutes: 10, monitoringCities: '', reminderCallsEnabled: true }), currency: e.target.value },
+                      travelAgent: { ...(config.travelAgent || { enabled: false, currency: 'USD', stripePublishableKey: '', preferredBookingSites: '', preferredReservationPlatforms: 'OpenTable, Resy, Tock', monitoringEnabled: false, alertCadenceMinutes: 10, monitoringCities: '', reminderCallsEnabled: false }), currency: e.target.value },
                     })}
                     className="config-input max-w-xs"
                   >
@@ -3745,7 +3780,7 @@ export const ConfigDashboard: React.FC = () => {
                     value={config.travelAgent?.stripePublishableKey ?? ''}
                     onChange={(e) => setConfig({
                       ...config,
-                      travelAgent: { ...(config.travelAgent || { enabled: false, currency: 'USD', stripePublishableKey: '', preferredBookingSites: '', preferredReservationPlatforms: 'OpenTable, Resy, Tock', monitoringEnabled: false, alertCadenceMinutes: 10, monitoringCities: '', reminderCallsEnabled: true }), stripePublishableKey: e.target.value },
+                      travelAgent: { ...(config.travelAgent || { enabled: false, currency: 'USD', stripePublishableKey: '', preferredBookingSites: '', preferredReservationPlatforms: 'OpenTable, Resy, Tock', monitoringEnabled: false, alertCadenceMinutes: 10, monitoringCities: '', reminderCallsEnabled: false }), stripePublishableKey: e.target.value },
                     })}
                     className="config-input"
                   />
@@ -3759,7 +3794,7 @@ export const ConfigDashboard: React.FC = () => {
                     value={config.travelAgent?.preferredBookingSites ?? ''}
                     onChange={(e) => setConfig({
                       ...config,
-                      travelAgent: { ...(config.travelAgent || { enabled: false, currency: 'USD', stripePublishableKey: '', preferredBookingSites: '', preferredReservationPlatforms: 'OpenTable, Resy, Tock', monitoringEnabled: false, alertCadenceMinutes: 10, monitoringCities: '', reminderCallsEnabled: true }), preferredBookingSites: e.target.value },
+                      travelAgent: { ...(config.travelAgent || { enabled: false, currency: 'USD', stripePublishableKey: '', preferredBookingSites: '', preferredReservationPlatforms: 'OpenTable, Resy, Tock', monitoringEnabled: false, alertCadenceMinutes: 10, monitoringCities: '', reminderCallsEnabled: false }), preferredBookingSites: e.target.value },
                     })}
                     className="config-input w-full"
                   />
@@ -3772,7 +3807,7 @@ export const ConfigDashboard: React.FC = () => {
                     value={config.travelAgent?.preferredReservationPlatforms ?? 'OpenTable, Resy, Tock'}
                     onChange={(e) => setConfig({
                       ...config,
-                      travelAgent: { ...(config.travelAgent || { enabled: false, currency: 'USD', stripePublishableKey: '', preferredBookingSites: '', preferredReservationPlatforms: 'OpenTable, Resy, Tock', monitoringEnabled: false, alertCadenceMinutes: 10, monitoringCities: '', reminderCallsEnabled: true }), preferredReservationPlatforms: e.target.value },
+                      travelAgent: { ...(config.travelAgent || { enabled: false, currency: 'USD', stripePublishableKey: '', preferredBookingSites: '', preferredReservationPlatforms: 'OpenTable, Resy, Tock', monitoringEnabled: false, alertCadenceMinutes: 10, monitoringCities: '', reminderCallsEnabled: false }), preferredReservationPlatforms: e.target.value },
                     })}
                     className="config-input w-full max-w-md"
                   />
@@ -3785,7 +3820,7 @@ export const ConfigDashboard: React.FC = () => {
                     checked={config.travelAgent?.reminderEmailsEnabled !== false}
                     onChange={(e) => setConfig({
                       ...config,
-                      travelAgent: { ...(config.travelAgent || { enabled: false, currency: 'USD', stripePublishableKey: '', preferredBookingSites: '', preferredReservationPlatforms: 'OpenTable, Resy, Tock', monitoringEnabled: false, alertCadenceMinutes: 10, monitoringCities: '', reminderCallsEnabled: true, reminderEmailsEnabled: true }), reminderEmailsEnabled: e.target.checked },
+                      travelAgent: { ...(config.travelAgent || { enabled: false, currency: 'USD', stripePublishableKey: '', preferredBookingSites: '', preferredReservationPlatforms: 'OpenTable, Resy, Tock', monitoringEnabled: false, alertCadenceMinutes: 10, monitoringCities: '', reminderCallsEnabled: false, reminderEmailsEnabled: true }), reminderEmailsEnabled: e.target.checked },
                     })}
                     className="rounded border-gray-500 bg-gray-600 text-lobster-500 focus:ring-lobster-500"
                   />
@@ -3795,14 +3830,15 @@ export const ConfigDashboard: React.FC = () => {
                   <input
                     type="checkbox"
                     id="reminderCallsEnabled"
-                    checked={config.travelAgent?.reminderCallsEnabled !== false}
+                    checked={config.travelAgent?.reminderCallsEnabled === true && config.briefings?.meetingTwilioAlertsEnabled === true}
+                    disabled={config.briefings?.meetingTwilioAlertsEnabled !== true}
                     onChange={(e) => setConfig({
                       ...config,
-                      travelAgent: { ...(config.travelAgent || { enabled: false, currency: 'USD', stripePublishableKey: '', preferredBookingSites: '', preferredReservationPlatforms: 'OpenTable, Resy, Tock', monitoringEnabled: false, alertCadenceMinutes: 10, monitoringCities: '', reminderCallsEnabled: true, reminderEmailsEnabled: true }), reminderCallsEnabled: e.target.checked },
+                      travelAgent: { ...(config.travelAgent || { enabled: false, currency: 'USD', stripePublishableKey: '', preferredBookingSites: '', preferredReservationPlatforms: 'OpenTable, Resy, Tock', monitoringEnabled: false, alertCadenceMinutes: 10, monitoringCities: '', reminderCallsEnabled: false, reminderEmailsEnabled: true }), reminderCallsEnabled: e.target.checked },
                     })}
-                    className="rounded border-gray-500 bg-gray-600 text-lobster-500 focus:ring-lobster-500"
+                    className="rounded border-gray-500 bg-gray-600 text-lobster-500 focus:ring-lobster-500 disabled:opacity-40"
                   />
-                  <label htmlFor="reminderCallsEnabled" className="text-sm font-medium">Urgent reminder calls only (weekdays 7am–9pm ET; non-urgent stays email)</label>
+                  <label htmlFor="reminderCallsEnabled" className="text-sm font-medium">Henry reminder phone calls (off by default — needs meeting Twilio alerts on; appointments stay email-only)</label>
                 </div>
                 <div className="flex items-center gap-3">
                   <input
@@ -3811,7 +3847,7 @@ export const ConfigDashboard: React.FC = () => {
                     checked={config.travelAgent?.monitoringEnabled ?? false}
                     onChange={(e) => setConfig({
                       ...config,
-                      travelAgent: { ...(config.travelAgent || { enabled: false, currency: 'USD', stripePublishableKey: '', preferredBookingSites: '', preferredReservationPlatforms: 'OpenTable, Resy, Tock', monitoringEnabled: false, alertCadenceMinutes: 10, monitoringCities: '', reminderCallsEnabled: true }), monitoringEnabled: e.target.checked },
+                      travelAgent: { ...(config.travelAgent || { enabled: false, currency: 'USD', stripePublishableKey: '', preferredBookingSites: '', preferredReservationPlatforms: 'OpenTable, Resy, Tock', monitoringEnabled: false, alertCadenceMinutes: 10, monitoringCities: '', reminderCallsEnabled: false }), monitoringEnabled: e.target.checked },
                     })}
                     className="rounded border-gray-500 bg-gray-600 text-lobster-500 focus:ring-lobster-500"
                   />
@@ -3827,7 +3863,7 @@ export const ConfigDashboard: React.FC = () => {
                       value={config.travelAgent?.alertCadenceMinutes ?? 10}
                       onChange={(e) => setConfig({
                         ...config,
-                        travelAgent: { ...(config.travelAgent || { enabled: false, currency: 'USD', stripePublishableKey: '', preferredBookingSites: '', preferredReservationPlatforms: 'OpenTable, Resy, Tock', monitoringEnabled: false, alertCadenceMinutes: 10, monitoringCities: '', reminderCallsEnabled: true }), alertCadenceMinutes: parseInt(e.target.value, 10) || 10 },
+                        travelAgent: { ...(config.travelAgent || { enabled: false, currency: 'USD', stripePublishableKey: '', preferredBookingSites: '', preferredReservationPlatforms: 'OpenTable, Resy, Tock', monitoringEnabled: false, alertCadenceMinutes: 10, monitoringCities: '', reminderCallsEnabled: false }), alertCadenceMinutes: parseInt(e.target.value, 10) || 10 },
                       })}
                       className="config-input max-w-xs"
                     />
@@ -3840,7 +3876,7 @@ export const ConfigDashboard: React.FC = () => {
                       value={config.travelAgent?.monitoringCities ?? ''}
                       onChange={(e) => setConfig({
                         ...config,
-                        travelAgent: { ...(config.travelAgent || { enabled: false, currency: 'USD', stripePublishableKey: '', preferredBookingSites: '', preferredReservationPlatforms: 'OpenTable, Resy, Tock', monitoringEnabled: false, alertCadenceMinutes: 10, monitoringCities: '', reminderCallsEnabled: true }), monitoringCities: e.target.value },
+                        travelAgent: { ...(config.travelAgent || { enabled: false, currency: 'USD', stripePublishableKey: '', preferredBookingSites: '', preferredReservationPlatforms: 'OpenTable, Resy, Tock', monitoringEnabled: false, alertCadenceMinutes: 10, monitoringCities: '', reminderCallsEnabled: false }), monitoringCities: e.target.value },
                       })}
                       className="config-input w-full"
                     />

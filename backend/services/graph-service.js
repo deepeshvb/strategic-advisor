@@ -1041,18 +1041,27 @@ export function parseGraphDateTimeToUtcMs(dateTimeStr, outlookTimezone = 'Easter
 }
 
 /**
- * Turn off Outlook/Teams popup reminders for one event (so Chanakya prep is the only nudge).
+ * Turn off Outlook/Teams popup reminders for one event (and its series master when recurring).
  * Requires Calendars.ReadWrite (fails soft if app only has Calendars.Read).
  */
-export async function disableCalendarEventReminder(tenantId, clientId, clientSecret, userPrincipalName, eventId) {
+export async function disableCalendarEventReminder(tenantId, clientId, clientSecret, userPrincipalName, eventId, opts = {}) {
   if (!eventId || !userPrincipalName) return { ok: false, error: 'missing eventId or user' };
   try {
     const token = await getAccessToken(tenantId, clientId, clientSecret);
     if (!token) return { ok: false, error: 'no token' };
     const client = createGraphClient(token);
-    await client
-      .api(`/users/${encodeURIComponent(userPrincipalName)}/events/${encodeURIComponent(eventId)}`)
-      .patch({ isReminderOn: false, reminderMinutesBeforeStart: 0 });
+    const userPath = `/users/${encodeURIComponent(userPrincipalName)}`;
+    const patchBody = { isReminderOn: false, reminderMinutesBeforeStart: 0 };
+    await client.api(`${userPath}/events/${encodeURIComponent(eventId)}`).patch(patchBody);
+    // Recurring huddles regenerate reminders from the series master — clear that too.
+    const seriesMasterId = opts.seriesMasterId || null;
+    if (seriesMasterId && seriesMasterId !== eventId) {
+      try {
+        await client.api(`${userPath}/events/${encodeURIComponent(seriesMasterId)}`).patch(patchBody);
+      } catch (seriesErr) {
+        console.warn('disableCalendarEventReminder series master failed:', seriesErr?.message || seriesErr);
+      }
+    }
     return { ok: true };
   } catch (err) {
     const msg = err?.message || String(err);
@@ -1092,10 +1101,14 @@ function mapGraphCalendarEvent(e) {
     importance: e.importance || null,
     webLink: e.webLink || null,
     isAllDay: !!e.isAllDay,
+    type: e.type || null, // singleInstance | occurrence | exception | seriesMaster
+    seriesMasterId: e.seriesMasterId || null,
+    isReminderOn: e.isReminderOn !== false,
+    reminderMinutesBeforeStart: e.reminderMinutesBeforeStart ?? null,
   };
 }
 
-const CALENDAR_EVENT_SELECT = 'id,subject,start,end,location,organizer,attendees,bodyPreview,body,isOnlineMeeting,onlineMeeting,onlineMeetingUrl,categories,importance,webLink,isAllDay';
+const CALENDAR_EVENT_SELECT = 'id,subject,start,end,location,organizer,attendees,bodyPreview,body,isOnlineMeeting,onlineMeeting,onlineMeetingUrl,categories,importance,webLink,isAllDay,type,seriesMasterId,isReminderOn,reminderMinutesBeforeStart';
 
 /**
  * Fetch a single calendar event by id (full body + attendees). Used when calendarView returns a thin event.

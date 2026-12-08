@@ -172,8 +172,8 @@ export function createChiefOfStaff(deps) {
     if (cfg?.travelAgent?.priceMonitorEnabled && !(cfg?.travelAgent?.amadeusApiKey || process.env.AMADEUS_API_KEY)) {
       issues.push(issue('henry', 'warn', 'amadeus', 'Price monitor on but Amadeus API key missing'));
     }
-    if (cfg?.travelAgent?.reminderCallsEnabled !== false && !twilioReady()) {
-      issues.push(issue('henry', 'fail', 'reminders_twilio', 'Henry reminders enabled but Twilio is not configured'));
+    if (cfg?.travelAgent?.reminderCallsEnabled === true && !twilioReady()) {
+      issues.push(issue('henry', 'fail', 'reminders_twilio', 'Henry reminder calls enabled but Twilio is not configured'));
     }
     const worst = issues.some((i) => i.severity === 'fail') ? 'fail' : issues.length ? 'warn' : 'ok';
     return {

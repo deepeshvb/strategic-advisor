@@ -207,7 +207,7 @@ export function createChiefOfStaffImprove(deps) {
         flags.notionMinutes = cfg?.notion?.enabled === true;
       }
       if (a.id === 'henry') {
-        flags.reminderCallsEnabled = cfg?.travelAgent?.reminderCallsEnabled !== false;
+        flags.reminderCallsEnabled = cfg?.travelAgent?.reminderCallsEnabled === true;
         flags.priceMonitorEnabled = cfg?.travelAgent?.priceMonitorEnabled === true;
       }
       if (a.id === 'stark') {
