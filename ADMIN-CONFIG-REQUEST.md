@@ -68,6 +68,9 @@
 **For "Monitor all employee mailboxes" (CEO visibility into threads where they're not copied):**  
 Add **Mail.Read** (Application) and **User.ReadBasic.All** (Application) to the Azure app. Grant admin consent.
 
+**For auto-deleting thin From-you meeting Reminder emails (keeps laptop Outlook pop-ups):**  
+Also add **Mail.ReadWrite** (Application) and grant admin consent.
+
 ---
 
 ## 5. Notes / Additional Info
