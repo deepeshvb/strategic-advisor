@@ -129,7 +129,7 @@ Always **Grant admin consent** after adding permissions.
 
 | Symptom | Check |
 | --- | --- |
-| Bare “Reminder: … starts at …” only | If From **Strategic AI Advisor** → old deploy / thin prep. If From **yourself** → not Chanakya; enable **Auto-delete From-you one-liner Reminder emails** (needs Mail.ReadWrite). Leave Outlook pop-up suppress off if you want laptop reminders. |
+| Bare “Reminder: … starts at …” only | If From **Strategic AI Advisor** → old deploy / thin prep. If From **yourself** → not Chanakya; enable **Auto-delete From-you one-liner Reminder emails** (Mail.ReadWrite), run **Install inbox rule** (MailboxSettings.ReadWrite), and **Diagnose From-you Reminder emails**. Leave Outlook pop-up suppress off if you want laptop reminders. Phone buzz without “Strategic AI Advisor” = Outlook/Teams phone calendar alerts — silence those on the phone. |
 | No prep at all | Contact email/WhatsApp? Azure calendar UPN? Toggle not off? |
 | No minutes | Teams transcription on? `OnlineMeetingTranscript.Read.All`? Accepted filter? Look-back hours? |
 | Notion empty | Integration invited to page/DB? Token + parent ID? Test connection? Email minutes may still work. |

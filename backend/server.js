@@ -1,5 +1,5 @@
 /** Version marker - bump to verify new code is deployed */
-const BACKEND_VERSION = '2026-12-09-block-thin-reminder-voice-calls';
+const BACKEND_VERSION = '2026-12-09-stop-thin-online-reminders-inbox-rule';
 
 /** Effective cloud briefing Graph caps (safe to expose on /health — not secrets). */
 function getCloudBriefingCaps() {
@@ -4246,6 +4246,152 @@ app.get('/api/meeting-prep/purge-thin-self-reminder-emails/status', (req, res) =
   res.json({ success: true, last: readThinSelfReminderPurgeResult(), version: BACKEND_VERSION });
 });
 
+/**
+ * Diagnose From-yourself "Reminder: … at … ET" one-liners (Inbox + Sent).
+ * Uses Graph message headers to distinguish Exchange vs Power Automate vs SendGrid.
+ */
+app.post('/api/meeting-prep/diagnose-self-reminders', express.json(), async (req, res) => {
+  try {
+    const companiesCfg = loadCompaniesConfig({ silent: true });
+    const creds = companiesCfg?.companies?.[0]?.channels?.teams || companiesCfg?.companies?.[0]?.channels?.calendar;
+    const userPrincipalName = creds?.userPrincipalName || companiesCfg?.companies?.[0]?.channels?.email?.adminEmail || getAdminEmail();
+    if (!creds?.tenantId || !creds?.azureAppId || !creds?.clientSecret || !userPrincipalName) {
+      return res.status(400).json({ success: false, error: 'Calendar/Teams Azure credentials or userPrincipalName not configured.' });
+    }
+    const extraSelf = [
+      getAdminEmail(),
+      companiesCfg?.companies?.[0]?.channels?.email?.adminEmail,
+      process.env.CEO_EMAIL,
+      process.env.EMAIL_USER,
+      process.env.GMAIL_USER,
+    ].filter(Boolean);
+    const { diagnoseSelfReminderEmails } = await import('./services/graph-service.js');
+    const result = await diagnoseSelfReminderEmails(
+      creds.tenantId,
+      creds.azureAppId,
+      creds.clientSecret,
+      userPrincipalName,
+      {
+        hoursBack: Math.min(168, Math.max(1, parseInt(req.body?.hoursBack, 10) || 48)),
+        maxMessages: Math.min(40, Math.max(5, parseInt(req.body?.maxMessages, 10) || 20)),
+        extraSelfAddresses: extraSelf,
+      }
+    );
+    if (result.error) {
+      return res.status(500).json({
+        success: false,
+        error: result.error,
+        permissionHint: result.permissionHint || null,
+        version: BACKEND_VERSION,
+      });
+    }
+    const top = (result.messages || []).find((m) => !m.error);
+    const msg = result.summary?.count
+      ? `Found ${result.summary.count} From-you Reminder mail(s). Top likely source: ${top?.likelySource || 'unknown'}.`
+      : 'No From-you Reminder one-liners found in the lookback window.';
+    res.json({ success: true, message: msg, version: BACKEND_VERSION, ...result });
+  } catch (e) {
+    console.error('diagnose-self-reminders failed:', e.message);
+    res.status(500).json({ success: false, error: e.message });
+  }
+});
+
+function thinSelfReminderInboxRuleResultPath() {
+  return path.join(DATA_DIR || __dirname, 'last-thin-self-reminder-inbox-rule.json');
+}
+
+function writeThinSelfReminderInboxRuleResult(result) {
+  try {
+    fs.writeFileSync(thinSelfReminderInboxRuleResultPath(), JSON.stringify({
+      at: new Date().toISOString(),
+      version: BACKEND_VERSION,
+      ...result,
+    }, null, 2), 'utf8');
+  } catch (e) {
+    console.warn('Could not write last-thin-self-reminder-inbox-rule.json:', e.message);
+  }
+}
+
+function readThinSelfReminderInboxRuleResult() {
+  try {
+    const p = thinSelfReminderInboxRuleResultPath();
+    if (!fs.existsSync(p)) return null;
+    return JSON.parse(fs.readFileSync(p, 'utf8'));
+  } catch (_) {
+    return null;
+  }
+}
+
+async function ensureThinSelfReminderInboxRuleUpcoming(opts = {}) {
+  const companiesCfg = loadCompaniesConfig({ silent: true });
+  const creds = companiesCfg?.companies?.[0]?.channels?.teams || companiesCfg?.companies?.[0]?.channels?.calendar;
+  const userPrincipalName = creds?.userPrincipalName || companiesCfg?.companies?.[0]?.channels?.email?.adminEmail || getAdminEmail();
+  if (!creds?.tenantId || !creds?.azureAppId || !creds?.clientSecret || !userPrincipalName) {
+    throw new Error('Calendar/Teams Azure credentials or userPrincipalName not configured.');
+  }
+  const extraSelf = [
+    getAdminEmail(),
+    companiesCfg?.companies?.[0]?.channels?.email?.adminEmail,
+    process.env.CEO_EMAIL,
+    process.env.EMAIL_USER,
+    process.env.GMAIL_USER,
+  ].filter(Boolean);
+  const { ensureThinSelfReminderInboxRule } = await import('./services/graph-service.js');
+  const result = await ensureThinSelfReminderInboxRule(
+    creds.tenantId,
+    creds.azureAppId,
+    creds.clientSecret,
+    userPrincipalName,
+    {
+      extraSelfAddresses: extraSelf,
+      dryRun: opts.dryRun === true,
+    }
+  );
+  result.userPrincipalName = userPrincipalName;
+  writeThinSelfReminderInboxRuleResult(result);
+  console.log(
+    `📥 Thin Reminder inbox rule: created=${!!result.created} updated=${!!result.updated} ` +
+    `present=${!!result.alreadyPresent} error=${result.error || 'none'}`
+  );
+  return result;
+}
+
+/**
+ * Install Exchange inbox rule: delete From-you subject-contains "Reminder:" on arrival.
+ * Keeps laptop Outlook calendar pop-ups. Needs MailboxSettings.ReadWrite.
+ */
+app.post('/api/meeting-prep/ensure-thin-self-reminder-inbox-rule', express.json(), async (req, res) => {
+  try {
+    const result = await ensureThinSelfReminderInboxRuleUpcoming({ dryRun: req.body?.dryRun === true });
+    if (result.error) {
+      return res.status(500).json({
+        success: false,
+        error: result.error,
+        permissionHint: result.permissionHint || null,
+        version: BACKEND_VERSION,
+        ...result,
+      });
+    }
+    const msg = result.dryRun
+      ? (result.alreadyPresent
+        ? 'Inbox rule already present (dry-run; nothing changed).'
+        : 'Inbox rule would be created (dry-run; nothing changed).')
+      : (result.created
+        ? 'Installed inbox rule to delete From-you Reminder: emails on arrival.'
+        : (result.updated
+          ? 'Updated inbox rule to delete From-you Reminder: emails on arrival.'
+          : 'Inbox rule already present.'));
+    res.json({ success: true, message: msg, version: BACKEND_VERSION, ...result });
+  } catch (e) {
+    console.error('ensure-thin-self-reminder-inbox-rule failed:', e.message);
+    res.status(500).json({ success: false, error: e.message });
+  }
+});
+
+app.get('/api/meeting-prep/ensure-thin-self-reminder-inbox-rule/status', (req, res) => {
+  res.json({ success: true, last: readThinSelfReminderInboxRuleResult(), version: BACKEND_VERSION });
+});
+
 // ----- Chanakya: Weekly review — full-tenant past week + next-week prep; email + WhatsApp -----
 const WEEKLY_REVIEW_TZ = process.env.WEEKLY_REVIEW_TIMEZONE || process.env.VOICE_QUIET_TIMEZONE || 'America/New_York';
 const BRIEFING_TZ = process.env.BRIEFING_TIMEZONE || WEEKLY_REVIEW_TZ;
@@ -5448,6 +5594,7 @@ app.get('/health', (req, res) => {
       return {
         enabled: c?.briefings?.purgeThinSelfReminderEmails !== false,
         last: readThinSelfReminderPurgeResult(),
+        inboxRule: readThinSelfReminderInboxRuleResult(),
       };
     })(),
     recentVoiceCalls: (() => {
@@ -11660,8 +11807,9 @@ function startMonitoring(boundPort) {
   }
 
   // Delete From-you one-liner Reminder emails (Power Automate / mobile) without clearing calendar pop-ups.
+  // Minute cadence catches mail before the next meeting nudge; inbox rule (below) deletes on arrival when permitted.
   if (cfg?.briefings?.purgeThinSelfReminderEmails !== false) {
-    cron.schedule('2,7,12,17,22,27,32,37,42,47,52,57 * * * *', async () => {
+    cron.schedule('* * * * *', async () => {
       try {
         const c = loadConfig();
         if (c?.briefings?.purgeThinSelfReminderEmails === false) return;
@@ -11670,12 +11818,17 @@ function startMonitoring(boundPort) {
         console.warn('Thin self-reminder email purge cron error:', e.message);
       }
     });
-    console.log('🧹 Thin self-reminder email purge: every 5 min (Mail.ReadWrite); Outlook pop-ups untouched');
+    console.log('🧹 Thin self-reminder email purge: every 1 min (Mail.ReadWrite); Outlook pop-ups untouched');
     setTimeout(() => {
       purgeThinSelfReminderEmailsUpcoming({}).catch((e) =>
         console.warn('Startup thin self-reminder purge failed:', e.message)
       );
     }, IS_CLOUD ? 75_000 : 20_000);
+    setTimeout(() => {
+      ensureThinSelfReminderInboxRuleUpcoming({}).catch((e) =>
+        console.warn('Startup thin Reminder inbox rule failed:', e.message)
+      );
+    }, IS_CLOUD ? 90_000 : 25_000);
   } else {
     console.log('🧹 Thin self-reminder email purge OFF');
   }
