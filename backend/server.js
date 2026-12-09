@@ -1,5 +1,5 @@
 /** Version marker - bump to verify new code is deployed */
-const BACKEND_VERSION = '2026-12-09-force-outlook-reminder-off';
+const BACKEND_VERSION = '2026-12-09-voice-transcribe-hint-cloud';
 
 /** Effective cloud briefing Graph caps (safe to expose on /health — not secrets). */
 function getCloudBriefingCaps() {
@@ -6017,16 +6017,21 @@ app.post('/webhook/whatsapp', async (req, res) => {
         }
         const errLower = (err.message || '').toLowerCase();
         let hint = !process.env.GROQ_API_KEY && !process.env.OPENAI_API_KEY
-          ? 'Add GROQ_API_KEY (free tier at console.groq.com) or OPENAI_API_KEY to .env.backend.'
+          ? (IS_CLOUD
+            ? 'Add GROQ_API_KEY or OPENAI_API_KEY on the Render backend env, then redeploy.'
+            : 'Add GROQ_API_KEY (free at console.groq.com) or OPENAI_API_KEY to .env.backend.')
           : errLower.includes('quota') || errLower.includes('insufficient_quota') || errLower.includes('exceeded your current quota')
-            ? 'OpenAI quota exceeded. Add credits at platform.openai.com/account/billing — or use Groq only: in .env.backend comment out OPENAI_API_KEY and keep GROQ_API_KEY, then restart backend.'
+            ? 'OpenAI quota exceeded. Add credits at platform.openai.com/account/billing — or switch to GROQ_API_KEY only and restart.'
             : errLower.includes('ffmpeg')
               ? (errLower.includes('not found') || errLower.includes('enoent')
-                ? 'ffmpeg not found. Restart backend; bundled ffmpeg-static should work.'
-                : `ffmpeg failed. Check backend logs for [voice] stderr. ${err.message?.slice(0, 100) || ''}`)
+                ? 'ffmpeg not found on the backend host. Redeploy so bundled ffmpeg-static is available.'
+                : `ffmpeg failed. Check Render logs for [voice] stderr. ${err.message?.slice(0, 100) || ''}`)
               : errLower.includes('connection') || errLower.includes('econnreset') || errLower.includes('fetch') || errLower.includes('enotfound') || errLower.includes('econnrefused')
-                ? 'Transcription API unreachable. If the backend runs as a scheduled task, run it manually (double‑click START-BACKEND.bat) to test; task often has no internet. Check firewall allows outbound HTTPS to api.openai.com or api.groq.com.'
+                ? (IS_CLOUD
+                  ? 'Transcription API unreachable from the cloud backend. Check GROQ_API_KEY/OPENAI_API_KEY and Render egress to api.groq.com / api.openai.com.'
+                  : 'Transcription API unreachable. Check firewall allows HTTPS to api.openai.com or api.groq.com.')
                 : `Transcription error: ${err.message?.slice(0, 80) || 'unknown'}`;
+        // WhatsApp-only short ack — never email this (avoids From-you noise with long local-dev hints).
         if (isWhatsApp) await sendWhatsApp(`Sorry, I couldn't transcribe your voice note. ${hint}`, false, From);
         return;
       }
