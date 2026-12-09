@@ -3020,7 +3020,7 @@ export const ConfigDashboard: React.FC = () => {
                     <span className="text-sm text-gray-400">Auto-delete From-you one-liner Reminder emails (keeps laptop Outlook pop-ups)</span>
                   </label>
                   <p className="text-xs text-gray-500 -mt-1 pl-7">
-                    Matches From-yourself mails like <span className="text-gray-400">Reminder: … at 11:00 AM ET</span> / <span className="text-gray-400">starts at … ET</span> and removes them from Inbox/Sent every few minutes. Needs Azure <span className="text-gray-400">Mail.ReadWrite</span> + admin consent. Does <span className="text-gray-400">not</span> clear calendar pop-ups. Agent Twilio voice for any <span className="text-gray-400">Reminder:</span> script stays blocked. If the phone still rings without hearing &quot;Strategic AI Advisor&quot;, that is Outlook/Teams on the phone — silence calendar notifications in iPhone Settings → Outlook (laptop pop-ups can stay on).
+                    Stops From-yourself online one-liners like <span className="text-gray-400">Reminder: Weekly Leads Connect at 1:00 PM ET</span> without killing laptop Outlook pop-ups. Purges Inbox/Sent every minute (<span className="text-gray-400">Mail.ReadWrite</span>) and installs an Exchange inbox rule on arrival (<span className="text-gray-400">MailboxSettings.ReadWrite</span>). Agent Twilio voice for any <span className="text-gray-400">Reminder:</span> script stays blocked. If the phone still rings without hearing &quot;Strategic AI Advisor&quot;, silence calendar notifications in iPhone Settings → Outlook (laptop pop-ups can stay on). Also check <span className="text-gray-400">flow.microsoft.com</span> for an &quot;email me before meetings&quot; flow.
                   </p>
                   <div className="flex items-center gap-3 flex-wrap pl-7">
                     <button
@@ -3053,6 +3053,65 @@ export const ConfigDashboard: React.FC = () => {
                       }}
                     >
                       Delete thin Reminder emails now
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-primary text-sm py-2 px-4"
+                      onClick={async () => {
+                        try {
+                          const res = await fetch('/api/meeting-prep/ensure-thin-self-reminder-inbox-rule', {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({}),
+                          });
+                          const data = await res.json();
+                          const denied = /access is denied|mailboxsettings|permission/i.test(
+                            `${data.message || ''} ${data.permissionHint || ''} ${data.error || ''}`
+                          );
+                          setMessage({
+                            type: res.ok && data.success ? 'success' : 'error',
+                            text: denied
+                              ? `Access denied — grant MailboxSettings.ReadWrite (+ admin consent), then try again.${data.permissionHint ? ` ${data.permissionHint}` : ''}`
+                              : (data.message || data.error || 'Inbox rule update finished.'),
+                          });
+                        } catch {
+                          setMessage({ type: 'error', text: 'Could not reach backend to install Reminder inbox rule.' });
+                        }
+                        setTimeout(() => setMessage(null), 16000);
+                      }}
+                    >
+                      Install inbox rule (delete on arrival)
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-secondary text-sm py-2 px-4"
+                      onClick={async () => {
+                        try {
+                          const res = await fetch('/api/meeting-prep/diagnose-self-reminders', {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ hoursBack: 48, maxMessages: 20 }),
+                          });
+                          const data = await res.json();
+                          const top = (data.messages || []).find((m: { error?: string }) => !m.error) as
+                            | { subject?: string; likelySource?: string; receivedDateTime?: string; folder?: string }
+                            | undefined;
+                          const sources = data.summary?.bySource
+                            ? Object.entries(data.summary.bySource).map(([k, v]) => `${k}=${v}`).join(', ')
+                            : '';
+                          setMessage({
+                            type: res.ok && data.success ? 'success' : 'error',
+                            text: res.ok && data.success
+                              ? `${data.message || 'Done.'}${top ? ` Latest: “${top.subject}” (${top.folder}, ${top.likelySource})` : ''}${sources ? ` Sources: ${sources}.` : ''}`
+                              : (data.error || data.message || 'Diagnose failed.'),
+                          });
+                        } catch {
+                          setMessage({ type: 'error', text: 'Could not reach backend to diagnose Reminder emails.' });
+                        }
+                        setTimeout(() => setMessage(null), 16000);
+                      }}
+                    >
+                      Diagnose From-you Reminder emails
                     </button>
                     <button
                       type="button"

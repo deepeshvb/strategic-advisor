@@ -1515,11 +1515,12 @@ export async function getTenantMonitoringCounts(tenantId, clientId, clientSecret
  * Clearing isReminderOn kills laptop pop-ups — purge these mails instead.
  */
 const THIN_SELF_REMINDER_SUBJECT_RE =
-  /^Reminder:\s+.+\bat\s+\d{1,2}:\d{2}\s*(AM|PM)(\s*ET)?\.?$/i;
+  /^Reminder:\s+.+\bat\s+\d{1,2}:\d{2}\s*(AM|PM)(\s*(ET|EST|EDT))?\s*\.?$/i;
 const THIN_SELF_REMINDER_BODY_RE =
-  /Reminder:\s+.+\s+starts at\s+\d{1,2}:\d{2}\s*(AM|PM)(\s*ET)?/i;
+  /Reminder:\s+.+\s+(starts\s+)?at\s+\d{1,2}:\d{2}\s*(AM|PM)(\s*(ET|EST|EDT))?/i;
 const THIN_SELF_REMINDER_KEEP_RE =
-  /Chanakya|Strategic AI Advisor|What you should ask|Prepare\s*\/\s*bring|\bParticipants\b|\bAttendees:\b/i;
+  /Chanakya|Strategic AI Advisor|What you should ask|Prepare\s*\/\s*bring|\bParticipants\b|\bAttendees:\b|Henry reminder|call reminder \(no call\)/i;
+const THIN_SELF_REMINDER_INBOX_RULE_NAME = 'Strategic Advisor — delete thin Reminder emails';
 
 function normalizeEmailAddr(addr) {
   return String(addr || '').trim().toLowerCase();
@@ -1732,4 +1733,207 @@ export async function purgeThinSelfReminderEmails(
       'Azure app needs Mail.ReadWrite (Application) + admin consent to delete these Reminder emails.';
   }
   return result;
+}
+
+/** Classify thin Reminder mail headers into a likely source for Config diagnose. */
+function classifyThinReminderSource(headers = {}, fromAddr = '', toAddrs = [], subject = '', preview = '') {
+  const blob = `${JSON.stringify(headers)} ${preview} ${subject}`.toLowerCase();
+  if (/sendgrid|x-sg-|x-smtpapi/i.test(blob)) return 'sendgrid_or_strategic_advisor';
+  if (/powerautomate|power-automate|microsoft power automate|flow\.microsoft|x-ms-workflow/i.test(blob)) {
+    return 'power_automate';
+  }
+  if (/twilio/i.test(blob)) return 'twilio';
+  if (/x-ms-exchange|outlook\.office|protection\.outlook/i.test(blob)) return 'microsoft_365_exchange';
+  if (fromAddr && toAddrs.includes(fromAddr)) return 'self_mail_likely_outlook_or_automate';
+  return 'unknown';
+}
+
+/**
+ * Diagnose From-yourself "Reminder: … at … ET" emails in Inbox + Sent Items.
+ * Returns header fingerprints so we can tell Exchange / Power Automate / SendGrid apart.
+ */
+export async function diagnoseSelfReminderEmails(
+  tenantId,
+  clientId,
+  clientSecret,
+  userPrincipalName,
+  { hoursBack = 48, maxMessages = 25, extraSelfAddresses = [] } = {}
+) {
+  const found = await findThinSelfReminderEmails(tenantId, clientId, clientSecret, userPrincipalName, {
+    extraSelfAddresses,
+    topPerFolder: Math.min(50, Math.max(10, maxMessages)),
+    includeHeaders: true,
+  });
+  const result = {
+    messages: [],
+    error: found.error || null,
+    permissionHint: found.permissionHint || null,
+    userPrincipalName,
+  };
+  if (found.error) return result;
+
+  const sinceMs = Date.now() - Math.max(1, hoursBack) * 60 * 60 * 1000;
+  const msgs = (found.matches || [])
+    .filter((m) => {
+      const t = new Date(m.receivedDateTime || 0).getTime();
+      return !Number.isFinite(t) || t >= sinceMs;
+    })
+    .map((m) => {
+      const fromAddr = normalizeEmailAddr(m.from);
+      const toAddrs = (m.to || []).map(normalizeEmailAddr).filter(Boolean);
+      const headerMap = {};
+      for (const h of m.headers || []) {
+        const name = String(h.name || '').toLowerCase();
+        if (!name) continue;
+        const val = String(h.value || '').slice(0, 400);
+        if (!headerMap[name]) headerMap[name] = val;
+        else if (name === 'received' && !headerMap[`${name}_2`]) headerMap[`${name}_2`] = val;
+      }
+      const likelySource = classifyThinReminderSource(
+        headerMap,
+        fromAddr,
+        toAddrs,
+        m.subject || '',
+        m.bodyPreview || ''
+      );
+      return {
+        folder: m.folder,
+        subject: m.subject,
+        bodyPreview: String(m.bodyPreview || '').slice(0, 280),
+        from: m.from ? { address: m.from, name: m.fromName || null } : null,
+        to: toAddrs,
+        receivedDateTime: m.receivedDateTime || null,
+        internetMessageId: m.internetMessageId || null,
+        headers: headerMap,
+        likelySource,
+        bodyChars: m.bodyChars,
+      };
+    })
+    .sort((a, b) => {
+      const ta = new Date(a.receivedDateTime || 0).getTime();
+      const tb = new Date(b.receivedDateTime || 0).getTime();
+      return tb - ta;
+    })
+    .slice(0, maxMessages);
+
+  result.messages = msgs;
+  result.summary = {
+    count: msgs.length,
+    bySource: msgs.reduce((acc, m) => {
+      if (m.likelySource) acc[m.likelySource] = (acc[m.likelySource] || 0) + 1;
+      return acc;
+    }, {}),
+    hoursBack,
+    scanned: found.scanned,
+  };
+  return result;
+}
+
+/**
+ * Install (or verify) an Exchange inbox rule that deletes From-you mails whose subject
+ * contains "Reminder:" — stops thin online reminders on arrival without clearing calendar pop-ups.
+ * Requires MailboxSettings.ReadWrite (Application) + admin consent.
+ */
+export async function ensureThinSelfReminderInboxRule(
+  tenantId,
+  clientId,
+  clientSecret,
+  userPrincipalName,
+  { extraSelfAddresses = [], dryRun = false } = {}
+) {
+  const result = {
+    dryRun: !!dryRun,
+    ruleName: THIN_SELF_REMINDER_INBOX_RULE_NAME,
+    created: false,
+    updated: false,
+    alreadyPresent: false,
+    ruleId: null,
+    error: null,
+    permissionHint: null,
+  };
+  if (!userPrincipalName) {
+    result.error = 'userPrincipalName required';
+    return result;
+  }
+  try {
+    const token = await getAccessToken(tenantId, clientId, clientSecret);
+    if (!token) throw new Error('Failed to get access token');
+    const client = createGraphClient(token);
+    const userPath = `/users/${encodeURIComponent(userPrincipalName)}`;
+    const selfs = [...selfAddressSet(userPrincipalName, extraSelfAddresses)];
+    if (!selfs.length) {
+      result.error = 'No self email addresses available for inbox rule';
+      return result;
+    }
+
+    let existing = [];
+    try {
+      const res = await client.api(`${userPath}/mailFolders/inbox/messageRules`).top(100).get();
+      existing = res?.value || [];
+    } catch (err) {
+      const normalized = normalizeAzureError(err);
+      result.error = normalized.error;
+      if (/access is denied|forbidden|mailboxsettings/i.test(String(normalized.error || ''))) {
+        result.permissionHint =
+          'Azure app needs MailboxSettings.ReadWrite (Application) + admin consent to install the inbox rule.';
+      } else if (normalized.errorHint) {
+        result.permissionHint = normalized.errorHint;
+      }
+      return result;
+    }
+
+    const prior = existing.find(
+      (r) => String(r.displayName || '').trim() === THIN_SELF_REMINDER_INBOX_RULE_NAME
+    );
+    const fromAddresses = selfs.slice(0, 8).map((address) => ({
+      emailAddress: { address },
+    }));
+    const desired = {
+      displayName: THIN_SELF_REMINDER_INBOX_RULE_NAME,
+      sequence: prior?.sequence || 1,
+      isEnabled: true,
+      conditions: {
+        subjectContains: ['Reminder:'],
+        fromAddresses,
+        sentOnlyToMe: true,
+      },
+      actions: {
+        delete: true,
+        stopProcessingRules: true,
+      },
+    };
+
+    if (dryRun) {
+      result.alreadyPresent = !!prior;
+      result.ruleId = prior?.id || null;
+      result.preview = desired;
+      return result;
+    }
+
+    if (prior?.id) {
+      await client.api(`${userPath}/mailFolders/inbox/messageRules/${encodeURIComponent(prior.id)}`).patch({
+        isEnabled: true,
+        conditions: desired.conditions,
+        actions: desired.actions,
+      });
+      result.updated = true;
+      result.ruleId = prior.id;
+      return result;
+    }
+
+    const created = await client.api(`${userPath}/mailFolders/inbox/messageRules`).post(desired);
+    result.created = true;
+    result.ruleId = created?.id || null;
+    return result;
+  } catch (err) {
+    const normalized = normalizeAzureError(err);
+    result.error = normalized.error;
+    if (/access is denied|forbidden|mailboxsettings/i.test(String(normalized.error || ''))) {
+      result.permissionHint =
+        'Azure app needs MailboxSettings.ReadWrite (Application) + admin consent to install the inbox rule.';
+    } else if (normalized.errorHint) {
+      result.permissionHint = normalized.errorHint;
+    }
+    return result;
+  }
 }
