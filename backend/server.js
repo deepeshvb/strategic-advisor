@@ -1,5 +1,5 @@
 /** Version marker - bump to verify new code is deployed */
-const BACKEND_VERSION = '2026-12-09-voice-transcribe-hint-cloud';
+const BACKEND_VERSION = '2026-12-09-keep-outlook-popup-reminders';
 
 /** Effective cloud briefing Graph caps (safe to expose on /health — not secrets). */
 function getCloudBriefingCaps() {
@@ -3892,7 +3892,7 @@ async function sendMeetingPrepForOneMeeting(ev, minutesBefore, opts = {}) {
 
   // Persist last payload for ops debugging (Confirm body was full before SendGrid).
   // Optionally turn off Outlook/Teams popup reminders so the only nudge is this full prep.
-  const suppressOutlook = cfg?.briefings?.suppressOutlookReminders !== false;
+  const suppressOutlook = cfg?.briefings?.suppressOutlookReminders === true;
   let outlookReminderSuppressed = false;
   if (suppressOutlook && emailed && enrichedEv?.id && creds?.tenantId && ceoUpn) {
     try {
@@ -5316,7 +5316,7 @@ app.get('/health', (req, res) => {
       const last = readOutlookSuppressResult();
       const c = loadConfig();
       return {
-        enabled: c?.briefings?.suppressOutlookReminders !== false,
+        enabled: c?.briefings?.suppressOutlookReminders === true,
         meetingTwilioAlertsEnabled: c?.briefings?.meetingTwilioAlertsEnabled === true,
         last,
       };
@@ -6985,7 +6985,8 @@ function ensureKillMeetingTwilioAlerts() {
       // Email-only meeting prep — WhatsApp/Twilio meeting pings burn spend with no value.
       meetingPrepWhatsAppEnabled: false,
       meetingTwilioAlertsEnabled: false,
-      suppressOutlookReminders: true,
+      // Do not auto-clear Outlook reminders — laptop popups are useful; From-you emails are a separate path.
+      suppressOutlookReminders: false,
     };
     cfg.travelAgent = {
       ...(cfg.travelAgent || {}),
@@ -6995,9 +6996,29 @@ function ensureKillMeetingTwilioAlerts() {
     };
     cfg.killMeetingTwilioAlertsVersion = 1;
     fs.writeFileSync(CONFIG_PATH, JSON.stringify(cfg, null, 2), 'utf8');
-    console.log('🔕 Kill meeting Twilio alerts v1: meeting prep email-only, Henry reminder calls off, Outlook suppress on');
+    console.log('🔕 Kill meeting Twilio alerts v1: meeting prep email-only, Henry reminder calls off, Outlook suppress off (keep popups)');
   } catch (e) {
     console.warn('Kill meeting Twilio alerts default failed:', e.message);
+  }
+}
+
+/**
+ * One-time: stop auto-clearing Outlook reminders so laptop pop-ups keep working.
+ * From-you one-liner Reminder emails are separate (Power Automate / mobile) — not fixed by isReminderOn.
+ */
+function ensureKeepOutlookPopupReminders() {
+  try {
+    const cfg = loadConfig() || {};
+    if (Number(cfg.keepOutlookPopupRemindersVersion) >= 1) return;
+    cfg.briefings = {
+      ...(cfg.briefings || {}),
+      suppressOutlookReminders: false,
+    };
+    cfg.keepOutlookPopupRemindersVersion = 1;
+    fs.writeFileSync(CONFIG_PATH, JSON.stringify(cfg, null, 2), 'utf8');
+    console.log('📅 Outlook reminder suppress off — keep laptop pop-ups; do not set Default reminder to None');
+  } catch (e) {
+    console.warn('Keep Outlook popup reminders default failed:', e.message);
   }
 }
 
@@ -7086,8 +7107,8 @@ app.get('/api/config', (req, res) => {
       frequency: cfg?.briefings?.frequency ?? process.env.BRIEFING_FREQUENCY ?? 'weekdays',
       meetingPrepEnabled: cfg?.briefings?.meetingPrepEnabled !== false,
       meetingPrepTimezone: cfg?.briefings?.meetingPrepTimezone || process.env.MEETING_PREP_TIMEZONE || 'Eastern Standard Time',
-      // Default ON: after Chanakya sends full prep, turn off Outlook/Teams popup reminders for that event.
-      suppressOutlookReminders: cfg?.briefings?.suppressOutlookReminders !== false,
+      // Default OFF: keep Outlook laptop pop-ups. Manual suppress remains available in Config if desired.
+      suppressOutlookReminders: cfg?.briefings?.suppressOutlookReminders === true,
       // Default OFF after kill migration — stop Twilio WhatsApp/voice spend on meeting pings.
       meetingPrepWhatsAppEnabled: cfg?.briefings?.meetingPrepWhatsAppEnabled === true,
       meetingTwilioAlertsEnabled: cfg?.briefings?.meetingTwilioAlertsEnabled === true,
@@ -11422,9 +11443,9 @@ function startMonitoring(boundPort) {
     console.log('📋 Meeting prep: weekday 7am–9pm ET meetings only, email ~15 min before (WhatsApp if re-enabled)');
   }
 
-  // Aggressively clear Outlook/Teams reminders (every 15 min): occurrences + series masters + calendar default.
-  // Stops From-yourself "Reminder: … starts at … ET" emails and the phone buzz tied to them.
-  if (cfg?.briefings?.suppressOutlookReminders !== false) {
+  // Optional only: clearing isReminderOn also kills useful laptop Outlook pop-ups.
+  // Default OFF — From-you Reminder emails are usually Power Automate / mobile, not fixed by this.
+  if (cfg?.briefings?.suppressOutlookReminders === true) {
     cron.schedule('*/15 * * * *', async () => {
       try {
         await suppressOutlookRemindersUpcoming({ nextHours: 168, maxEvents: 100 });
@@ -11432,13 +11453,14 @@ function startMonitoring(boundPort) {
         console.warn('Bulk Outlook reminder suppress cron error:', e.message);
       }
     });
-    console.log('🔕 Outlook reminder suppress: every 15 min — events + series masters + calendar default (needs Calendars.ReadWrite)');
-    // First pass shortly after boot so tonight's 3am huddles lose Outlook reminders.
+    console.log('🔕 Outlook reminder suppress ENABLED (every 15 min) — this also disables laptop pop-ups');
     setTimeout(() => {
       suppressOutlookRemindersUpcoming({ nextHours: 168, maxEvents: 100 }).catch((e) =>
         console.warn('Startup Outlook reminder suppress failed:', e.message)
       );
     }, IS_CLOUD ? 45_000 : 10_000);
+  } else {
+    console.log('📅 Outlook reminder suppress OFF — laptop calendar pop-ups kept');
   }
 
   // Chanakya weekly review: HARD-LOCKED Friday 18:00 America/New_York, once per week
@@ -11765,6 +11787,7 @@ function startServer() {
   ensureWeekdayBriefingFrequency();
   ensureVoiceCallPolicy();
   ensureKillMeetingTwilioAlerts();
+  ensureKeepOutlookPopupReminders();
   if (IS_CLOUD && !DASHBOARD_ACCESS_TOKEN) {
     console.warn('🔐 SECURITY: DASHBOARD_ACCESS_TOKEN is not set — Config API/UI are open to the internet. Set a long random token on Render and unlock the Vercel UI.');
   } else if (DASHBOARD_ACCESS_TOKEN) {

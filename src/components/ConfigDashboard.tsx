@@ -1866,7 +1866,7 @@ export const ConfigDashboard: React.FC = () => {
       senderPhysicalAddress: '',
       ceo: { phoneNumber: '', whatsappNumber: '', email: '' },
       monitoring: { intervalMinutes: 30, alertOnlyUrgent: true, quietHoursEnabled: true, quietHoursStart: '22:00', quietHoursEnd: '05:00', voiceCallWeekdaysOnly: true, voiceCallWindowStart: '07:00', voiceCallWindowEnd: '21:00', voiceCallsUrgentOnly: true },
-      briefings: { morningTime: '08:00', eveningTime: '18:00', voiceMorning: false, voiceEvening: false, emailMorning: true, emailEvening: true, frequency: 'weekdays', meetingPrepEnabled: true, meetingPrepTimezone: 'Eastern Standard Time', suppressOutlookReminders: true, meetingPrepWhatsAppEnabled: false, meetingTwilioAlertsEnabled: false, meetingTranscriptionEnabled: false, meetingTranscriptionHoursLookback: 4, meetingMinutesAcceptedOnly: true, meetingMinutesWhatsApp: true, weeklyReviewEnabled: false, weeklyReviewDay: 5, weeklyReviewTime: '18:00', weekAheadEnabled: true, weekAheadTime: '07:00' },
+      briefings: { morningTime: '08:00', eveningTime: '18:00', voiceMorning: false, voiceEvening: false, emailMorning: true, emailEvening: true, frequency: 'weekdays', meetingPrepEnabled: true, meetingPrepTimezone: 'Eastern Standard Time', suppressOutlookReminders: false, meetingPrepWhatsAppEnabled: false, meetingTwilioAlertsEnabled: false, meetingTranscriptionEnabled: false, meetingTranscriptionHoursLookback: 4, meetingMinutesAcceptedOnly: true, meetingMinutesWhatsApp: true, weeklyReviewEnabled: false, weeklyReviewDay: 5, weeklyReviewTime: '18:00', weekAheadEnabled: true, weekAheadTime: '07:00' },
       notion: { enabled: false, apiKey: '', parentPageId: '', parentDatabaseId: '' },
       twilio: { phoneNumber: '', whatsappEnabled: false },
       llm: { strategy: 'cloud', cloudModel: 'claude-sonnet-5-5', localModel: 'llama3.1:8b' },
@@ -3011,22 +3011,19 @@ export const ConfigDashboard: React.FC = () => {
                   <label className="flex items-center gap-2 cursor-pointer">
                     <input
                       type="checkbox"
-                      checked={config.briefings.suppressOutlookReminders !== false}
+                      checked={config.briefings.suppressOutlookReminders === true}
                       onChange={(e) => setConfig({ ...config, briefings: { ...config.briefings, suppressOutlookReminders: e.target.checked }})}
                       className="rounded border-gray-500 bg-gray-600 text-lobster-500 focus:ring-lobster-500"
                     />
-                    <span className="text-sm text-gray-400">Auto-clear Outlook/Teams reminders (From-you one-liner emails + phone buzz)</span>
+                    <span className="text-sm text-gray-400">Also clear Outlook calendar reminders via Graph (turns off laptop pop-ups too — leave off if you want pop-ups)</span>
                   </label>
                   <p className="text-xs text-gray-500 -mt-1 pl-7">
-                    The From-yourself mails like <span className="text-gray-400">Reminder: BT … starts at 3:00 AM ET</span> are Outlook calendar reminders — not Chanakya. Click below to clear series masters + next 7 days now. Also set Outlook → Calendar → Default reminder → <span className="text-gray-400">None</span>, and check Power Automate for an &quot;email me before meetings&quot; flow.
-                  </p>
-                  <p className="text-xs text-amber-400/90 -mt-1 pl-7">
-                    Required: Azure app permission <span className="text-amber-300">Calendars.ReadWrite</span> + admin consent. Without it, suppress returns Access denied and Outlook keeps emailing/buzzing.
+                    Keep your Outlook default reminder as-is for laptop pop-ups. From-yourself one-liners like <span className="text-gray-400">Reminder: BT … starts at 3:00 AM ET</span> are usually a separate Power Automate / mobile email path — check <span className="text-gray-400">flow.microsoft.com</span> for an &quot;email me before meetings&quot; flow. Do not set Default reminder to None if you want laptop pop-ups.
                   </p>
                   <div className="flex items-center gap-3 flex-wrap pl-7">
                     <button
                       type="button"
-                      className="btn-primary text-sm py-2 px-4"
+                      className="btn-secondary text-sm py-2 px-4"
                       onClick={async () => {
                         try {
                           const res = await fetch('/api/meeting-prep/suppress-outlook-reminders', {
@@ -3045,7 +3042,7 @@ export const ConfigDashboard: React.FC = () => {
                             type: res.ok && data.success && !data.failed ? 'success' : 'error',
                             text: denied
                               ? `Access denied — grant Calendars.ReadWrite (+ admin consent) on the Azure app, then try again.${detail}`
-                              : ((data.message || data.error || 'Suppress failed.') + detail),
+                              : (`Cleared Graph reminders (this also disables laptop pop-ups for those meetings). ${data.message || ''}${detail}`),
                           });
                         } catch {
                           setMessage({ type: 'error', text: 'Could not reach backend to suppress Outlook reminders.' });
@@ -3053,7 +3050,7 @@ export const ConfigDashboard: React.FC = () => {
                         setTimeout(() => setMessage(null), 14000);
                       }}
                     >
-                      Stop Outlook Reminder emails now
+                      Clear Graph reminders once (kills pop-ups too)
                     </button>
                   </div>
                   <div>
