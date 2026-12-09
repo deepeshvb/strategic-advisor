@@ -1093,6 +1093,127 @@ export async function disableUserCalendarDefaultReminder(tenantId, clientId, cli
 }
 
 /**
+ * Diagnose From-yourself "Reminder: … at … ET" emails in Inbox + Sent Items.
+ * Returns header fingerprints so we can tell Exchange / Power Automate / SendGrid apart.
+ */
+export async function diagnoseSelfReminderEmails(tenantId, clientId, clientSecret, userPrincipalName, { hoursBack = 48, maxMessages = 25 } = {}) {
+  const result = { messages: [], error: null, userPrincipalName };
+  if (!userPrincipalName) {
+    result.error = 'userPrincipalName required';
+    return result;
+  }
+  try {
+    const token = await getAccessToken(tenantId, clientId, clientSecret);
+    if (!token) throw new Error('Failed to get access token');
+    const client = createGraphClient(token);
+    const userPath = `/users/${encodeURIComponent(userPrincipalName)}`;
+    const since = new Date(Date.now() - Math.max(1, hoursBack) * 60 * 60 * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z');
+    const select = 'id,subject,bodyPreview,from,toRecipients,receivedDateTime,sentDateTime,internetMessageId,internetMessageHeaders,conversationId,isDraft,webLink';
+    const folders = [
+      { name: 'inbox', path: 'mailFolders/inbox/messages' },
+      { name: 'sent', path: 'mailFolders/sentitems/messages' },
+    ];
+    const found = [];
+    for (const folder of folders) {
+      try {
+        // Search is more reliable than filter for subject contains; then post-filter.
+        const res = await client
+          .api(`${userPath}/${folder.path}`)
+          .header('Prefer', 'outlook.body-content-type="text"')
+          .select(select)
+          .top(Math.min(maxMessages, 50))
+          .orderby('receivedDateTime desc')
+          .get();
+        for (const m of res?.value || []) {
+          const subject = String(m.subject || '');
+          const preview = String(m.bodyPreview || '');
+          const looksLike =
+            /^Reminder:\s+.+\s+at\s+/i.test(subject)
+            || (/^Reminder:\s+/i.test(subject) && /starts at\s+/i.test(preview));
+          if (!looksLike) continue;
+          const received = m.receivedDateTime || m.sentDateTime;
+          if (received && new Date(received).getTime() < Date.now() - hoursBack * 60 * 60 * 1000) continue;
+          const headers = Array.isArray(m.internetMessageHeaders) ? m.internetMessageHeaders : [];
+          const headerMap = {};
+          for (const h of headers) {
+            const name = String(h.name || '').toLowerCase();
+            if (!name) continue;
+            if (
+              name === 'received'
+              || name.startsWith('x-ms-')
+              || name.startsWith('x-microsoft')
+              || name === 'x-mailer'
+              || name === 'user-agent'
+              || name === 'authentication-results'
+              || name === 'message-id'
+              || name === 'from'
+              || name === 'sender'
+              || name === 'reply-to'
+              || name.includes('automate')
+              || name.includes('sendgrid')
+              || name.includes('twilio')
+            ) {
+              const val = String(h.value || '').slice(0, 400);
+              if (!headerMap[name]) headerMap[name] = val;
+              else if (name === 'received' && !headerMap[`${name}_2`]) headerMap[`${name}_2`] = val;
+            }
+          }
+          const fromAddr = (m.from?.emailAddress?.address || '').toLowerCase();
+          const toAddrs = (m.toRecipients || []).map((t) => (t.emailAddress?.address || '').toLowerCase()).filter(Boolean);
+          const blob = `${JSON.stringify(headerMap)} ${preview} ${subject}`.toLowerCase();
+          let likelySource = 'unknown';
+          if (/sendgrid|x-sg-/i.test(blob)) likelySource = 'sendgrid_or_strategic_advisor';
+          else if (/powerautomate|power-automate|microsoft power automate|flow\.microsoft/i.test(blob)) likelySource = 'power_automate';
+          else if (/x-ms-exchange|outlook\.office|protection\.outlook/i.test(blob)) likelySource = 'microsoft_365_exchange';
+          else if (fromAddr && toAddrs.includes(fromAddr)) likelySource = 'self_mail_likely_outlook_or_automate';
+
+          found.push({
+            folder: folder.name,
+            subject,
+            bodyPreview: preview.slice(0, 280),
+            from: m.from?.emailAddress || null,
+            to: toAddrs,
+            receivedDateTime: m.receivedDateTime || null,
+            sentDateTime: m.sentDateTime || null,
+            internetMessageId: m.internetMessageId || null,
+            conversationId: m.conversationId || null,
+            webLink: m.webLink || null,
+            headers: headerMap,
+            likelySource,
+            sinceFilterApplied: since,
+          });
+        }
+      } catch (folderErr) {
+        found.push({
+          folder: folder.name,
+          error: folderErr?.message || String(folderErr),
+        });
+      }
+    }
+    // Prefer newest first
+    found.sort((a, b) => {
+      const ta = new Date(a.receivedDateTime || a.sentDateTime || 0).getTime();
+      const tb = new Date(b.receivedDateTime || b.sentDateTime || 0).getTime();
+      return tb - ta;
+    });
+    result.messages = found.slice(0, maxMessages);
+    result.summary = {
+      count: result.messages.filter((m) => !m.error).length,
+      bySource: result.messages.reduce((acc, m) => {
+        if (m.likelySource) acc[m.likelySource] = (acc[m.likelySource] || 0) + 1;
+        return acc;
+      }, {}),
+      hoursBack,
+    };
+    return result;
+  } catch (err) {
+    const normalized = normalizeAzureError(err);
+    result.error = normalized.error;
+    return result;
+  }
+}
+
+/**
  * Fetch series-master events (recurring meetings) so we can clear reminders at the source.
  */
 export async function fetchSeriesMasterEvents(tenantId, clientId, clientSecret, userPrincipalName, { maxEvents = 50, outlookTimezone = 'Eastern Standard Time' } = {}) {

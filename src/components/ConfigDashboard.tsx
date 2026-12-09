@@ -3023,6 +3023,37 @@ export const ConfigDashboard: React.FC = () => {
                   <div className="flex items-center gap-3 flex-wrap pl-7">
                     <button
                       type="button"
+                      className="btn-primary text-sm py-2 px-4"
+                      onClick={async () => {
+                        try {
+                          const res = await fetch('/api/meeting-prep/diagnose-self-reminders', {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ hoursBack: 48, maxMessages: 20 }),
+                          });
+                          const data = await res.json();
+                          const top = (data.messages || []).find((m: { error?: string }) => !m.error) as
+                            | { subject?: string; likelySource?: string; receivedDateTime?: string; folder?: string }
+                            | undefined;
+                          const sources = data.summary?.bySource
+                            ? Object.entries(data.summary.bySource).map(([k, v]) => `${k}=${v}`).join(', ')
+                            : '';
+                          setMessage({
+                            type: res.ok && data.success ? 'success' : 'error',
+                            text: res.ok && data.success
+                              ? `${data.message || 'Done.'}${top ? ` Latest: “${top.subject}” (${top.folder}, ${top.likelySource})` : ''}${sources ? ` Sources: ${sources}.` : ''}`
+                              : (data.error || data.message || 'Diagnose failed.'),
+                          });
+                        } catch {
+                          setMessage({ type: 'error', text: 'Could not reach backend to diagnose Reminder emails.' });
+                        }
+                        setTimeout(() => setMessage(null), 16000);
+                      }}
+                    >
+                      Diagnose From-you Reminder emails
+                    </button>
+                    <button
+                      type="button"
                       className="btn-secondary text-sm py-2 px-4"
                       onClick={async () => {
                         try {

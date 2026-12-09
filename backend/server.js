@@ -1,5 +1,5 @@
 /** Version marker - bump to verify new code is deployed */
-const BACKEND_VERSION = '2026-12-09-keep-outlook-popup-reminders';
+const BACKEND_VERSION = '2026-12-09-diagnose-self-reminder-emails';
 
 /** Effective cloud briefing Graph caps (safe to expose on /health — not secrets). */
 function getCloudBriefingCaps() {
@@ -4122,6 +4122,43 @@ app.post('/api/meeting-prep/suppress-outlook-reminders', express.json(), async (
 
 app.get('/api/meeting-prep/suppress-outlook-reminders/status', (req, res) => {
   res.json({ success: true, last: readOutlookSuppressResult(), version: BACKEND_VERSION });
+});
+
+/**
+ * Diagnose From-yourself "Reminder: … at … ET" one-liners (Inbox + Sent).
+ * Uses Graph message headers to distinguish Exchange vs Power Automate vs SendGrid.
+ */
+app.post('/api/meeting-prep/diagnose-self-reminders', express.json(), async (req, res) => {
+  try {
+    const companiesCfg = loadCompaniesConfig({ silent: true });
+    const creds = companiesCfg?.companies?.[0]?.channels?.teams || companiesCfg?.companies?.[0]?.channels?.calendar;
+    const userPrincipalName = creds?.userPrincipalName || companiesCfg?.companies?.[0]?.channels?.email?.adminEmail || getAdminEmail();
+    if (!creds?.tenantId || !creds?.azureAppId || !creds?.clientSecret || !userPrincipalName) {
+      return res.status(400).json({ success: false, error: 'Calendar/Teams Azure credentials or userPrincipalName not configured.' });
+    }
+    const { diagnoseSelfReminderEmails } = await import('./services/graph-service.js');
+    const result = await diagnoseSelfReminderEmails(
+      creds.tenantId,
+      creds.azureAppId,
+      creds.clientSecret,
+      userPrincipalName,
+      {
+        hoursBack: Math.min(168, Math.max(1, parseInt(req.body?.hoursBack, 10) || 48)),
+        maxMessages: Math.min(40, Math.max(5, parseInt(req.body?.maxMessages, 10) || 20)),
+      }
+    );
+    if (result.error) {
+      return res.status(500).json({ success: false, error: result.error, version: BACKEND_VERSION });
+    }
+    const top = (result.messages || []).find((m) => !m.error);
+    const msg = result.summary?.count
+      ? `Found ${result.summary.count} From-you Reminder mail(s). Top likely source: ${top?.likelySource || 'unknown'}.`
+      : 'No From-you Reminder one-liners found in the lookback window.';
+    res.json({ success: true, message: msg, version: BACKEND_VERSION, ...result });
+  } catch (e) {
+    console.error('diagnose-self-reminders failed:', e.message);
+    res.status(500).json({ success: false, error: e.message });
+  }
 });
 
 // ----- Chanakya: Weekly review — full-tenant past week + next-week prep; email + WhatsApp -----
