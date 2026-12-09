@@ -1,5 +1,5 @@
 /** Version marker - bump to verify new code is deployed */
-const BACKEND_VERSION = '2026-12-09-stop-thin-online-reminders-inbox-rule';
+const BACKEND_VERSION = '2026-12-09-henry-not-meeting-reminder-calls';
 
 /** Effective cloud briefing Graph caps (safe to expose on /health — not secrets). */
 function getCloudBriefingCaps() {
@@ -5609,6 +5609,32 @@ app.get('/health', (req, res) => {
         return [];
       }
     })(),
+    /**
+     * Attribution helper: From-you "Reminder: Weekly Leads Connect at 1:00 PM ET" mail
+     * is Outlook/Exchange (or Power Automate), not Henry. Henry Twilio voice for those
+     * scripts is hard-blocked; empty recentVoiceCalls means no agent phone call was placed.
+     */
+    meetingReminderAttribution: (() => {
+      const c = loadConfig();
+      const purge = readThinSelfReminderPurgeResult() || {};
+      const latest = Array.isArray(purge.matches) && purge.matches[0] ? purge.matches[0] : null;
+      return {
+        henryReminderCallsEnabled: c?.travelAgent?.reminderCallsEnabled === true,
+        meetingTwilioAlertsEnabled: c?.briefings?.meetingTwilioAlertsEnabled === true,
+        reminderVoiceHardBlocked: true,
+        note: 'Thin From-you Reminder: … at … ET emails are not Henry. Henry subjects look like "Henry reminder — …". Phone buzzes without hearing "Strategic AI Advisor" / "This is Henry" are Outlook/mail notifications.',
+        latestThinSelfReminder: latest
+          ? {
+              subject: latest.subject || null,
+              receivedDateTime: latest.receivedDateTime || null,
+              from: latest.from || null,
+              bodyPreview: latest.bodyPreview || null,
+            }
+          : null,
+        purgePermissionHint: purge.permissionHint || null,
+        purgeFailed: Number(purge.failed) || 0,
+      };
+    })(),
     chiefOfStaff: (() => {
       try {
         const state = chiefOfStaff.loadState();
@@ -5913,12 +5939,20 @@ function looksLikeMeetingReminderCall(message, options = {}) {
   return false;
 }
 
+function appendVoiceCallLog(entry) {
+  try {
+    const logPath = path.join(DATA_DIR || __dirname, 'voice-call-log.jsonl');
+    fs.appendFileSync(logPath, `${JSON.stringify({ at: new Date().toISOString(), ...entry })}\n`, 'utf8');
+  } catch (_) {}
+}
+
 async function makeVoiceCall(message, toNumber = null, options = {}) {
   if (!twilioClient) throw new Error('Twilio not configured');
 
   const cfg = loadConfig();
-  // Hard kill: meeting/appointment reminder calls never place — even if marked urgent.
-  if (!meetingTwilioAlertsAllowed(cfg) && looksLikeMeetingReminderCall(message, options)) {
+  // Absolute hard kill: Reminder:/meeting/appointment voice never places — even if the
+  // meeting Twilio alerts master switch is re-enabled (WhatsApp prep can still use that switch).
+  if (looksLikeMeetingReminderCall(message, options)) {
     if (!options.skipEmailFallback) {
       try {
         await sendVoiceCallReminderEmail({
@@ -5927,14 +5961,20 @@ async function makeVoiceCall(message, toNumber = null, options = {}) {
           talkingPoints: options.talkingPoints,
           details: options.emailDetails,
           agent: options.agent,
-          reason: 'Meeting/appointment Twilio voice alerts are disabled (Config → Meeting prep).',
+          reason: 'Reminder/meeting Twilio voice is hard-blocked. Email only. Thin From-you "Reminder: … at … ET" mail is Outlook, not Henry.',
         });
       } catch (e) {
         console.warn('Meeting-reminder email fallback failed:', e.message);
       }
     }
-    console.warn('🔕 Meeting Twilio voice blocked (kill switch):', String(message || '').slice(0, 120));
-    const err = new Error('Meeting/appointment voice alerts are disabled to stop Twilio spend. Email only.');
+    appendVoiceCallLog({
+      blocked: true,
+      reason: 'REMINDER_VOICE_HARD_BLOCK',
+      agent: options.agent || null,
+      preview: String(message || '').slice(0, 160),
+    });
+    console.warn('🔕 Reminder/meeting Twilio voice hard-blocked:', String(message || '').slice(0, 120));
+    const err = new Error('Reminder/meeting voice alerts are hard-blocked. Email only. Outlook From-you Reminder emails are not Henry calls.');
     err.code = 'MEETING_TWILIO_DISABLED';
     throw err;
   }
@@ -5992,18 +6032,15 @@ async function makeVoiceCall(message, toNumber = null, options = {}) {
   });
 
   console.log(`✅ Voice call initiated to ${to}: sid=${call.sid} status=${call.status}`);
-  try {
-    const logPath = path.join(DATA_DIR || __dirname, 'voice-call-log.jsonl');
-    fs.appendFileSync(logPath, `${JSON.stringify({
-      at: new Date().toISOString(),
-      to,
-      sid: call.sid,
-      agent: opts.agent || null,
-      urgent: !!opts.urgent,
-      userInitiated: !!opts.userInitiated,
-      preview: String(message || '').slice(0, 160),
-    })}\n`, 'utf8');
-  } catch (_) {}
+  appendVoiceCallLog({
+    blocked: false,
+    to,
+    sid: call.sid,
+    agent: opts.agent || null,
+    urgent: !!opts.urgent,
+    userInitiated: !!opts.userInitiated,
+    preview: String(message || '').slice(0, 160),
+  });
   return call;
 }
 
@@ -7363,6 +7400,36 @@ function ensureBlockThinReminderVoiceCalls() {
   }
 }
 
+/**
+ * v2: Re-assert Henry reminder calls off and document absolute Reminder: voice hard-block.
+ * Phone buzzes for "Reminder: Weekly Leads Connect at 1:00 PM ET" are Outlook self-mail
+ * notifications (purge needs Mail.ReadWrite) — not Henry Twilio voice.
+ */
+function ensureHenryReminderCallsStayOffV2() {
+  try {
+    const cfg = loadConfig() || {};
+    if (Number(cfg.henryReminderCallsStayOffVersion) >= 2) return;
+    cfg.briefings = {
+      ...(cfg.briefings || {}),
+      meetingTwilioAlertsEnabled: false,
+      meetingPrepWhatsAppEnabled: false,
+      suppressOutlookReminders: false,
+      purgeThinSelfReminderEmails: cfg?.briefings?.purgeThinSelfReminderEmails !== false,
+    };
+    cfg.travelAgent = {
+      ...(cfg.travelAgent || {}),
+      reminderCallsEnabled: false,
+      reminderEmailsEnabled: cfg?.travelAgent?.reminderEmailsEnabled !== false,
+    };
+    cfg.henryReminderCallsStayOffVersion = 2;
+    cfg.blockThinReminderVoiceCallsVersion = Math.max(1, Number(cfg.blockThinReminderVoiceCallsVersion) || 0);
+    fs.writeFileSync(CONFIG_PATH, JSON.stringify(cfg, null, 2), 'utf8');
+    console.log('🔕 Henry reminder calls stay off v2: Reminder: voice hard-blocked; Outlook From-you Reminder mail ≠ Henry');
+  } catch (e) {
+    console.warn('Henry reminder calls stay-off v2 failed:', e.message);
+  }
+}
+
 /** True when meeting-related Twilio voice/WhatsApp should stay off (default after kill migration). */
 function meetingTwilioAlertsAllowed(cfg = null) {
   const c = cfg || loadConfig();
@@ -7483,7 +7550,8 @@ app.get('/api/config', (req, res) => {
       monitoringEnabled: cfg?.travelAgent?.monitoringEnabled ?? false,
       alertCadenceMinutes: cfg?.travelAgent?.alertCadenceMinutes ?? 10,
       monitoringCities: cfg?.travelAgent?.monitoringCities ?? '',
-      reminderCallsEnabled: cfg?.travelAgent?.reminderCallsEnabled === true,
+      // Always false in API responses — Reminder:/meeting voice is hard-blocked.
+      reminderCallsEnabled: false,
       reminderEmailsEnabled: cfg?.travelAgent?.reminderEmailsEnabled !== false,
       preferredClassOfTravel: cfg?.travelAgent?.preferredClassOfTravel ?? '',
       preferredAirlines: cfg?.travelAgent?.preferredAirlines ?? '',
@@ -7752,6 +7820,10 @@ app.post('/api/config', express.json(), (req, res) => {
     }
     if (incoming.llm) {
       incoming.llm.cloudModel = resolveCloudModel(incoming.llm.cloudModel);
+    }
+    // Henry/calendar Reminder: voice stays hard-blocked — never re-enable via Config save.
+    if (incoming.travelAgent && typeof incoming.travelAgent === 'object') {
+      incoming.travelAgent.reminderCallsEnabled = false;
     }
     if (incoming.starkNavigator) {
       const prevStark = cfg?.starkNavigator || {};
@@ -11910,33 +11982,24 @@ function startMonitoring(boundPort) {
     console.log(`🍽 Henry: hard-to-get restaurant alerts enabled for ${hardToGetCount} restaurant(s); will alert at configured day/time ET.`);
   }
 
-  // Henry reminders: email with talking points. Live calls off by default (Twilio spend kill).
-  // Appointments never call when meeting Twilio alerts are disabled.
+  // Henry reminders: email with talking points. Live Reminder:/meeting voice is hard-blocked.
+  // Calendar "Reminder: Weekly Leads Connect at 1:00 PM ET" self-mail is Outlook, not Henry.
   cron.schedule('*/15 * * * *', async () => {
-    const c = loadConfig();
-    const emailsOn = c?.travelAgent?.reminderEmailsEnabled !== false;
-    const twilioMeetingOk = meetingTwilioAlertsAllowed(c);
-    const callsOn = c?.travelAgent?.reminderCallsEnabled === true && twilioMeetingOk;
-    if (!(emailsOn || callsOn)) return;
-    if (!(getAdminEmail() || twilioClient)) return;
+    const emailsOn = loadConfig()?.travelAgent?.reminderEmailsEnabled !== false;
+    if (!emailsOn) return;
+    if (!getAdminEmail()) return;
     try {
       const items = readHenryItems();
       const now = new Date();
       const in30 = new Date(now.getTime() + 30 * 60 * 1000);
-      // Include reminders that came due overnight outside the voice window (up to 12h overdue).
+      // Include reminders that came due overnight (up to 12h overdue).
       const overdueFloor = new Date(now.getTime() - 12 * 60 * 60 * 1000);
-      // Urgent items emailed overnight/weekend may wait until Mon 7am — keep them eligible longer.
-      const urgentDeferFloor = new Date(now.getTime() - 72 * 60 * 60 * 1000);
-      const inCallWindow = isWithinVoiceCallWindow(c);
       let changed = false;
       for (const item of items) {
         if (item.reminderNotified) continue;
         const at = new Date(item.reminderAt || item.at);
-        const urgent = item.urgent === true || item.priority === 'urgent' || item.priority === 'critical';
-        const floor = (urgent && item.reminderEmailed) ? urgentDeferFloor : overdueFloor;
-        if (at <= in30 && at >= floor) {
+        if (at <= in30 && at >= overdueFloor) {
           const typeLabel = item.type === 'travel' ? 'Trip' : item.type === 'restaurant' ? 'Restaurant reservation' : 'Appointment';
-          const isAppointment = item.type === 'appointment' || !item.type;
           const whenStr = at.toLocaleString('en-US', { timeZone: VOICE_CALL_TZ, weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
           const msg = `Reminder: ${typeLabel} — ${item.title}. ${item.destination ? `Destination: ${item.destination}. ` : ''}Coming up soon (${whenStr} ET).`;
           const talkingPoints = [
@@ -11946,8 +12009,8 @@ function startMonitoring(boundPort) {
             item.notes ? `Review notes: ${String(item.notes).slice(0, 200)}` : 'Note anything you want to ask or raise when this comes up.',
           ];
 
-          // Email once with talking points (default path for all reminders).
-          if (emailsOn && !item.reminderEmailed) {
+          // Email only — no phone calls. Calendar From-you "Reminder: … at … ET" is Outlook, not Henry.
+          if (!item.reminderEmailed) {
             try {
               const result = await sendVoiceCallReminderEmail({
                 subject: `Henry reminder — ${typeLabel}: ${item.title}`,
@@ -11959,12 +12022,10 @@ function startMonitoring(boundPort) {
                   item.destination ? `Destination: ${item.destination}` : null,
                   `When: ${whenStr} ET`,
                   item.notes ? `Notes: ${item.notes}` : null,
-                  urgent ? 'Marked: URGENT' : 'Marked: normal (email reminder; no call)',
+                  'Marked: email reminder; no call',
                 ].filter(Boolean).join('\n'),
                 agent: 'henry',
-                reason: callsOn
-                  ? 'Urgent reminder — live call attempted only inside weekdays 7am–9pm ET.'
-                  : 'Reminder calls disabled — email only (stops Twilio spend on meeting/appointment pings).',
+                reason: 'Henry reminder phone calls are off — email only. Calendar From-you "Reminder: … at … ET" mail is Outlook, not Henry.',
               });
               if (result?.sent) {
                 item.reminderEmailed = true;
@@ -11976,45 +12037,7 @@ function startMonitoring(boundPort) {
             }
           }
 
-          // Live call only when explicitly re-enabled AND not an appointment under the kill switch.
-          let called = false;
-          const allowCall = urgent && callsOn && !isAppointment && inCallWindow
-            && twilioClient && (c?.ceo?.phoneNumber || process.env.CEO_PHONE_NUMBER);
-          if (allowCall) {
-            try {
-              await makeVoiceCall(msg, null, {
-                agent: 'henry',
-                urgent: true,
-                skipEmailFallback: true,
-                talkingPoints,
-                itemType: item.type,
-                kind: 'reminder',
-              });
-              called = true;
-              console.log('📞 Henry URGENT reminder call sent for', item.type, item.title);
-            } catch (callErr) {
-              if (callErr?.code === 'QUIET_HOURS' || callErr?.code === 'VOICE_POLICY' || callErr?.code === 'NOT_URGENT' || callErr?.code === 'MEETING_TWILIO_DISABLED') {
-                console.warn('🔕 Henry urgent reminder deferred/blocked:', item.title, callErr.code);
-              } else {
-                throw callErr;
-              }
-            }
-          } else if (urgent && callsOn && isAppointment) {
-            console.log('🔕 Henry appointment call skipped (meeting Twilio alerts off):', item.title);
-          } else if (urgent && callsOn && !inCallWindow) {
-            console.log('🔕 Henry urgent reminder waiting for weekday 7am–9pm ET window:', item.title);
-          }
-
-          // Non-urgent: email completes the reminder. Urgent: complete after call, or after email when calls/appointments blocked.
-          if (!urgent) {
-            if (item.reminderEmailed || !emailsOn) {
-              item.reminderNotified = true;
-              changed = true;
-            }
-          } else if (called || !callsOn || isAppointment) {
-            item.reminderNotified = true;
-            changed = true;
-          } else if (item.reminderEmailed && !callsOn) {
+          if (item.reminderEmailed) {
             item.reminderNotified = true;
             changed = true;
           }
@@ -12160,6 +12183,7 @@ function startServer() {
   ensureKeepOutlookPopupReminders();
   ensurePurgeThinSelfReminderEmails();
   ensureBlockThinReminderVoiceCalls();
+  ensureHenryReminderCallsStayOffV2();
   if (IS_CLOUD && !DASHBOARD_ACCESS_TOKEN) {
     console.warn('🔐 SECURITY: DASHBOARD_ACCESS_TOKEN is not set — Config API/UI are open to the internet. Set a long random token on Render and unlock the Vercel UI.');
   } else if (DASHBOARD_ACCESS_TOKEN) {

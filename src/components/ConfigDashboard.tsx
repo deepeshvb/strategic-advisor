@@ -3020,7 +3020,7 @@ export const ConfigDashboard: React.FC = () => {
                     <span className="text-sm text-gray-400">Auto-delete From-you one-liner Reminder emails (keeps laptop Outlook pop-ups)</span>
                   </label>
                   <p className="text-xs text-gray-500 -mt-1 pl-7">
-                    Stops From-yourself online one-liners like <span className="text-gray-400">Reminder: Weekly Leads Connect at 1:00 PM ET</span> without killing laptop Outlook pop-ups. Purges Inbox/Sent every minute (<span className="text-gray-400">Mail.ReadWrite</span>) and installs an Exchange inbox rule on arrival (<span className="text-gray-400">MailboxSettings.ReadWrite</span>). Agent Twilio voice for any <span className="text-gray-400">Reminder:</span> script stays blocked. If the phone still rings without hearing &quot;Strategic AI Advisor&quot;, silence calendar notifications in iPhone Settings → Outlook (laptop pop-ups can stay on). Also check <span className="text-gray-400">flow.microsoft.com</span> for an &quot;email me before meetings&quot; flow.
+                    Stops From-yourself online one-liners like <span className="text-gray-400">Reminder: Weekly Leads Connect at 1:00 PM ET</span> without killing laptop Outlook pop-ups. Purges Inbox/Sent every minute (<span className="text-gray-400">Mail.ReadWrite</span>) and installs an Exchange inbox rule on arrival (<span className="text-gray-400">MailboxSettings.ReadWrite</span>). These are <span className="text-gray-400">not Henry</span> — agent Twilio voice for any <span className="text-gray-400">Reminder:</span> script is hard-blocked. If the phone still rings without hearing &quot;Strategic AI Advisor&quot; / &quot;This is Henry&quot;, silence Outlook/mail notifications on the phone (laptop pop-ups can stay). Also check <span className="text-gray-400">flow.microsoft.com</span> for an &quot;email me before meetings&quot; flow.
                   </p>
                   <div className="flex items-center gap-3 flex-wrap pl-7">
                     <button
@@ -3955,6 +3955,14 @@ export const ConfigDashboard: React.FC = () => {
                   />
                   <p className="text-xs text-gray-500 mt-1">Henry will recommend these when suggesting where to book restaurants.</p>
                 </div>
+                <div className="rounded border border-amber-700/50 bg-amber-950/30 px-3 py-2 text-xs text-amber-100/90 space-y-1">
+                  <p>
+                    These Henry flags are only for Henry travel / restaurant / saved appointment items (email subject starts with <span className="text-amber-50">Henry reminder —</span>).
+                  </p>
+                  <p>
+                    Calendar one-liners like <span className="text-amber-50">Reminder: Weekly Leads Connect at 1:00 PM ET</span> are From-you Outlook/Exchange mail — not Henry. They still arrive when Azure lacks <span className="text-amber-50">Mail.ReadWrite</span>. Phone buzzes without hearing &quot;This is Henry&quot; / &quot;Strategic AI Advisor&quot; are Outlook or mail notifications (silence those on the phone; keep laptop pop-ups if you want). Fix under Config → Meeting prep (purge / inbox rule).
+                  </p>
+                </div>
                 <div className="flex items-center gap-3">
                   <input
                     type="checkbox"
@@ -3966,21 +3974,18 @@ export const ConfigDashboard: React.FC = () => {
                     })}
                     className="rounded border-gray-500 bg-gray-600 text-lobster-500 focus:ring-lobster-500"
                   />
-                  <label htmlFor="reminderEmailsEnabled" className="text-sm font-medium">Reminder emails (details + talking points before travel, restaurant, or appointment)</label>
+                  <label htmlFor="reminderEmailsEnabled" className="text-sm font-medium">Henry reminder emails (travel / restaurant / saved appointments only — not Outlook calendar Reminder: mail)</label>
                 </div>
                 <div className="flex items-center gap-3">
                   <input
                     type="checkbox"
                     id="reminderCallsEnabled"
-                    checked={config.travelAgent?.reminderCallsEnabled === true && config.briefings?.meetingTwilioAlertsEnabled === true}
-                    disabled={config.briefings?.meetingTwilioAlertsEnabled !== true}
-                    onChange={(e) => setConfig({
-                      ...config,
-                      travelAgent: { ...(config.travelAgent || { enabled: false, currency: 'USD', stripePublishableKey: '', preferredBookingSites: '', preferredReservationPlatforms: 'OpenTable, Resy, Tock', monitoringEnabled: false, alertCadenceMinutes: 10, monitoringCities: '', reminderCallsEnabled: false, reminderEmailsEnabled: true }), reminderCallsEnabled: e.target.checked },
-                    })}
+                    checked={false}
+                    disabled
+                    onChange={() => {}}
                     className="rounded border-gray-500 bg-gray-600 text-lobster-500 focus:ring-lobster-500 disabled:opacity-40"
                   />
-                  <label htmlFor="reminderCallsEnabled" className="text-sm font-medium">Henry reminder phone calls (off by default — needs meeting Twilio alerts on; appointments stay email-only)</label>
+                  <label htmlFor="reminderCallsEnabled" className="text-sm font-medium text-gray-400">Henry reminder phone calls — permanently off (Reminder:/meeting voice hard-blocked; use &quot;Call me with this plan&quot; only when you ask)</label>
                 </div>
                 <div className="flex items-center gap-3">
                   <input
