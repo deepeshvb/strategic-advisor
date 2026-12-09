@@ -3018,7 +3018,10 @@ export const ConfigDashboard: React.FC = () => {
                     <span className="text-sm text-gray-400">Auto-clear Outlook/Teams reminders (From-you one-liner emails + phone buzz)</span>
                   </label>
                   <p className="text-xs text-gray-500 -mt-1 pl-7">
-                    The From-yourself mails like <span className="text-gray-400">Reminder: BT … starts at 3:00 AM ET</span> are Outlook calendar reminders — not Chanakya. Click below to clear series masters + next 7 days now. Also set Outlook → Calendar → Default reminder → <span className="text-gray-400">None</span>, and check Power Automate for an &quot;email me before meetings&quot; flow. Azure app needs <span className="text-gray-400">Calendars.ReadWrite</span>.
+                    The From-yourself mails like <span className="text-gray-400">Reminder: BT … starts at 3:00 AM ET</span> are Outlook calendar reminders — not Chanakya. Click below to clear series masters + next 7 days now. Also set Outlook → Calendar → Default reminder → <span className="text-gray-400">None</span>, and check Power Automate for an &quot;email me before meetings&quot; flow.
+                  </p>
+                  <p className="text-xs text-amber-400/90 -mt-1 pl-7">
+                    Required: Azure app permission <span className="text-amber-300">Calendars.ReadWrite</span> + admin consent. Without it, suppress returns Access denied and Outlook keeps emailing/buzzing.
                   </p>
                   <div className="flex items-center gap-3 flex-wrap pl-7">
                     <button
@@ -3032,17 +3035,22 @@ export const ConfigDashboard: React.FC = () => {
                             body: JSON.stringify({ nextHours: 168, maxEvents: 100 }),
                           });
                           const data = await res.json();
+                          const denied = /access is denied|calendars\.readwrite|permission/i.test(
+                            `${data.message || ''} ${data.permissionHint || ''} ${(data.errors || []).join(' ')} ${data.calendarDefault?.error || ''}`
+                          );
                           const detail = data.permissionHint
                             ? ` ${data.permissionHint}`
                             : (data.errors?.length ? ` Errors: ${data.errors.slice(0, 2).join('; ')}` : '');
                           setMessage({
                             type: res.ok && data.success && !data.failed ? 'success' : 'error',
-                            text: (data.message || data.error || 'Suppress failed.') + detail,
+                            text: denied
+                              ? `Access denied — grant Calendars.ReadWrite (+ admin consent) on the Azure app, then try again.${detail}`
+                              : ((data.message || data.error || 'Suppress failed.') + detail),
                           });
                         } catch {
                           setMessage({ type: 'error', text: 'Could not reach backend to suppress Outlook reminders.' });
                         }
-                        setTimeout(() => setMessage(null), 12000);
+                        setTimeout(() => setMessage(null), 14000);
                       }}
                     >
                       Stop Outlook Reminder emails now
