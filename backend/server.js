@@ -1,5 +1,5 @@
 /** Version marker - bump to verify new code is deployed */
-const BACKEND_VERSION = '2026-12-08-kill-meeting-twilio-alerts';
+const BACKEND_VERSION = '2026-12-09-force-outlook-reminder-off';
 
 /** Effective cloud briefing Graph caps (safe to expose on /health — not secrets). */
 function getCloudBriefingCaps() {
@@ -3948,14 +3948,40 @@ app.post('/api/meeting-prep', express.json(), async (req, res) => {
   }
 });
 
+function outlookSuppressResultPath() {
+  return path.join(DATA_DIR || __dirname, 'last-outlook-suppress.json');
+}
+
+function writeOutlookSuppressResult(result) {
+  try {
+    fs.writeFileSync(outlookSuppressResultPath(), JSON.stringify({
+      at: new Date().toISOString(),
+      version: BACKEND_VERSION,
+      ...result,
+    }, null, 2), 'utf8');
+  } catch (e) {
+    console.warn('Could not write last-outlook-suppress.json:', e.message);
+  }
+}
+
+function readOutlookSuppressResult() {
+  try {
+    const p = outlookSuppressResultPath();
+    if (!fs.existsSync(p)) return null;
+    return JSON.parse(fs.readFileSync(p, 'utf8'));
+  } catch (_) {
+    return null;
+  }
+}
+
 /**
- * Turn off Outlook/Teams popup reminders on upcoming calendar events.
- * Stops device "reminder" noise; Chanakya full prep remains the briefing channel.
+ * Turn off Outlook/Teams reminders on upcoming events + series masters + calendar default.
+ * Stops From-yourself "Reminder: … starts at … ET" emails and phone buzzes.
  * Needs Azure Calendars.ReadWrite.
  */
 async function suppressOutlookRemindersUpcoming(opts = {}) {
-  const nextHours = Math.min(168, Math.max(1, parseInt(opts.nextHours, 10) || 168));
-  const maxEvents = Math.min(120, Math.max(1, parseInt(opts.maxEvents, 10) || 80));
+  const nextHours = Math.min(336, Math.max(1, parseInt(opts.nextHours, 10) || 168));
+  const maxEvents = Math.min(150, Math.max(1, parseInt(opts.maxEvents, 10) || 100));
   const companiesCfg = loadCompaniesConfig({ silent: true });
   const creds = companiesCfg?.companies?.[0]?.channels?.teams || companiesCfg?.companies?.[0]?.channels?.calendar;
   const userPrincipalName = creds?.userPrincipalName || companiesCfg?.companies?.[0]?.channels?.email?.adminEmail || getAdminEmail();
@@ -3964,7 +3990,52 @@ async function suppressOutlookRemindersUpcoming(opts = {}) {
   }
   const cfg = loadConfig();
   const outlookTimezone = cfg?.briefings?.meetingPrepTimezone || process.env.MEETING_PREP_TIMEZONE || 'Eastern Standard Time';
-  const { fetchUpcomingCalendarEvents, disableCalendarEventReminder } = await import('./services/graph-service.js');
+  const {
+    fetchUpcomingCalendarEvents,
+    disableCalendarEventReminder,
+    disableUserCalendarDefaultReminder,
+    fetchSeriesMasterEvents,
+  } = await import('./services/graph-service.js');
+
+  // 1) Zero mailbox default so new invites stop inheriting 15/30-min email/popup reminders.
+  const defaultResult = await disableUserCalendarDefaultReminder(
+    creds.tenantId,
+    creds.azureAppId,
+    creds.clientSecret,
+    userPrincipalName
+  );
+
+  // 2) Clear every series master (recurring huddles regenerate From-you Reminder emails from these).
+  const masters = await fetchSeriesMasterEvents(
+    creds.tenantId,
+    creds.azureAppId,
+    creds.clientSecret,
+    userPrincipalName,
+    { maxEvents: 80, outlookTimezone }
+  );
+  let mastersOk = 0;
+  let mastersFailed = 0;
+  const errors = [];
+  const seenIds = new Set();
+  for (const ev of masters.events || []) {
+    if (!ev?.id || seenIds.has(ev.id)) continue;
+    seenIds.add(ev.id);
+    const r = await disableCalendarEventReminder(
+      creds.tenantId,
+      creds.azureAppId,
+      creds.clientSecret,
+      userPrincipalName,
+      ev.id
+    );
+    if (r?.ok) mastersOk += 1;
+    else {
+      mastersFailed += 1;
+      if (r?.error && errors.length < 8) errors.push(`master:${ev.subject || ev.id}: ${r.error}`);
+    }
+  }
+  if (masters.error && errors.length < 8) errors.push(`seriesMasterFetch: ${masters.error}`);
+
+  // 3) Clear upcoming occurrences/exceptions in the window (always re-patch — don't trust isReminderOn).
   const { events, error: fetchError } = await fetchUpcomingCalendarEvents(
     creds.tenantId,
     creds.azureAppId,
@@ -3977,17 +4048,14 @@ async function suppressOutlookRemindersUpcoming(opts = {}) {
   let ok = 0;
   let failed = 0;
   let skipped = 0;
-  const errors = [];
-  const seenMasters = new Set();
   for (const ev of list) {
     if (!ev?.id) continue;
-    // Already off — still clear series master once if present.
-    if (ev.isReminderOn === false && !ev.seriesMasterId) {
+    if (seenIds.has(ev.id)) {
       skipped += 1;
       continue;
     }
     const masterId = ev.seriesMasterId || null;
-    if (masterId && seenMasters.has(masterId) && ev.isReminderOn === false) {
+    if (masterId && seenIds.has(masterId) && ev.isReminderOn === false) {
       skipped += 1;
       continue;
     }
@@ -3997,17 +4065,37 @@ async function suppressOutlookRemindersUpcoming(opts = {}) {
       creds.clientSecret,
       userPrincipalName,
       ev.id,
-      { seriesMasterId: masterId }
+      { seriesMasterId: masterId && !seenIds.has(masterId) ? masterId : null }
     );
-    if (masterId) seenMasters.add(masterId);
+    seenIds.add(ev.id);
+    if (masterId) seenIds.add(masterId);
     if (r?.ok) ok += 1;
     else {
       failed += 1;
-      if (r?.error && errors.length < 5) errors.push(`${ev.subject || ev.id}: ${r.error}`);
+      if (r?.error && errors.length < 8) errors.push(`${ev.subject || ev.id}: ${r.error}`);
     }
   }
-  console.log(`🔕 Outlook reminders suppressed: ${ok} ok, ${failed} failed, ${skipped} already-off (next ${nextHours}h, ${list.length} events)`);
-  return { ok, failed, skipped, scanned: list.length, nextHours, errors };
+
+  const result = {
+    ok: ok + mastersOk,
+    failed: failed + mastersFailed,
+    skipped,
+    scanned: list.length,
+    seriesMasters: { ok: mastersOk, failed: mastersFailed, scanned: (masters.events || []).length, fetchError: masters.error || null },
+    calendarDefault: defaultResult,
+    nextHours,
+    errors,
+    userPrincipalName,
+    permissionHint: (failed + mastersFailed) > 0 || defaultResult?.ok === false
+      ? 'Azure app likely needs Calendars.ReadWrite (not just Calendars.Read). Grant admin consent, then re-run Disable Outlook reminders.'
+      : null,
+  };
+  writeOutlookSuppressResult(result);
+  console.log(
+    `🔕 Outlook reminders suppressed: events ${ok} ok/${failed} fail, masters ${mastersOk}/${mastersFailed}, ` +
+    `default=${defaultResult?.ok ? 'ok' : defaultResult?.error || 'fail'} (next ${nextHours}h, ${list.length} events)`
+  );
+  return result;
 }
 
 app.post('/api/meeting-prep/suppress-outlook-reminders', express.json(), async (req, res) => {
@@ -4016,14 +4104,24 @@ app.post('/api/meeting-prep/suppress-outlook-reminders', express.json(), async (
       nextHours: req.body?.nextHours,
       maxEvents: req.body?.maxEvents,
     });
+    const mastersBit = result.seriesMasters
+      ? ` Series masters: ${result.seriesMasters.ok} cleared.`
+      : '';
+    const defaultBit = result.calendarDefault?.ok
+      ? ' Calendar default reminder set to 0.'
+      : (result.calendarDefault?.error ? ` Calendar default failed: ${result.calendarDefault.error}.` : '');
     const msg = result.failed
-      ? `Disabled reminders on ${result.ok}/${result.scanned} upcoming meetings. ${result.failed} failed (need Calendars.ReadWrite?).`
-      : `Disabled Outlook/Teams reminders on ${result.ok} upcoming meeting(s).`;
+      ? `Disabled reminders on ${result.ok} items; ${result.failed} failed.${mastersBit}${defaultBit} ${result.permissionHint || 'Need Calendars.ReadWrite?'}`
+      : `Disabled Outlook/Teams reminders on ${result.ok} meeting(s).${mastersBit}${defaultBit}`;
     res.json({ success: true, message: msg, ...result });
   } catch (e) {
     console.error('suppress-outlook-reminders failed:', e.message);
     res.status(500).json({ success: false, error: e.message });
   }
+});
+
+app.get('/api/meeting-prep/suppress-outlook-reminders/status', (req, res) => {
+  res.json({ success: true, last: readOutlookSuppressResult(), version: BACKEND_VERSION });
 });
 
 // ----- Chanakya: Weekly review — full-tenant past week + next-week prep; email + WhatsApp -----
@@ -5214,6 +5312,15 @@ app.get('/health', (req, res) => {
       /** True if Alpha Vantage key is present (env or Config → StarkNavigator). Never exposes the key. */
       alphaVantage: !!getStarkStockApiKey(),
     },
+    outlookReminderSuppress: (() => {
+      const last = readOutlookSuppressResult();
+      const c = loadConfig();
+      return {
+        enabled: c?.briefings?.suppressOutlookReminders !== false,
+        meetingTwilioAlertsEnabled: c?.briefings?.meetingTwilioAlertsEnabled === true,
+        last,
+      };
+    })(),
     chiefOfStaff: (() => {
       try {
         const state = chiefOfStaff.loadState();
@@ -5390,6 +5497,26 @@ function isWithinVoiceCallWindow(cfg = null) {
   const { hhmm: now } = getHhMmInTimeZone(timeZone);
   // Inclusive window e.g. 07:00–21:00 → allow through 21:00.
   return now >= start && now <= end;
+}
+
+/**
+ * True when a meeting's start falls in weekday 7am–9pm ET (useful hours).
+ * Overnight / weekend huddles still get Outlook suppress, but no Chanakya prep email.
+ */
+function isMeetingStartInUsefulHours(startMs, cfg = null) {
+  if (!Number.isFinite(startMs)) return false;
+  const c = cfg || loadConfig();
+  const { start, end, weekdaysOnly, timeZone } = getVoiceCallWindow(c);
+  const d = new Date(startMs);
+  const short = d.toLocaleString('en-US', { timeZone, weekday: 'short' });
+  if (weekdaysOnly && (short === 'Sat' || short === 'Sun')) return false;
+  const s = d.toLocaleString('en-US', { timeZone, hour12: false, hour: '2-digit', minute: '2-digit' });
+  const [hRaw, mRaw] = String(s).split(':');
+  let hour = parseInt(hRaw, 10);
+  const minute = parseInt(mRaw, 10) || 0;
+  if (!Number.isFinite(hour) || hour === 24) hour = 0;
+  const hhmm = `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`;
+  return hhmm >= start && hhmm <= end;
 }
 
 /** @deprecated Use !isWithinVoiceCallWindow — kept for status/compat. */
@@ -11258,6 +11385,12 @@ function startMonitoring(boundPort) {
         let sentKeys = readMeetingPrepSent();
         const seen = new Set();
         for (const ev of inWindow) {
+          const startMs = parseMeetingStartUtcMs(ev.start, outlookTimezone);
+          // Skip overnight/weekend huddles — no value, and they collide with Outlook Reminder spam.
+          if (!isMeetingStartInUsefulHours(startMs, c)) {
+            console.log('🔕 Meeting prep skipped (outside weekday 7am–9pm ET):', ev.subject);
+            continue;
+          }
           const key = meetingPrepSentKey(ev, outlookTimezone);
           const logicalKey = meetingPrepLogicalKey(ev, outlookTimezone);
           if (sentKeys.includes(key) || sentKeys.includes(logicalKey) || seen.has(key) || seen.has(logicalKey)) continue;
@@ -11281,26 +11414,26 @@ function startMonitoring(boundPort) {
         console.warn('Meeting prep (15 min) cron error:', e.message);
       }
     });
-    console.log('📋 Meeting prep: will send 15 minutes before each meeting via email (WhatsApp only if re-enabled in Config)');
+    console.log('📋 Meeting prep: weekday 7am–9pm ET meetings only, email ~15 min before (WhatsApp if re-enabled)');
   }
 
-  // Proactively clear Outlook/Teams popup reminders on the next 7d of meetings (every 30 min),
-  // including recurring series masters — stops device Reminder: one-liners and phone buzzes.
+  // Aggressively clear Outlook/Teams reminders (every 15 min): occurrences + series masters + calendar default.
+  // Stops From-yourself "Reminder: … starts at … ET" emails and the phone buzz tied to them.
   if (cfg?.briefings?.suppressOutlookReminders !== false) {
-    cron.schedule('7,37 * * * *', async () => {
+    cron.schedule('*/15 * * * *', async () => {
       try {
-        await suppressOutlookRemindersUpcoming({ nextHours: 168, maxEvents: 80 });
+        await suppressOutlookRemindersUpcoming({ nextHours: 168, maxEvents: 100 });
       } catch (e) {
         console.warn('Bulk Outlook reminder suppress cron error:', e.message);
       }
     });
-    console.log('🔕 Outlook reminder suppress: every 30 min for next 7d of calendar events incl. series masters (needs Calendars.ReadWrite)');
+    console.log('🔕 Outlook reminder suppress: every 15 min — events + series masters + calendar default (needs Calendars.ReadWrite)');
     // First pass shortly after boot so tonight's 3am huddles lose Outlook reminders.
     setTimeout(() => {
-      suppressOutlookRemindersUpcoming({ nextHours: 168, maxEvents: 80 }).catch((e) =>
+      suppressOutlookRemindersUpcoming({ nextHours: 168, maxEvents: 100 }).catch((e) =>
         console.warn('Startup Outlook reminder suppress failed:', e.message)
       );
-    }, IS_CLOUD ? 90_000 : 15_000);
+    }, IS_CLOUD ? 45_000 : 10_000);
   }
 
   // Chanakya weekly review: HARD-LOCKED Friday 18:00 America/New_York, once per week

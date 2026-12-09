@@ -2974,7 +2974,7 @@ export const ConfigDashboard: React.FC = () => {
                         onChange={(e) => setConfig({ ...config, briefings: { ...config.briefings, meetingPrepEnabled: e.target.checked }})}
                         className="rounded border-gray-500 bg-gray-600 text-lobster-500 focus:ring-lobster-500"
                       />
-                      <span className="text-sm text-gray-400">Send full prep email automatically 15 minutes before each meeting</span>
+                      <span className="text-sm text-gray-400">Send full prep email ~15 min before weekday 7am–9pm ET meetings (skips overnight huddles)</span>
                     </label>
                   </div>
                   <label className="flex items-center gap-2 cursor-pointer">
@@ -3015,34 +3015,37 @@ export const ConfigDashboard: React.FC = () => {
                       onChange={(e) => setConfig({ ...config, briefings: { ...config.briefings, suppressOutlookReminders: e.target.checked }})}
                       className="rounded border-gray-500 bg-gray-600 text-lobster-500 focus:ring-lobster-500"
                     />
-                    <span className="text-sm text-gray-400">Turn off Outlook/Teams reminders on upcoming meetings (stops 2am one-liner Reminder emails / phone buzzes)</span>
+                    <span className="text-sm text-gray-400">Auto-clear Outlook/Teams reminders (From-you one-liner emails + phone buzz)</span>
                   </label>
                   <p className="text-xs text-gray-500 -mt-1 pl-7">
-                    Those From-yourself &quot;Reminder: … at 3:00 AM ET&quot; mails are Outlook, not Chanakya. Also set Outlook → Settings → Calendar → Default reminder → <span className="text-gray-400">None</span>, and check Power Automate for a &quot;email me before meetings&quot; flow. Azure app needs Calendars.ReadWrite.
+                    The From-yourself mails like <span className="text-gray-400">Reminder: BT … starts at 3:00 AM ET</span> are Outlook calendar reminders — not Chanakya. Click below to clear series masters + next 7 days now. Also set Outlook → Calendar → Default reminder → <span className="text-gray-400">None</span>, and check Power Automate for an &quot;email me before meetings&quot; flow. Azure app needs <span className="text-gray-400">Calendars.ReadWrite</span>.
                   </p>
                   <div className="flex items-center gap-3 flex-wrap pl-7">
                     <button
                       type="button"
-                      className="btn-secondary text-sm py-2 px-4"
+                      className="btn-primary text-sm py-2 px-4"
                       onClick={async () => {
                         try {
                           const res = await fetch('/api/meeting-prep/suppress-outlook-reminders', {
                             method: 'POST',
                             headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({ nextHours: 168, maxEvents: 80 }),
+                            body: JSON.stringify({ nextHours: 168, maxEvents: 100 }),
                           });
                           const data = await res.json();
+                          const detail = data.permissionHint
+                            ? ` ${data.permissionHint}`
+                            : (data.errors?.length ? ` Errors: ${data.errors.slice(0, 2).join('; ')}` : '');
                           setMessage({
-                            type: res.ok && data.success ? 'success' : 'error',
-                            text: data.message || data.error || 'Suppress failed.',
+                            type: res.ok && data.success && !data.failed ? 'success' : 'error',
+                            text: (data.message || data.error || 'Suppress failed.') + detail,
                           });
                         } catch {
                           setMessage({ type: 'error', text: 'Could not reach backend to suppress Outlook reminders.' });
                         }
-                        setTimeout(() => setMessage(null), 8000);
+                        setTimeout(() => setMessage(null), 12000);
                       }}
                     >
-                      Disable Outlook reminders now (next 7 days)
+                      Stop Outlook Reminder emails now
                     </button>
                   </div>
                   <div>

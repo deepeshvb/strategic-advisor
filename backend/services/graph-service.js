@@ -1040,8 +1040,10 @@ export function parseGraphDateTimeToUtcMs(dateTimeStr, outlookTimezone = 'Easter
   return guess;
 }
 
+const REMINDER_OFF_PATCH = { isReminderOn: false, reminderMinutesBeforeStart: 0 };
+
 /**
- * Turn off Outlook/Teams popup reminders for one event (and its series master when recurring).
+ * Turn off Outlook/Teams popup + email reminders for one event (and its series master when recurring).
  * Requires Calendars.ReadWrite (fails soft if app only has Calendars.Read).
  */
 export async function disableCalendarEventReminder(tenantId, clientId, clientSecret, userPrincipalName, eventId, opts = {}) {
@@ -1051,13 +1053,12 @@ export async function disableCalendarEventReminder(tenantId, clientId, clientSec
     if (!token) return { ok: false, error: 'no token' };
     const client = createGraphClient(token);
     const userPath = `/users/${encodeURIComponent(userPrincipalName)}`;
-    const patchBody = { isReminderOn: false, reminderMinutesBeforeStart: 0 };
-    await client.api(`${userPath}/events/${encodeURIComponent(eventId)}`).patch(patchBody);
+    await client.api(`${userPath}/events/${encodeURIComponent(eventId)}`).patch(REMINDER_OFF_PATCH);
     // Recurring huddles regenerate reminders from the series master — clear that too.
     const seriesMasterId = opts.seriesMasterId || null;
     if (seriesMasterId && seriesMasterId !== eventId) {
       try {
-        await client.api(`${userPath}/events/${encodeURIComponent(seriesMasterId)}`).patch(patchBody);
+        await client.api(`${userPath}/events/${encodeURIComponent(seriesMasterId)}`).patch(REMINDER_OFF_PATCH);
       } catch (seriesErr) {
         console.warn('disableCalendarEventReminder series master failed:', seriesErr?.message || seriesErr);
       }
@@ -1067,6 +1068,68 @@ export async function disableCalendarEventReminder(tenantId, clientId, clientSec
     const msg = err?.message || String(err);
     console.warn('disableCalendarEventReminder failed:', msg);
     return { ok: false, error: msg };
+  }
+}
+
+/**
+ * Zero the user's default calendar reminder so NEW meetings don't keep emailing/buzzing.
+ * Requires Calendars.ReadWrite.
+ */
+export async function disableUserCalendarDefaultReminder(tenantId, clientId, clientSecret, userPrincipalName) {
+  if (!userPrincipalName) return { ok: false, error: 'missing user' };
+  try {
+    const token = await getAccessToken(tenantId, clientId, clientSecret);
+    if (!token) return { ok: false, error: 'no token' };
+    const client = createGraphClient(token);
+    const userPath = `/users/${encodeURIComponent(userPrincipalName)}`;
+    // Default calendar: new events inherit reminderMinutesBeforeStart.
+    await client.api(`${userPath}/calendar`).patch({ reminderMinutesBeforeStart: 0 });
+    return { ok: true };
+  } catch (err) {
+    const msg = err?.message || String(err);
+    console.warn('disableUserCalendarDefaultReminder failed:', msg);
+    return { ok: false, error: msg };
+  }
+}
+
+/**
+ * Fetch series-master events (recurring meetings) so we can clear reminders at the source.
+ */
+export async function fetchSeriesMasterEvents(tenantId, clientId, clientSecret, userPrincipalName, { maxEvents = 50, outlookTimezone = 'Eastern Standard Time' } = {}) {
+  const result = { events: [], error: null };
+  if (!userPrincipalName) {
+    result.error = 'userPrincipalName required';
+    return result;
+  }
+  try {
+    const token = await getAccessToken(tenantId, clientId, clientSecret);
+    if (!token) throw new Error('Failed to get access token');
+    const client = createGraphClient(token);
+    const userPath = `/users/${encodeURIComponent(userPrincipalName)}`;
+    const preferParts = ['outlook.body-content-type="text"'];
+    if (outlookTimezone) preferParts.unshift(`outlook.timezone="${outlookTimezone}"`);
+    const res = await client
+      .api(`${userPath}/events`)
+      .filter("type eq 'seriesMaster'")
+      .select('id,subject,type,seriesMasterId,isReminderOn,reminderMinutesBeforeStart,start,end')
+      .top(Math.min(maxEvents, 100))
+      .header('Prefer', preferParts.join(', '))
+      .get();
+    result.events = (res?.value || []).map((e) => ({
+      id: e.id || null,
+      subject: e.subject || '(No subject)',
+      type: e.type || 'seriesMaster',
+      seriesMasterId: e.seriesMasterId || e.id || null,
+      isReminderOn: e.isReminderOn === true,
+      reminderMinutesBeforeStart: e.reminderMinutesBeforeStart ?? null,
+      start: e.start?.dateTime || e.start?.date,
+      end: e.end?.dateTime || e.end?.date,
+    }));
+    return result;
+  } catch (err) {
+    const normalized = normalizeAzureError(err);
+    result.error = normalized.error;
+    return result;
   }
 }
 
