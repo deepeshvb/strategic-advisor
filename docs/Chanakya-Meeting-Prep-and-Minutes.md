@@ -129,7 +129,7 @@ Always **Grant admin consent** after adding permissions.
 
 | Symptom | Check |
 | --- | --- |
-| Bare “Reminder: … starts at …” only | New backend deployed? Prep enabled? Calendar OK? |
+| Bare “Reminder: … starts at …” only | If From **Strategic AI Advisor** → old deploy / thin prep. If From **yourself** → not Chanakya; enable **Auto-delete From-you one-liner Reminder emails** (needs Mail.ReadWrite). Leave Outlook pop-up suppress off if you want laptop reminders. |
 | No prep at all | Contact email/WhatsApp? Azure calendar UPN? Toggle not off? |
 | No minutes | Teams transcription on? `OnlineMeetingTranscript.Read.All`? Accepted filter? Look-back hours? |
 | Notion empty | Integration invited to page/DB? Token + parent ID? Test connection? Email minutes may still work. |

@@ -68,6 +68,8 @@ interface Config {
     meetingPrepTimezone?: string;
     /** After Chanakya sends full prep, disable Outlook/Teams popup reminders for that event */
     suppressOutlookReminders?: boolean;
+    /** Delete From-you one-liner Reminder emails without clearing laptop calendar pop-ups */
+    purgeThinSelfReminderEmails?: boolean;
     /** WhatsApp for meeting prep (Twilio) — off by default to stop spend */
     meetingPrepWhatsAppEnabled?: boolean;
     /** Master kill for meeting/appointment Twilio voice + WhatsApp — off by default */
@@ -1866,7 +1868,7 @@ export const ConfigDashboard: React.FC = () => {
       senderPhysicalAddress: '',
       ceo: { phoneNumber: '', whatsappNumber: '', email: '' },
       monitoring: { intervalMinutes: 30, alertOnlyUrgent: true, quietHoursEnabled: true, quietHoursStart: '22:00', quietHoursEnd: '05:00', voiceCallWeekdaysOnly: true, voiceCallWindowStart: '07:00', voiceCallWindowEnd: '21:00', voiceCallsUrgentOnly: true },
-      briefings: { morningTime: '08:00', eveningTime: '18:00', voiceMorning: false, voiceEvening: false, emailMorning: true, emailEvening: true, frequency: 'weekdays', meetingPrepEnabled: true, meetingPrepTimezone: 'Eastern Standard Time', suppressOutlookReminders: false, meetingPrepWhatsAppEnabled: false, meetingTwilioAlertsEnabled: false, meetingTranscriptionEnabled: false, meetingTranscriptionHoursLookback: 4, meetingMinutesAcceptedOnly: true, meetingMinutesWhatsApp: true, weeklyReviewEnabled: false, weeklyReviewDay: 5, weeklyReviewTime: '18:00', weekAheadEnabled: true, weekAheadTime: '07:00' },
+      briefings: { morningTime: '08:00', eveningTime: '18:00', voiceMorning: false, voiceEvening: false, emailMorning: true, emailEvening: true, frequency: 'weekdays', meetingPrepEnabled: true, meetingPrepTimezone: 'Eastern Standard Time', suppressOutlookReminders: false, purgeThinSelfReminderEmails: true, meetingPrepWhatsAppEnabled: false, meetingTwilioAlertsEnabled: false, meetingTranscriptionEnabled: false, meetingTranscriptionHoursLookback: 4, meetingMinutesAcceptedOnly: true, meetingMinutesWhatsApp: true, weeklyReviewEnabled: false, weeklyReviewDay: 5, weeklyReviewTime: '18:00', weekAheadEnabled: true, weekAheadTime: '07:00' },
       notion: { enabled: false, apiKey: '', parentPageId: '', parentDatabaseId: '' },
       twilio: { phoneNumber: '', whatsappEnabled: false },
       llm: { strategy: 'cloud', cloudModel: 'claude-sonnet-5-5', localModel: 'llama3.1:8b' },
@@ -2963,7 +2965,7 @@ export const ConfigDashboard: React.FC = () => {
               <div className="mt-4 pt-4 border-t border-gray-700">
                 <h3 className="text-sm font-medium text-gray-300 mb-3">Meeting prep</h3>
                 <p className="text-xs text-gray-500 mb-2">
-                  Chanakya emails ~15 min before each meeting from <span className="text-gray-400">Strategic AI Advisor</span> with subject <span className="text-gray-400">Chanakya meeting prep: …</span> — attendees, purpose, and questions to ask. A one-line self-email like <span className="text-gray-400">Reminder: … at 10:30 AM ET</span> from your own name is Outlook, not Chanakya. Meeting WhatsApp/voice alerts are <span className="text-gray-400">off by default</span> to stop Twilio spend.
+                  Chanakya emails ~15 min before each meeting from <span className="text-gray-400">Strategic AI Advisor</span> with subject <span className="text-gray-400">Chanakya meeting prep: …</span> — attendees, purpose, and questions to ask. A one-line self-email like <span className="text-gray-400">Reminder: … at 10:30 AM ET</span> from your own name is <span className="text-gray-400">not Chanakya</span> (Power Automate / mobile). Meeting WhatsApp/voice alerts are <span className="text-gray-400">off by default</span> to stop Twilio spend.
                 </p>
                 <div className="flex flex-col gap-3">
                   <div className="flex items-center gap-4 flex-wrap">
@@ -2996,7 +2998,7 @@ export const ConfigDashboard: React.FC = () => {
                       })}
                       className="rounded border-gray-500 bg-gray-600 text-lobster-500 focus:ring-lobster-500"
                     />
-                    <span className="text-sm text-gray-400">Allow meeting/appointment Twilio alerts (WhatsApp prep + Henry reminder calls) — leave off to cut spend</span>
+                    <span className="text-sm text-gray-400">Allow meeting/appointment Twilio alerts (WhatsApp prep + Henry reminder calls) — leave off; also blocks any voice script starting with Reminder:</span>
                   </label>
                   <label className="flex items-center gap-2 cursor-pointer pl-7">
                     <input
@@ -3011,6 +3013,79 @@ export const ConfigDashboard: React.FC = () => {
                   <label className="flex items-center gap-2 cursor-pointer">
                     <input
                       type="checkbox"
+                      checked={config.briefings.purgeThinSelfReminderEmails !== false}
+                      onChange={(e) => setConfig({ ...config, briefings: { ...config.briefings, purgeThinSelfReminderEmails: e.target.checked }})}
+                      className="rounded border-gray-500 bg-gray-600 text-lobster-500 focus:ring-lobster-500"
+                    />
+                    <span className="text-sm text-gray-400">Auto-delete From-you one-liner Reminder emails (keeps laptop Outlook pop-ups)</span>
+                  </label>
+                  <p className="text-xs text-gray-500 -mt-1 pl-7">
+                    Matches From-yourself mails like <span className="text-gray-400">Reminder: … at 11:00 AM ET</span> / <span className="text-gray-400">starts at … ET</span> and removes them from Inbox/Sent every few minutes. Needs Azure <span className="text-gray-400">Mail.ReadWrite</span> + admin consent. Does <span className="text-gray-400">not</span> clear calendar pop-ups. Agent Twilio voice for any <span className="text-gray-400">Reminder:</span> script stays blocked. If the phone still rings without hearing &quot;Strategic AI Advisor&quot;, that is Outlook/Teams on the phone — silence calendar notifications in iPhone Settings → Outlook (laptop pop-ups can stay on).
+                  </p>
+                  <div className="flex items-center gap-3 flex-wrap pl-7">
+                    <button
+                      type="button"
+                      className="btn-primary text-sm py-2 px-4"
+                      onClick={async () => {
+                        try {
+                          const res = await fetch('/api/meeting-prep/purge-thin-self-reminder-emails', {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({}),
+                          });
+                          const data = await res.json();
+                          const denied = /access is denied|mail\.readwrite|permission/i.test(
+                            `${data.message || ''} ${data.permissionHint || ''} ${data.error || ''} ${(data.errors || []).join(' ')}`
+                          );
+                          const detail = data.permissionHint
+                            ? ` ${data.permissionHint}`
+                            : (data.errors?.length ? ` Errors: ${data.errors.slice(0, 2).join('; ')}` : '');
+                          setMessage({
+                            type: res.ok && data.success && !data.failed ? 'success' : 'error',
+                            text: denied
+                              ? `Access denied — grant Mail.ReadWrite (+ admin consent) on the Azure app, then try again.${detail}`
+                              : (`${data.message || 'Purge finished.'}${detail}`),
+                          });
+                        } catch {
+                          setMessage({ type: 'error', text: 'Could not reach backend to purge thin Reminder emails.' });
+                        }
+                        setTimeout(() => setMessage(null), 14000);
+                      }}
+                    >
+                      Delete thin Reminder emails now
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-secondary text-sm py-2 px-4"
+                      onClick={async () => {
+                        try {
+                          const res = await fetch('/api/meeting-prep/purge-thin-self-reminder-emails', {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ dryRun: true, includeHeaders: true }),
+                          });
+                          const data = await res.json();
+                          const sample = (data.matches || []).slice(0, 3).map((m: { subject?: string; receivedDateTime?: string }) =>
+                            `${m.subject || '(no subject)'} (${m.receivedDateTime || '?'})`
+                          ).join(' · ');
+                          setMessage({
+                            type: res.ok && data.success ? 'success' : 'error',
+                            text: res.ok
+                              ? `Dry-run: ${data.matched || 0} match(es).${sample ? ` Examples: ${sample}` : ''}${data.permissionHint ? ` ${data.permissionHint}` : ''}`
+                              : (data.error || data.message || 'Dry-run failed.'),
+                          });
+                        } catch {
+                          setMessage({ type: 'error', text: 'Could not reach backend for Reminder email dry-run.' });
+                        }
+                        setTimeout(() => setMessage(null), 14000);
+                      }}
+                    >
+                      Find matches (dry-run)
+                    </button>
+                  </div>
+                  <label className="flex items-center gap-2 cursor-pointer">
+                    <input
+                      type="checkbox"
                       checked={config.briefings.suppressOutlookReminders === true}
                       onChange={(e) => setConfig({ ...config, briefings: { ...config.briefings, suppressOutlookReminders: e.target.checked }})}
                       className="rounded border-gray-500 bg-gray-600 text-lobster-500 focus:ring-lobster-500"
@@ -3018,7 +3093,7 @@ export const ConfigDashboard: React.FC = () => {
                     <span className="text-sm text-gray-400">Also clear Outlook calendar reminders via Graph (turns off laptop pop-ups too — leave off if you want pop-ups)</span>
                   </label>
                   <p className="text-xs text-gray-500 -mt-1 pl-7">
-                    Keep your Outlook default reminder as-is for laptop pop-ups. From-yourself one-liners like <span className="text-gray-400">Reminder: BT … starts at 3:00 AM ET</span> are usually a separate Power Automate / mobile email path — check <span className="text-gray-400">flow.microsoft.com</span> for an &quot;email me before meetings&quot; flow. Do not set Default reminder to None if you want laptop pop-ups.
+                    Leave this off to keep laptop pop-ups. Prefer the mail purge above for From-you one-liners. Optional: still check <span className="text-gray-400">flow.microsoft.com</span> for an &quot;email me before meetings&quot; flow to stop them at the source.
                   </p>
                   <div className="flex items-center gap-3 flex-wrap pl-7">
                     <button

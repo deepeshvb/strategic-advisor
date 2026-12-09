@@ -1507,3 +1507,229 @@ export async function getTenantMonitoringCounts(tenantId, clientId, clientSecret
     return result;
   }
 }
+
+/**
+ * Thin From-you calendar reminder emails (Power Automate / mobile), NOT Chanakya prep.
+ * Subject: "Reminder: … at 11:00 AM ET"
+ * Body:   "Reminder: … starts at 11:00 AM ET."
+ * Clearing isReminderOn kills laptop pop-ups — purge these mails instead.
+ */
+const THIN_SELF_REMINDER_SUBJECT_RE =
+  /^Reminder:\s+.+\bat\s+\d{1,2}:\d{2}\s*(AM|PM)(\s*ET)?\.?$/i;
+const THIN_SELF_REMINDER_BODY_RE =
+  /Reminder:\s+.+\s+starts at\s+\d{1,2}:\d{2}\s*(AM|PM)(\s*ET)?/i;
+const THIN_SELF_REMINDER_KEEP_RE =
+  /Chanakya|Strategic AI Advisor|What you should ask|Prepare\s*\/\s*bring|\bParticipants\b|\bAttendees:\b/i;
+
+function normalizeEmailAddr(addr) {
+  return String(addr || '').trim().toLowerCase();
+}
+
+function selfAddressSet(userPrincipalName, extraAddresses = []) {
+  const set = new Set();
+  for (const a of [userPrincipalName, ...(extraAddresses || [])]) {
+    const n = normalizeEmailAddr(a);
+    if (n) set.add(n);
+  }
+  return set;
+}
+
+export function isThinSelfReminderEmail(msg, selfAddresses) {
+  const subject = String(msg?.subject || '').trim();
+  if (!THIN_SELF_REMINDER_SUBJECT_RE.test(subject)) return false;
+  const fromAddr = normalizeEmailAddr(msg?.from?.emailAddress?.address || msg?.fromAddress || msg?.from);
+  if (!fromAddr || !selfAddresses.has(fromAddr)) return false;
+  const preview = String(msg?.bodyPreview || '').trim();
+  const bodyText = String(msg?.bodyText || graphBodyToPlain(msg?.body) || preview).trim();
+  const combined = `${subject}\n${bodyText}`;
+  if (THIN_SELF_REMINDER_KEEP_RE.test(combined)) return false;
+  const lines = bodyText.split(/\n/).map((l) => l.trim()).filter(Boolean);
+  const thin =
+    bodyText.length < 280 ||
+    lines.length <= 3 ||
+    THIN_SELF_REMINDER_BODY_RE.test(bodyText) ||
+    THIN_SELF_REMINDER_SUBJECT_RE.test(bodyText);
+  return thin;
+}
+
+async function listReminderCandidateMessages(client, userPath, folder, top = 40) {
+  try {
+    const prefer = 'outlook.body-content-type="text"';
+    // Search is broader than $filter contains() across tenants; then we match precisely in JS.
+    const res = await client
+      .api(`${userPath}/mailFolders/${folder}/messages`)
+      .search('"subject:Reminder:"')
+      .select('id,subject,bodyPreview,body,from,toRecipients,receivedDateTime,sentDateTime,isRead,internetMessageId')
+      .top(Math.min(Math.max(top, 1), 50))
+      .header('Prefer', prefer)
+      .get();
+    return res?.value || [];
+  } catch (searchErr) {
+    // Fallback without $search (some app-only tenants restrict search).
+    try {
+      const res = await client
+        .api(`${userPath}/mailFolders/${folder}/messages`)
+        .filter("startswith(subject,'Reminder:')")
+        .select('id,subject,bodyPreview,body,from,toRecipients,receivedDateTime,sentDateTime,isRead,internetMessageId')
+        .top(Math.min(Math.max(top, 1), 50))
+        .orderby('receivedDateTime desc')
+        .header('Prefer', 'outlook.body-content-type="text"')
+        .get();
+      return res?.value || [];
+    } catch (filterErr) {
+      console.warn(
+        `listReminderCandidateMessages(${folder}) failed:`,
+        searchErr?.message || searchErr,
+        '/',
+        filterErr?.message || filterErr
+      );
+      return [];
+    }
+  }
+}
+
+function mapThinReminderHit(m, folder) {
+  const bodyText = graphBodyToPlain(m.body) || String(m.bodyPreview || '').trim();
+  return {
+    id: m.id,
+    folder,
+    subject: m.subject || '',
+    from: m.from?.emailAddress?.address || null,
+    fromName: m.from?.emailAddress?.name || null,
+    to: (m.toRecipients || []).map((r) => r.emailAddress?.address).filter(Boolean),
+    receivedDateTime: m.receivedDateTime || m.sentDateTime || null,
+    isRead: !!m.isRead,
+    internetMessageId: m.internetMessageId || null,
+    bodyPreview: String(m.bodyPreview || bodyText).slice(0, 240),
+    bodyChars: bodyText.length,
+  };
+}
+
+/**
+ * Find From-you one-liner Reminder emails in Inbox + Sent Items.
+ * Does not modify calendar reminders / laptop pop-ups.
+ */
+export async function findThinSelfReminderEmails(
+  tenantId,
+  clientId,
+  clientSecret,
+  userPrincipalName,
+  { extraSelfAddresses = [], topPerFolder = 40, includeHeaders = false } = {}
+) {
+  const result = { matches: [], scanned: 0, folders: {}, error: null, permissionHint: null };
+  if (!userPrincipalName) {
+    result.error = 'userPrincipalName required';
+    return result;
+  }
+  try {
+    const token = await getAccessToken(tenantId, clientId, clientSecret);
+    if (!token) throw new Error('Failed to get access token');
+    const client = createGraphClient(token);
+    const userPath = `/users/${encodeURIComponent(userPrincipalName)}`;
+    const selfs = selfAddressSet(userPrincipalName, extraSelfAddresses);
+    const folders = ['inbox', 'sentitems'];
+    for (const folder of folders) {
+      const raw = await listReminderCandidateMessages(client, userPath, folder, topPerFolder);
+      result.folders[folder] = { scanned: raw.length, matched: 0 };
+      result.scanned += raw.length;
+      for (const m of raw) {
+        const mapped = {
+          ...m,
+          bodyText: graphBodyToPlain(m.body) || String(m.bodyPreview || ''),
+          fromAddress: m.from?.emailAddress?.address,
+        };
+        if (!isThinSelfReminderEmail(mapped, selfs)) continue;
+        const hit = mapThinReminderHit(m, folder);
+        if (includeHeaders && m.id) {
+          try {
+            const full = await client
+              .api(`${userPath}/messages/${encodeURIComponent(m.id)}`)
+              .select('id,internetMessageHeaders,internetMessageId')
+              .get();
+            hit.internetMessageId = full?.internetMessageId || hit.internetMessageId;
+            hit.headers = (full?.internetMessageHeaders || [])
+              .filter((h) => h?.name && /^(from|to|subject|x-|authentication-results|received|message-id|user-agent|x-mailer|x-ms-|reply-to)/i.test(h.name))
+              .slice(0, 40)
+              .map((h) => ({ name: h.name, value: String(h.value || '').slice(0, 300) }));
+          } catch (_) {
+            hit.headers = [];
+          }
+        }
+        result.matches.push(hit);
+        result.folders[folder].matched += 1;
+      }
+    }
+    return result;
+  } catch (err) {
+    const normalized = normalizeAzureError(err);
+    result.error = normalized.error;
+    if (/access is denied|mail\.readwrite|forbidden/i.test(String(normalized.error || ''))) {
+      result.permissionHint =
+        'Azure app needs Mail.Read (to find) and Mail.ReadWrite (to delete) application permissions + admin consent.';
+    } else if (normalized.errorHint) {
+      result.permissionHint = normalized.errorHint;
+    }
+    return result;
+  }
+}
+
+/**
+ * Soft-delete thin From-you Reminder emails (moves to Deleted Items).
+ * Requires Mail.ReadWrite. Leaves Outlook calendar pop-ups untouched.
+ */
+export async function purgeThinSelfReminderEmails(
+  tenantId,
+  clientId,
+  clientSecret,
+  userPrincipalName,
+  { extraSelfAddresses = [], topPerFolder = 40, dryRun = false } = {}
+) {
+  const found = await findThinSelfReminderEmails(tenantId, clientId, clientSecret, userPrincipalName, {
+    extraSelfAddresses,
+    topPerFolder,
+    includeHeaders: false,
+  });
+  const result = {
+    dryRun: !!dryRun,
+    scanned: found.scanned,
+    matched: found.matches.length,
+    deleted: 0,
+    failed: 0,
+    matches: found.matches,
+    folders: found.folders,
+    error: found.error || null,
+    permissionHint: found.permissionHint || null,
+    errors: [],
+  };
+  if (found.error) return result;
+  if (dryRun || !found.matches.length) return result;
+
+  try {
+    const token = await getAccessToken(tenantId, clientId, clientSecret);
+    if (!token) throw new Error('Failed to get access token');
+    const client = createGraphClient(token);
+    const userPath = `/users/${encodeURIComponent(userPrincipalName)}`;
+    for (const hit of found.matches) {
+      if (!hit?.id) continue;
+      try {
+        await client.api(`${userPath}/messages/${encodeURIComponent(hit.id)}`).delete();
+        result.deleted += 1;
+      } catch (err) {
+        result.failed += 1;
+        const msg = err?.message || String(err);
+        if (result.errors.length < 5) result.errors.push(`${hit.subject}: ${msg}`);
+        if (/access is denied|forbidden|mail\.readwrite/i.test(msg)) {
+          result.permissionHint =
+            'Azure app needs Mail.ReadWrite (Application) + admin consent to delete these Reminder emails.';
+        }
+      }
+    }
+  } catch (err) {
+    const normalized = normalizeAzureError(err);
+    result.error = normalized.error;
+    result.permissionHint =
+      result.permissionHint ||
+      'Azure app needs Mail.ReadWrite (Application) + admin consent to delete these Reminder emails.';
+  }
+  return result;
+}
