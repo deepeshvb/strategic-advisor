@@ -1,5 +1,5 @@
 /** Version marker - bump to verify new code is deployed */
-const BACKEND_VERSION = '2026-12-09-purge-thin-self-reminder-emails';
+const BACKEND_VERSION = '2026-12-09-block-thin-reminder-voice-calls';
 
 /** Effective cloud briefing Graph caps (safe to expose on /health — not secrets). */
 function getCloudBriefingCaps() {
@@ -5450,6 +5450,18 @@ app.get('/health', (req, res) => {
         last: readThinSelfReminderPurgeResult(),
       };
     })(),
+    recentVoiceCalls: (() => {
+      try {
+        const logPath = path.join(DATA_DIR || __dirname, 'voice-call-log.jsonl');
+        if (!fs.existsSync(logPath)) return [];
+        const lines = fs.readFileSync(logPath, 'utf8').trim().split('\n').filter(Boolean);
+        return lines.slice(-8).map((line) => {
+          try { return JSON.parse(line); } catch (_) { return { raw: line.slice(0, 120) }; }
+        });
+      } catch (_) {
+        return [];
+      }
+    })(),
     chiefOfStaff: (() => {
       try {
         const state = chiefOfStaff.loadState();
@@ -5744,9 +5756,13 @@ function looksLikeMeetingReminderCall(message, options = {}) {
   if (options.agent === 'henry' && (options.itemType === 'appointment' || options.kind === 'reminder')) return true;
   const text = String(message || '').trim();
   if (!text) return false;
-  if (/^Reminder:\s+/i.test(text) && /(meeting|appointment|huddle|standup|sync)\b/i.test(text)) return true;
-  if (/Reminder:\s+Appointment\s+—/i.test(text)) return true;
+  // Any "Reminder:" voice script is a calendar/appointment ping — including titles without
+  // "meeting/huddle" (e.g. "Reminder: Presidio AI initiatives connect starts at 11:00 AM ET.").
+  if (/^Reminder:\s+/i.test(text)) return true;
+  if (/Reminder:\s+.+\s+starts at\s+\d{1,2}:\d{2}/i.test(text)) return true;
+  if (/Reminder:\s+.+\bat\s+\d{1,2}:\d{2}\s*(AM|PM)/i.test(text)) return true;
   if (/Coming up soon/i.test(text) && /Reminder:/i.test(text)) return true;
+  if (/Chanakya prep:/i.test(text) && /(min|meeting|starts)/i.test(text)) return true;
   return false;
 }
 
@@ -7169,6 +7185,34 @@ function ensurePurgeThinSelfReminderEmails() {
     console.log('🧹 Thin self-reminder email purge enabled (Mail.ReadWrite); Outlook pop-ups left alone');
   } catch (e) {
     console.warn('Purge thin self-reminder emails default failed:', e.message);
+  }
+}
+
+/**
+ * One-time: re-assert meeting/appointment Twilio voice off, and widen Reminder: script blocking.
+ * Covers titles like "Presidio AI initiatives connect" that lack the word "meeting".
+ */
+function ensureBlockThinReminderVoiceCalls() {
+  try {
+    const cfg = loadConfig() || {};
+    if (Number(cfg.blockThinReminderVoiceCallsVersion) >= 1) return;
+    cfg.briefings = {
+      ...(cfg.briefings || {}),
+      meetingTwilioAlertsEnabled: false,
+      meetingPrepWhatsAppEnabled: false,
+      suppressOutlookReminders: false,
+      purgeThinSelfReminderEmails: cfg?.briefings?.purgeThinSelfReminderEmails !== false,
+    };
+    cfg.travelAgent = {
+      ...(cfg.travelAgent || {}),
+      reminderCallsEnabled: false,
+      reminderEmailsEnabled: cfg?.travelAgent?.reminderEmailsEnabled !== false,
+    };
+    cfg.blockThinReminderVoiceCallsVersion = 1;
+    fs.writeFileSync(CONFIG_PATH, JSON.stringify(cfg, null, 2), 'utf8');
+    console.log('🔕 Block thin Reminder voice calls v1: any Reminder: script blocked; Henry reminder calls off; Outlook pop-ups kept');
+  } catch (e) {
+    console.warn('Block thin Reminder voice calls default failed:', e.message);
   }
 }
 
@@ -11962,6 +12006,7 @@ function startServer() {
   ensureKillMeetingTwilioAlerts();
   ensureKeepOutlookPopupReminders();
   ensurePurgeThinSelfReminderEmails();
+  ensureBlockThinReminderVoiceCalls();
   if (IS_CLOUD && !DASHBOARD_ACCESS_TOKEN) {
     console.warn('🔐 SECURITY: DASHBOARD_ACCESS_TOKEN is not set — Config API/UI are open to the internet. Set a long random token on Render and unlock the Vercel UI.');
   } else if (DASHBOARD_ACCESS_TOKEN) {

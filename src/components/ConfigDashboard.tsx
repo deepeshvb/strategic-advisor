@@ -2998,7 +2998,7 @@ export const ConfigDashboard: React.FC = () => {
                       })}
                       className="rounded border-gray-500 bg-gray-600 text-lobster-500 focus:ring-lobster-500"
                     />
-                    <span className="text-sm text-gray-400">Allow meeting/appointment Twilio alerts (WhatsApp prep + Henry reminder calls) — leave off to cut spend</span>
+                    <span className="text-sm text-gray-400">Allow meeting/appointment Twilio alerts (WhatsApp prep + Henry reminder calls) — leave off; also blocks any voice script starting with Reminder:</span>
                   </label>
                   <label className="flex items-center gap-2 cursor-pointer pl-7">
                     <input
@@ -3020,7 +3020,7 @@ export const ConfigDashboard: React.FC = () => {
                     <span className="text-sm text-gray-400">Auto-delete From-you one-liner Reminder emails (keeps laptop Outlook pop-ups)</span>
                   </label>
                   <p className="text-xs text-gray-500 -mt-1 pl-7">
-                    Matches From-yourself mails like <span className="text-gray-400">Reminder: … at 11:00 AM ET</span> / <span className="text-gray-400">starts at … ET</span> and removes them from Inbox/Sent every few minutes. Needs Azure <span className="text-gray-400">Mail.ReadWrite</span> + admin consent. Does <span className="text-gray-400">not</span> clear calendar pop-ups.
+                    Matches From-yourself mails like <span className="text-gray-400">Reminder: … at 11:00 AM ET</span> / <span className="text-gray-400">starts at … ET</span> and removes them from Inbox/Sent every few minutes. Needs Azure <span className="text-gray-400">Mail.ReadWrite</span> + admin consent. Does <span className="text-gray-400">not</span> clear calendar pop-ups. Agent Twilio voice for any <span className="text-gray-400">Reminder:</span> script stays blocked. If the phone still rings without hearing &quot;Strategic AI Advisor&quot;, that is Outlook/Teams on the phone — silence calendar notifications in iPhone Settings → Outlook (laptop pop-ups can stay on).
                   </p>
                   <div className="flex items-center gap-3 flex-wrap pl-7">
                     <button
