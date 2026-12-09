@@ -1,5 +1,5 @@
 /** Version marker - bump to verify new code is deployed */
-const BACKEND_VERSION = '2026-12-09-keep-outlook-popup-reminders';
+const BACKEND_VERSION = '2026-12-09-purge-thin-self-reminder-emails';
 
 /** Effective cloud briefing Graph caps (safe to expose on /health — not secrets). */
 function getCloudBriefingCaps() {
@@ -4124,6 +4124,128 @@ app.get('/api/meeting-prep/suppress-outlook-reminders/status', (req, res) => {
   res.json({ success: true, last: readOutlookSuppressResult(), version: BACKEND_VERSION });
 });
 
+function thinSelfReminderPurgeResultPath() {
+  return path.join(DATA_DIR || __dirname, 'last-thin-self-reminder-purge.json');
+}
+
+function writeThinSelfReminderPurgeResult(result) {
+  try {
+    fs.writeFileSync(thinSelfReminderPurgeResultPath(), JSON.stringify({
+      at: new Date().toISOString(),
+      version: BACKEND_VERSION,
+      ...result,
+    }, null, 2), 'utf8');
+  } catch (e) {
+    console.warn('Could not write last-thin-self-reminder-purge.json:', e.message);
+  }
+}
+
+function readThinSelfReminderPurgeResult() {
+  try {
+    const p = thinSelfReminderPurgeResultPath();
+    if (!fs.existsSync(p)) return null;
+    return JSON.parse(fs.readFileSync(p, 'utf8'));
+  } catch (_) {
+    return null;
+  }
+}
+
+/**
+ * Delete From-you one-liner Reminder emails (Power Automate / mobile) without touching
+ * Outlook calendar isReminderOn — laptop pop-ups stay.
+ */
+async function purgeThinSelfReminderEmailsUpcoming(opts = {}) {
+  const companiesCfg = loadCompaniesConfig({ silent: true });
+  const creds = companiesCfg?.companies?.[0]?.channels?.teams || companiesCfg?.companies?.[0]?.channels?.calendar;
+  const userPrincipalName = creds?.userPrincipalName || companiesCfg?.companies?.[0]?.channels?.email?.adminEmail || getAdminEmail();
+  if (!creds?.tenantId || !creds?.azureAppId || !creds?.clientSecret || !userPrincipalName) {
+    throw new Error('Calendar/Teams Azure credentials or userPrincipalName not configured.');
+  }
+  const extraSelf = [
+    getAdminEmail(),
+    companiesCfg?.companies?.[0]?.channels?.email?.adminEmail,
+    process.env.CEO_EMAIL,
+    process.env.EMAIL_USER,
+    process.env.GMAIL_USER,
+  ].filter(Boolean);
+  const { findThinSelfReminderEmails, purgeThinSelfReminderEmails } = await import('./services/graph-service.js');
+  const dryRun = opts.dryRun === true;
+  const includeHeaders = opts.includeHeaders === true;
+  let result;
+  if (dryRun || opts.diagnose === true) {
+    const found = await findThinSelfReminderEmails(
+      creds.tenantId,
+      creds.azureAppId,
+      creds.clientSecret,
+      userPrincipalName,
+      {
+        extraSelfAddresses: extraSelf,
+        topPerFolder: Math.min(50, Math.max(10, parseInt(opts.topPerFolder, 10) || 40)),
+        includeHeaders,
+      }
+    );
+    result = {
+      dryRun: true,
+      scanned: found.scanned,
+      matched: found.matches.length,
+      deleted: 0,
+      failed: 0,
+      matches: found.matches,
+      folders: found.folders,
+      error: found.error || null,
+      permissionHint: found.permissionHint || null,
+      errors: [],
+      userPrincipalName,
+    };
+  } else {
+    result = await purgeThinSelfReminderEmails(
+      creds.tenantId,
+      creds.azureAppId,
+      creds.clientSecret,
+      userPrincipalName,
+      {
+        extraSelfAddresses: extraSelf,
+        topPerFolder: Math.min(50, Math.max(10, parseInt(opts.topPerFolder, 10) || 40)),
+        dryRun: false,
+      }
+    );
+    result.userPrincipalName = userPrincipalName;
+  }
+  writeThinSelfReminderPurgeResult(result);
+  console.log(
+    `🧹 Thin self-reminder purge: scanned=${result.scanned} matched=${result.matched} ` +
+    `deleted=${result.deleted} failed=${result.failed}${result.dryRun ? ' (dry-run)' : ''}`
+  );
+  return result;
+}
+
+app.post('/api/meeting-prep/purge-thin-self-reminder-emails', express.json(), async (req, res) => {
+  try {
+    const result = await purgeThinSelfReminderEmailsUpcoming({
+      dryRun: req.body?.dryRun === true,
+      diagnose: req.body?.diagnose === true,
+      includeHeaders: req.body?.includeHeaders === true,
+      topPerFolder: req.body?.topPerFolder,
+    });
+    if (result.error && !result.matched) {
+      return res.status(500).json({ success: false, error: result.error, permissionHint: result.permissionHint, ...result });
+    }
+    const msg = result.dryRun
+      ? `Found ${result.matched} thin From-you Reminder email(s) (dry-run; nothing deleted).`
+      : (result.failed
+        ? `Deleted ${result.deleted}; ${result.failed} failed.${result.permissionHint ? ` ${result.permissionHint}` : ''}`
+        : `Deleted ${result.deleted} thin From-you Reminder email(s). Laptop Outlook pop-ups were not changed.`);
+    res.json({ success: true, message: msg, ...result });
+  } catch (e) {
+    console.error('purge-thin-self-reminder-emails failed:', e.message);
+    res.status(500).json({ success: false, error: e.message });
+  }
+});
+
+app.get('/api/meeting-prep/purge-thin-self-reminder-emails/status', (req, res) => {
+  res.json({ success: true, last: readThinSelfReminderPurgeResult(), version: BACKEND_VERSION });
+});
+
 // ----- Chanakya: Weekly review — full-tenant past week + next-week prep; email + WhatsApp -----
 const WEEKLY_REVIEW_TZ = process.env.WEEKLY_REVIEW_TIMEZONE || process.env.VOICE_QUIET_TIMEZONE || 'America/New_York';
 const BRIEFING_TZ = process.env.BRIEFING_TIMEZONE || WEEKLY_REVIEW_TZ;
@@ -5319,6 +5441,13 @@ app.get('/health', (req, res) => {
         enabled: c?.briefings?.suppressOutlookReminders === true,
         meetingTwilioAlertsEnabled: c?.briefings?.meetingTwilioAlertsEnabled === true,
         last,
+      };
+    })(),
+    thinSelfReminderPurge: (() => {
+      const c = loadConfig();
+      return {
+        enabled: c?.briefings?.purgeThinSelfReminderEmails !== false,
+        last: readThinSelfReminderPurgeResult(),
       };
     })(),
     chiefOfStaff: (() => {
@@ -7022,6 +7151,27 @@ function ensureKeepOutlookPopupReminders() {
   }
 }
 
+/**
+ * One-time: enable mailbox purge of thin From-you Reminder emails (keeps laptop pop-ups).
+ */
+function ensurePurgeThinSelfReminderEmails() {
+  try {
+    const cfg = loadConfig() || {};
+    if (Number(cfg.purgeThinSelfReminderEmailsVersion) >= 1) return;
+    cfg.briefings = {
+      ...(cfg.briefings || {}),
+      // Default ON — deletes useless From-you one-liners; does not touch calendar pop-ups.
+      purgeThinSelfReminderEmails: cfg?.briefings?.purgeThinSelfReminderEmails !== false,
+      suppressOutlookReminders: false,
+    };
+    cfg.purgeThinSelfReminderEmailsVersion = 1;
+    fs.writeFileSync(CONFIG_PATH, JSON.stringify(cfg, null, 2), 'utf8');
+    console.log('🧹 Thin self-reminder email purge enabled (Mail.ReadWrite); Outlook pop-ups left alone');
+  } catch (e) {
+    console.warn('Purge thin self-reminder emails default failed:', e.message);
+  }
+}
+
 /** True when meeting-related Twilio voice/WhatsApp should stay off (default after kill migration). */
 function meetingTwilioAlertsAllowed(cfg = null) {
   const c = cfg || loadConfig();
@@ -7109,6 +7259,8 @@ app.get('/api/config', (req, res) => {
       meetingPrepTimezone: cfg?.briefings?.meetingPrepTimezone || process.env.MEETING_PREP_TIMEZONE || 'Eastern Standard Time',
       // Default OFF: keep Outlook laptop pop-ups. Manual suppress remains available in Config if desired.
       suppressOutlookReminders: cfg?.briefings?.suppressOutlookReminders === true,
+      // Default ON: delete From-you one-liner Reminder emails without clearing calendar pop-ups.
+      purgeThinSelfReminderEmails: cfg?.briefings?.purgeThinSelfReminderEmails !== false,
       // Default OFF after kill migration — stop Twilio WhatsApp/voice spend on meeting pings.
       meetingPrepWhatsAppEnabled: cfg?.briefings?.meetingPrepWhatsAppEnabled === true,
       meetingTwilioAlertsEnabled: cfg?.briefings?.meetingTwilioAlertsEnabled === true,
@@ -11463,6 +11615,27 @@ function startMonitoring(boundPort) {
     console.log('📅 Outlook reminder suppress OFF — laptop calendar pop-ups kept');
   }
 
+  // Delete From-you one-liner Reminder emails (Power Automate / mobile) without clearing calendar pop-ups.
+  if (cfg?.briefings?.purgeThinSelfReminderEmails !== false) {
+    cron.schedule('2,7,12,17,22,27,32,37,42,47,52,57 * * * *', async () => {
+      try {
+        const c = loadConfig();
+        if (c?.briefings?.purgeThinSelfReminderEmails === false) return;
+        await purgeThinSelfReminderEmailsUpcoming({});
+      } catch (e) {
+        console.warn('Thin self-reminder email purge cron error:', e.message);
+      }
+    });
+    console.log('🧹 Thin self-reminder email purge: every 5 min (Mail.ReadWrite); Outlook pop-ups untouched');
+    setTimeout(() => {
+      purgeThinSelfReminderEmailsUpcoming({}).catch((e) =>
+        console.warn('Startup thin self-reminder purge failed:', e.message)
+      );
+    }, IS_CLOUD ? 75_000 : 20_000);
+  } else {
+    console.log('🧹 Thin self-reminder email purge OFF');
+  }
+
   // Chanakya weekly review: HARD-LOCKED Friday 18:00 America/New_York, once per week
   const weeklyReviewEnabled = cfg?.briefings?.weeklyReviewEnabled === true;
   if (weeklyReviewEnabled) {
@@ -11788,6 +11961,7 @@ function startServer() {
   ensureVoiceCallPolicy();
   ensureKillMeetingTwilioAlerts();
   ensureKeepOutlookPopupReminders();
+  ensurePurgeThinSelfReminderEmails();
   if (IS_CLOUD && !DASHBOARD_ACCESS_TOKEN) {
     console.warn('🔐 SECURITY: DASHBOARD_ACCESS_TOKEN is not set — Config API/UI are open to the internet. Set a long random token on Render and unlock the Vercel UI.');
   } else if (DASHBOARD_ACCESS_TOKEN) {
