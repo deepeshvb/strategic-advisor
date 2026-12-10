@@ -1509,18 +1509,26 @@ export async function getTenantMonitoringCounts(tenantId, clientId, clientSecret
 }
 
 /**
- * Thin From-you calendar reminder emails (Power Automate / mobile), NOT Chanakya prep.
- * Subject: "Reminder: … at 11:00 AM ET"
- * Body:   "Reminder: … starts at 11:00 AM ET."
- * Clearing isReminderOn kills laptop pop-ups — purge these mails instead.
+ * Junk From-you mail we delete without touching Outlook calendar pop-ups:
+ * 1) Thin calendar Reminder one-liners (Power Automate / mobile)
+ *    Subject: "Reminder: … at 11:00 AM ET"
+ * 2) Duplicate morning/evening briefs sent as you→you by an external Graph agent
+ *    Subject: "Morning brief — Thu Dec 10" / "Evening summary — …"
+ *    Body:    "MORNING BRIEF … BOTTOM LINE / ACT TODAY …"
+ * Chanakya SendGrid digests ("☀️ Briefing (Morning)", "Strategic AI Advisor Briefing") are kept.
  */
 const THIN_SELF_REMINDER_SUBJECT_RE =
   /^Reminder:\s+.+\bat\s+\d{1,2}:\d{2}\s*(AM|PM)(\s*(ET|EST|EDT))?\s*\.?$/i;
 const THIN_SELF_REMINDER_BODY_RE =
   /Reminder:\s+.+\s+(starts\s+)?at\s+\d{1,2}:\d{2}\s*(AM|PM)(\s*(ET|EST|EDT))?/i;
+const SELF_DUPLICATE_BRIEF_SUBJECT_RE =
+  /^(Morning\s+brief|Evening\s+summary)\s*[—\-–:]\s*.+/i;
+const SELF_DUPLICATE_BRIEF_BODY_RE =
+  /\b(MORNING\s+BRIEF|EVENING\s+SUMMARY)\b[\s\S]{0,400}\bBOTTOM\s+LINE\b/i;
 const THIN_SELF_REMINDER_KEEP_RE =
-  /Chanakya|Strategic AI Advisor|What you should ask|Prepare\s*\/\s*bring|\bParticipants\b|\bAttendees:\b|Henry reminder|call reminder \(no call\)/i;
+  /Chanakya|Strategic AI Advisor Briefing|☀️\s*Briefing|What you should ask|Prepare\s*\/\s*bring|\bParticipants\b|\bAttendees:\b|Henry reminder|call reminder \(no call\)/i;
 const THIN_SELF_REMINDER_INBOX_RULE_NAME = 'Strategic Advisor — delete thin Reminder emails';
+const SELF_DUPLICATE_BRIEF_INBOX_RULE_NAME = 'Strategic Advisor — delete From-you Morning/Evening briefs';
 
 function normalizeEmailAddr(addr) {
   return String(addr || '').trim().toLowerCase();
@@ -1535,11 +1543,15 @@ function selfAddressSet(userPrincipalName, extraAddresses = []) {
   return set;
 }
 
+function isFromSelf(msg, selfAddresses) {
+  const fromAddr = normalizeEmailAddr(msg?.from?.emailAddress?.address || msg?.fromAddress || msg?.from);
+  return !!(fromAddr && selfAddresses.has(fromAddr));
+}
+
 export function isThinSelfReminderEmail(msg, selfAddresses) {
   const subject = String(msg?.subject || '').trim();
   if (!THIN_SELF_REMINDER_SUBJECT_RE.test(subject)) return false;
-  const fromAddr = normalizeEmailAddr(msg?.from?.emailAddress?.address || msg?.fromAddress || msg?.from);
-  if (!fromAddr || !selfAddresses.has(fromAddr)) return false;
+  if (!isFromSelf(msg, selfAddresses)) return false;
   const preview = String(msg?.bodyPreview || '').trim();
   const bodyText = String(msg?.bodyText || graphBodyToPlain(msg?.body) || preview).trim();
   const combined = `${subject}\n${bodyText}`;
@@ -1553,24 +1565,51 @@ export function isThinSelfReminderEmail(msg, selfAddresses) {
   return thin;
 }
 
-async function listReminderCandidateMessages(client, userPath, folder, top = 40) {
+/** From-you Morning brief / Evening summary (BOTTOM LINE) — not Chanakya SendGrid digests. */
+export function isSelfDuplicateBriefEmail(msg, selfAddresses) {
+  const subject = String(msg?.subject || '').trim();
+  if (!SELF_DUPLICATE_BRIEF_SUBJECT_RE.test(subject)) return false;
+  if (!isFromSelf(msg, selfAddresses)) return false;
+  const preview = String(msg?.bodyPreview || '').trim();
+  const bodyText = String(msg?.bodyText || graphBodyToPlain(msg?.body) || preview).trim();
+  const combined = `${subject}\n${bodyText}`;
+  // Keep real Chanakya digests if somehow From-you (SendGrid branded).
+  if (/Strategic AI Advisor Briefing|☀️\s*Briefing|Chanakya —/i.test(combined)) return false;
+  // Require the external agent's section markers so we don't delete unrelated "Morning brief" mail.
+  if (SELF_DUPLICATE_BRIEF_BODY_RE.test(combined)) return true;
+  if (/\bBOTTOM\s+LINE\b/i.test(combined) && /\bACT\s+TODAY\b/i.test(combined)) return true;
+  // Subject-only match with short/medium preview that already looks like the brief header.
+  if (/^(MORNING\s+BRIEF|EVENING\s+SUMMARY)\b/i.test(bodyText || preview)) return true;
+  return false;
+}
+
+export function isJunkSelfMail(msg, selfAddresses) {
+  return isThinSelfReminderEmail(msg, selfAddresses) || isSelfDuplicateBriefEmail(msg, selfAddresses);
+}
+
+async function listFolderMessagesBySearchOrFilter(client, userPath, folder, { search, filterStartsWith, top = 40 }) {
   try {
     const prefer = 'outlook.body-content-type="text"';
-    // Search is broader than $filter contains() across tenants; then we match precisely in JS.
     const res = await client
       .api(`${userPath}/mailFolders/${folder}/messages`)
-      .search('"subject:Reminder:"')
+      .search(search)
       .select('id,subject,bodyPreview,body,from,toRecipients,receivedDateTime,sentDateTime,isRead,internetMessageId')
       .top(Math.min(Math.max(top, 1), 50))
       .header('Prefer', prefer)
       .get();
     return res?.value || [];
   } catch (searchErr) {
-    // Fallback without $search (some app-only tenants restrict search).
+    if (!filterStartsWith) {
+      console.warn(
+        `listFolderMessagesBySearchOrFilter(${folder}, ${search}) failed:`,
+        searchErr?.message || searchErr
+      );
+      return [];
+    }
     try {
       const res = await client
         .api(`${userPath}/mailFolders/${folder}/messages`)
-        .filter("startswith(subject,'Reminder:')")
+        .filter(`startswith(subject,'${filterStartsWith.replace(/'/g, "''")}')`)
         .select('id,subject,bodyPreview,body,from,toRecipients,receivedDateTime,sentDateTime,isRead,internetMessageId')
         .top(Math.min(Math.max(top, 1), 50))
         .orderby('receivedDateTime desc')
@@ -1579,7 +1618,7 @@ async function listReminderCandidateMessages(client, userPath, folder, top = 40)
       return res?.value || [];
     } catch (filterErr) {
       console.warn(
-        `listReminderCandidateMessages(${folder}) failed:`,
+        `listFolderMessagesBySearchOrFilter(${folder}) failed:`,
         searchErr?.message || searchErr,
         '/',
         filterErr?.message || filterErr
@@ -1589,11 +1628,36 @@ async function listReminderCandidateMessages(client, userPath, folder, top = 40)
   }
 }
 
-function mapThinReminderHit(m, folder) {
+async function listJunkSelfCandidateMessages(client, userPath, folder, top = 40) {
+  const queries = [
+    { search: '"subject:Reminder:"', filterStartsWith: 'Reminder:' },
+    { search: '"subject:Morning brief"', filterStartsWith: 'Morning brief' },
+    { search: '"subject:Evening summary"', filterStartsWith: 'Evening summary' },
+  ];
+  const byId = new Map();
+  for (const q of queries) {
+    const batch = await listFolderMessagesBySearchOrFilter(client, userPath, folder, {
+      ...q,
+      top,
+    });
+    for (const m of batch) {
+      if (m?.id) byId.set(m.id, m);
+    }
+  }
+  return [...byId.values()];
+}
+
+/** @deprecated use listJunkSelfCandidateMessages */
+async function listReminderCandidateMessages(client, userPath, folder, top = 40) {
+  return listJunkSelfCandidateMessages(client, userPath, folder, top);
+}
+
+function mapThinReminderHit(m, folder, kind = 'thin_reminder') {
   const bodyText = graphBodyToPlain(m.body) || String(m.bodyPreview || '').trim();
   return {
     id: m.id,
     folder,
+    kind,
     subject: m.subject || '',
     from: m.from?.emailAddress?.address || null,
     fromName: m.from?.emailAddress?.name || null,
@@ -1607,7 +1671,8 @@ function mapThinReminderHit(m, folder) {
 }
 
 /**
- * Find From-you one-liner Reminder emails in Inbox + Sent Items.
+ * Find From-you junk mail in Inbox + Sent Items:
+ * thin Reminder one-liners + Morning brief / Evening summary (BOTTOM LINE) duplicates.
  * Does not modify calendar reminders / laptop pop-ups.
  */
 export async function findThinSelfReminderEmails(
@@ -1617,7 +1682,14 @@ export async function findThinSelfReminderEmails(
   userPrincipalName,
   { extraSelfAddresses = [], topPerFolder = 40, includeHeaders = false } = {}
 ) {
-  const result = { matches: [], scanned: 0, folders: {}, error: null, permissionHint: null };
+  const result = {
+    matches: [],
+    scanned: 0,
+    folders: {},
+    error: null,
+    permissionHint: null,
+    byKind: { thin_reminder: 0, duplicate_brief: 0 },
+  };
   if (!userPrincipalName) {
     result.error = 'userPrincipalName required';
     return result;
@@ -1630,7 +1702,7 @@ export async function findThinSelfReminderEmails(
     const selfs = selfAddressSet(userPrincipalName, extraSelfAddresses);
     const folders = ['inbox', 'sentitems'];
     for (const folder of folders) {
-      const raw = await listReminderCandidateMessages(client, userPath, folder, topPerFolder);
+      const raw = await listJunkSelfCandidateMessages(client, userPath, folder, topPerFolder);
       result.folders[folder] = { scanned: raw.length, matched: 0 };
       result.scanned += raw.length;
       for (const m of raw) {
@@ -1639,8 +1711,11 @@ export async function findThinSelfReminderEmails(
           bodyText: graphBodyToPlain(m.body) || String(m.bodyPreview || ''),
           fromAddress: m.from?.emailAddress?.address,
         };
-        if (!isThinSelfReminderEmail(mapped, selfs)) continue;
-        const hit = mapThinReminderHit(m, folder);
+        const isReminder = isThinSelfReminderEmail(mapped, selfs);
+        const isBrief = !isReminder && isSelfDuplicateBriefEmail(mapped, selfs);
+        if (!isReminder && !isBrief) continue;
+        const kind = isReminder ? 'thin_reminder' : 'duplicate_brief';
+        const hit = mapThinReminderHit(m, folder, kind);
         if (includeHeaders && m.id) {
           try {
             const full = await client
@@ -1658,6 +1733,7 @@ export async function findThinSelfReminderEmails(
         }
         result.matches.push(hit);
         result.folders[folder].matched += 1;
+        result.byKind[kind] = (result.byKind[kind] || 0) + 1;
       }
     }
     return result;
@@ -1675,8 +1751,9 @@ export async function findThinSelfReminderEmails(
 }
 
 /**
- * Soft-delete thin From-you Reminder emails (moves to Deleted Items).
+ * Soft-delete From-you junk mail (thin Reminder + Morning/Evening brief duplicates).
  * Requires Mail.ReadWrite. Leaves Outlook calendar pop-ups untouched.
+ * Does not delete Chanakya SendGrid digests.
  */
 export async function purgeThinSelfReminderEmails(
   tenantId,
@@ -1698,6 +1775,7 @@ export async function purgeThinSelfReminderEmails(
     failed: 0,
     matches: found.matches,
     folders: found.folders,
+    byKind: found.byKind || { thin_reminder: 0, duplicate_brief: 0 },
     error: found.error || null,
     permissionHint: found.permissionHint || null,
     errors: [],
@@ -1721,7 +1799,7 @@ export async function purgeThinSelfReminderEmails(
         if (result.errors.length < 5) result.errors.push(`${hit.subject}: ${msg}`);
         if (/access is denied|forbidden|mail\.readwrite/i.test(msg)) {
           result.permissionHint =
-            'Azure app needs Mail.ReadWrite (Application) + admin consent to delete these Reminder emails.';
+            'Azure app needs Mail.ReadWrite (Application) + admin consent to delete these From-you Reminder/brief emails.';
         }
       }
     }
@@ -1730,15 +1808,18 @@ export async function purgeThinSelfReminderEmails(
     result.error = normalized.error;
     result.permissionHint =
       result.permissionHint ||
-      'Azure app needs Mail.ReadWrite (Application) + admin consent to delete these Reminder emails.';
+      'Azure app needs Mail.ReadWrite (Application) + admin consent to delete these From-you Reminder/brief emails.';
   }
   return result;
 }
 
-/** Classify thin Reminder mail headers into a likely source for Config diagnose. */
+/** Classify junk From-you mail headers into a likely source for Config diagnose. */
 function classifyThinReminderSource(headers = {}, fromAddr = '', toAddrs = [], subject = '', preview = '') {
   const blob = `${JSON.stringify(headers)} ${preview} ${subject}`.toLowerCase();
   if (/sendgrid|x-sg-|x-smtpapi/i.test(blob)) return 'sendgrid_or_strategic_advisor';
+  if (/^(morning\s+brief|evening\s+summary)\b/i.test(subject) || /\bbottom\s+line\b/i.test(preview)) {
+    return 'external_graph_self_brief';
+  }
   if (/powerautomate|power-automate|microsoft power automate|flow\.microsoft|x-ms-workflow/i.test(blob)) {
     return 'power_automate';
   }
@@ -1829,10 +1910,52 @@ export async function diagnoseSelfReminderEmails(
   return result;
 }
 
+async function upsertInboxDeleteRule(client, userPath, existing, { displayName, subjectContains, fromAddresses, sequenceHint, dryRun }) {
+  const prior = existing.find((r) => String(r.displayName || '').trim() === displayName);
+  const desired = {
+    displayName,
+    sequence: prior?.sequence || sequenceHint || 1,
+    isEnabled: true,
+    conditions: {
+      subjectContains,
+      fromAddresses,
+      sentOnlyToMe: true,
+    },
+    actions: {
+      delete: true,
+      stopProcessingRules: true,
+    },
+  };
+  const out = {
+    ruleName: displayName,
+    created: false,
+    updated: false,
+    alreadyPresent: !!prior,
+    ruleId: prior?.id || null,
+    preview: dryRun ? desired : undefined,
+  };
+  if (dryRun) return out;
+  if (prior?.id) {
+    await client.api(`${userPath}/mailFolders/inbox/messageRules/${encodeURIComponent(prior.id)}`).patch({
+      isEnabled: true,
+      conditions: desired.conditions,
+      actions: desired.actions,
+    });
+    out.updated = true;
+    out.ruleId = prior.id;
+    return out;
+  }
+  const created = await client.api(`${userPath}/mailFolders/inbox/messageRules`).post(desired);
+  out.created = true;
+  out.ruleId = created?.id || null;
+  return out;
+}
+
 /**
- * Install (or verify) an Exchange inbox rule that deletes From-you mails whose subject
- * contains "Reminder:" — stops thin online reminders on arrival without clearing calendar pop-ups.
- * Requires MailboxSettings.ReadWrite (Application) + admin consent.
+ * Install (or verify) Exchange inbox rules that delete From-you junk on arrival:
+ * - subject contains "Reminder:" (thin calendar one-liners)
+ * - subject contains "Morning brief" / "Evening summary" (external Graph agent duplicates)
+ * Does not clear calendar pop-ups. Requires MailboxSettings.ReadWrite (Application) + admin consent.
  */
 export async function ensureThinSelfReminderInboxRule(
   tenantId,
@@ -1848,6 +1971,7 @@ export async function ensureThinSelfReminderInboxRule(
     updated: false,
     alreadyPresent: false,
     ruleId: null,
+    briefRule: null,
     error: null,
     permissionHint: null,
   };
@@ -1882,48 +2006,42 @@ export async function ensureThinSelfReminderInboxRule(
       return result;
     }
 
-    const prior = existing.find(
-      (r) => String(r.displayName || '').trim() === THIN_SELF_REMINDER_INBOX_RULE_NAME
-    );
     const fromAddresses = selfs.slice(0, 8).map((address) => ({
       emailAddress: { address },
     }));
-    const desired = {
+
+    const reminder = await upsertInboxDeleteRule(client, userPath, existing, {
       displayName: THIN_SELF_REMINDER_INBOX_RULE_NAME,
-      sequence: prior?.sequence || 1,
-      isEnabled: true,
-      conditions: {
-        subjectContains: ['Reminder:'],
-        fromAddresses,
-        sentOnlyToMe: true,
-      },
-      actions: {
-        delete: true,
-        stopProcessingRules: true,
-      },
-    };
+      subjectContains: ['Reminder:'],
+      fromAddresses,
+      sequenceHint: 1,
+      dryRun: !!dryRun,
+    });
+    result.created = reminder.created;
+    result.updated = reminder.updated;
+    result.alreadyPresent = reminder.alreadyPresent && !reminder.updated && !reminder.created;
+    result.ruleId = reminder.ruleId;
+    if (reminder.preview) result.preview = reminder.preview;
 
-    if (dryRun) {
-      result.alreadyPresent = !!prior;
-      result.ruleId = prior?.id || null;
-      result.preview = desired;
-      return result;
+    // Refresh rule list after first upsert so we don't duplicate on second create in same call.
+    if (!dryRun && (reminder.created || reminder.updated)) {
+      try {
+        const res = await client.api(`${userPath}/mailFolders/inbox/messageRules`).top(100).get();
+        existing = res?.value || existing;
+      } catch (_) {
+        /* keep prior list */
+      }
     }
 
-    if (prior?.id) {
-      await client.api(`${userPath}/mailFolders/inbox/messageRules/${encodeURIComponent(prior.id)}`).patch({
-        isEnabled: true,
-        conditions: desired.conditions,
-        actions: desired.actions,
-      });
-      result.updated = true;
-      result.ruleId = prior.id;
-      return result;
-    }
-
-    const created = await client.api(`${userPath}/mailFolders/inbox/messageRules`).post(desired);
-    result.created = true;
-    result.ruleId = created?.id || null;
+    const brief = await upsertInboxDeleteRule(client, userPath, existing, {
+      displayName: SELF_DUPLICATE_BRIEF_INBOX_RULE_NAME,
+      // Graph subjectContains matches if ANY listed string appears in the subject.
+      subjectContains: ['Morning brief', 'Evening summary'],
+      fromAddresses,
+      sequenceHint: 2,
+      dryRun: !!dryRun,
+    });
+    result.briefRule = brief;
     return result;
   } catch (err) {
     const normalized = normalizeAzureError(err);
