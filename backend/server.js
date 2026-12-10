@@ -1,5 +1,5 @@
 /** Version marker - bump to verify new code is deployed */
-const BACKEND_VERSION = '2026-12-09-henry-not-meeting-reminder-calls';
+const BACKEND_VERSION = '2026-12-10-purge-from-you-duplicate-briefs';
 
 /** Effective cloud briefing Graph caps (safe to expose on /health — not secrets). */
 function getCloudBriefingCaps() {
@@ -4192,6 +4192,7 @@ async function purgeThinSelfReminderEmailsUpcoming(opts = {}) {
       failed: 0,
       matches: found.matches,
       folders: found.folders,
+      byKind: found.byKind || { thin_reminder: 0, duplicate_brief: 0 },
       error: found.error || null,
       permissionHint: found.permissionHint || null,
       errors: [],
@@ -4212,9 +4213,12 @@ async function purgeThinSelfReminderEmailsUpcoming(opts = {}) {
     result.userPrincipalName = userPrincipalName;
   }
   writeThinSelfReminderPurgeResult(result);
+  const byKind = result.byKind || {};
   console.log(
-    `🧹 Thin self-reminder purge: scanned=${result.scanned} matched=${result.matched} ` +
-    `deleted=${result.deleted} failed=${result.failed}${result.dryRun ? ' (dry-run)' : ''}`
+    `🧹 From-you junk purge: scanned=${result.scanned} matched=${result.matched} ` +
+    `deleted=${result.deleted} failed=${result.failed}` +
+    ` (reminders=${byKind.thin_reminder || 0} briefs=${byKind.duplicate_brief || 0})` +
+    `${result.dryRun ? ' (dry-run)' : ''}`
   );
   return result;
 }
@@ -4230,11 +4234,13 @@ app.post('/api/meeting-prep/purge-thin-self-reminder-emails', express.json(), as
     if (result.error && !result.matched) {
       return res.status(500).json({ success: false, error: result.error, permissionHint: result.permissionHint, ...result });
     }
+    const byKind = result.byKind || {};
+    const kindNote = ` (Reminder one-liners=${byKind.thin_reminder || 0}, Morning/Evening briefs=${byKind.duplicate_brief || 0})`;
     const msg = result.dryRun
-      ? `Found ${result.matched} thin From-you Reminder email(s) (dry-run; nothing deleted).`
+      ? `Found ${result.matched} From-you junk email(s)${kindNote} (dry-run; nothing deleted).`
       : (result.failed
-        ? `Deleted ${result.deleted}; ${result.failed} failed.${result.permissionHint ? ` ${result.permissionHint}` : ''}`
-        : `Deleted ${result.deleted} thin From-you Reminder email(s). Laptop Outlook pop-ups were not changed.`);
+        ? `Deleted ${result.deleted}; ${result.failed} failed.${kindNote}${result.permissionHint ? ` ${result.permissionHint}` : ''}`
+        : `Deleted ${result.deleted} From-you junk email(s)${kindNote}. Laptop Outlook pop-ups and Chanakya SendGrid digests were not changed.`);
     res.json({ success: true, message: msg, ...result });
   } catch (e) {
     console.error('purge-thin-self-reminder-emails failed:', e.message);
@@ -4287,8 +4293,8 @@ app.post('/api/meeting-prep/diagnose-self-reminders', express.json(), async (req
     }
     const top = (result.messages || []).find((m) => !m.error);
     const msg = result.summary?.count
-      ? `Found ${result.summary.count} From-you Reminder mail(s). Top likely source: ${top?.likelySource || 'unknown'}.`
-      : 'No From-you Reminder one-liners found in the lookback window.';
+      ? `Found ${result.summary.count} From-you junk mail(s) (Reminder one-liners + Morning/Evening briefs). Top likely source: ${top?.likelySource || 'unknown'}.`
+      : 'No From-you Reminder one-liners or Morning/Evening brief duplicates found in the lookback window.';
     res.json({ success: true, message: msg, version: BACKEND_VERSION, ...result });
   } catch (e) {
     console.error('diagnose-self-reminders failed:', e.message);
@@ -4349,16 +4355,18 @@ async function ensureThinSelfReminderInboxRuleUpcoming(opts = {}) {
   );
   result.userPrincipalName = userPrincipalName;
   writeThinSelfReminderInboxRuleResult(result);
+  const brief = result.briefRule || {};
   console.log(
-    `📥 Thin Reminder inbox rule: created=${!!result.created} updated=${!!result.updated} ` +
-    `present=${!!result.alreadyPresent} error=${result.error || 'none'}`
+    `📥 From-you junk inbox rules: reminder created=${!!result.created} updated=${!!result.updated} ` +
+    `present=${!!result.alreadyPresent}; brief created=${!!brief.created} updated=${!!brief.updated} ` +
+    `present=${!!brief.alreadyPresent}; error=${result.error || 'none'}`
   );
   return result;
 }
 
 /**
- * Install Exchange inbox rule: delete From-you subject-contains "Reminder:" on arrival.
- * Keeps laptop Outlook calendar pop-ups. Needs MailboxSettings.ReadWrite.
+ * Install Exchange inbox rules: delete From-you "Reminder:" and "Morning brief"/"Evening summary"
+ * on arrival. Keeps laptop Outlook calendar pop-ups. Needs MailboxSettings.ReadWrite.
  */
 app.post('/api/meeting-prep/ensure-thin-self-reminder-inbox-rule', express.json(), async (req, res) => {
   try {
@@ -4372,15 +4380,19 @@ app.post('/api/meeting-prep/ensure-thin-self-reminder-inbox-rule', express.json(
         ...result,
       });
     }
+    const brief = result.briefRule || {};
+    const briefBit = brief.created
+      ? ' + Morning/Evening brief rule created'
+      : (brief.updated ? ' + Morning/Evening brief rule updated' : ' + Morning/Evening brief rule present');
     const msg = result.dryRun
       ? (result.alreadyPresent
-        ? 'Inbox rule already present (dry-run; nothing changed).'
-        : 'Inbox rule would be created (dry-run; nothing changed).')
+        ? `Inbox rules already present (dry-run; nothing changed).${briefBit}`
+        : `Inbox rules would be created (dry-run; nothing changed).${briefBit}`)
       : (result.created
-        ? 'Installed inbox rule to delete From-you Reminder: emails on arrival.'
+        ? `Installed inbox rules to delete From-you Reminder: and Morning/Evening brief emails on arrival.${briefBit}`
         : (result.updated
-          ? 'Updated inbox rule to delete From-you Reminder: emails on arrival.'
-          : 'Inbox rule already present.'));
+          ? `Updated Reminder: inbox rule; Morning/Evening brief rule handled.${briefBit}`
+          : `Inbox rules already present.${briefBit}`));
     res.json({ success: true, message: msg, version: BACKEND_VERSION, ...result });
   } catch (e) {
     console.error('ensure-thin-self-reminder-inbox-rule failed:', e.message);
@@ -5622,7 +5634,7 @@ app.get('/health', (req, res) => {
         henryReminderCallsEnabled: c?.travelAgent?.reminderCallsEnabled === true,
         meetingTwilioAlertsEnabled: c?.briefings?.meetingTwilioAlertsEnabled === true,
         reminderVoiceHardBlocked: true,
-        note: 'Thin From-you Reminder: … at … ET emails are not Henry. Henry subjects look like "Henry reminder — …". Phone buzzes without hearing "Strategic AI Advisor" / "This is Henry" are Outlook/mail notifications.',
+        note: 'From-you Reminder: … at … ET one-liners and Morning brief / Evening summary (BOTTOM LINE) are not Henry/Chanakya. Chanakya digests use SendGrid subject ☀️ Briefing. Phone buzzes without hearing "Strategic AI Advisor" / "This is Henry" are Outlook/mail notifications.',
         latestThinSelfReminder: latest
           ? {
               subject: latest.subject || null,
@@ -7427,6 +7439,35 @@ function ensureHenryReminderCallsStayOffV2() {
     console.log('🔕 Henry reminder calls stay off v2: Reminder: voice hard-blocked; Outlook From-you Reminder mail ≠ Henry');
   } catch (e) {
     console.warn('Henry reminder calls stay-off v2 failed:', e.message);
+  }
+}
+
+/**
+ * v3: Also purge From-you Morning brief / Evening summary (BOTTOM LINE) duplicates
+ * that arrive alongside Chanakya SendGrid digests. Mail.ReadWrite was granted ~Dec 10.
+ */
+function ensurePurgeSelfDuplicateBriefsV3() {
+  try {
+    const cfg = loadConfig() || {};
+    if (Number(cfg.purgeSelfDuplicateBriefsVersion) >= 3) return;
+    cfg.briefings = {
+      ...(cfg.briefings || {}),
+      purgeThinSelfReminderEmails: true,
+      suppressOutlookReminders: false,
+      meetingTwilioAlertsEnabled: false,
+      meetingPrepWhatsAppEnabled: false,
+    };
+    cfg.travelAgent = {
+      ...(cfg.travelAgent || {}),
+      reminderCallsEnabled: false,
+      reminderEmailsEnabled: cfg?.travelAgent?.reminderEmailsEnabled !== false,
+    };
+    cfg.purgeSelfDuplicateBriefsVersion = 3;
+    cfg.purgeThinSelfReminderEmailsVersion = Math.max(1, Number(cfg.purgeThinSelfReminderEmailsVersion) || 0);
+    fs.writeFileSync(CONFIG_PATH, JSON.stringify(cfg, null, 2), 'utf8');
+    console.log('🧹 Purge From-you duplicate briefs v3: Morning brief / Evening summary + Reminder one-liners; Chanakya SendGrid kept');
+  } catch (e) {
+    console.warn('Purge self duplicate briefs v3 failed:', e.message);
   }
 }
 
@@ -11878,8 +11919,8 @@ function startMonitoring(boundPort) {
     console.log('📅 Outlook reminder suppress OFF — laptop calendar pop-ups kept');
   }
 
-  // Delete From-you one-liner Reminder emails (Power Automate / mobile) without clearing calendar pop-ups.
-  // Minute cadence catches mail before the next meeting nudge; inbox rule (below) deletes on arrival when permitted.
+  // Delete From-you junk: Reminder one-liners + Morning/Evening brief duplicates (not Chanakya SendGrid).
+  // Minute cadence + inbox rules on arrival. Does not clear laptop calendar pop-ups.
   if (cfg?.briefings?.purgeThinSelfReminderEmails !== false) {
     cron.schedule('* * * * *', async () => {
       try {
@@ -11887,22 +11928,22 @@ function startMonitoring(boundPort) {
         if (c?.briefings?.purgeThinSelfReminderEmails === false) return;
         await purgeThinSelfReminderEmailsUpcoming({});
       } catch (e) {
-        console.warn('Thin self-reminder email purge cron error:', e.message);
+        console.warn('From-you junk email purge cron error:', e.message);
       }
     });
-    console.log('🧹 Thin self-reminder email purge: every 1 min (Mail.ReadWrite); Outlook pop-ups untouched');
+    console.log('🧹 From-you junk purge: every 1 min (Reminder + Morning/Evening briefs; Mail.ReadWrite); Outlook pop-ups untouched');
     setTimeout(() => {
       purgeThinSelfReminderEmailsUpcoming({}).catch((e) =>
-        console.warn('Startup thin self-reminder purge failed:', e.message)
+        console.warn('Startup From-you junk purge failed:', e.message)
       );
     }, IS_CLOUD ? 75_000 : 20_000);
     setTimeout(() => {
       ensureThinSelfReminderInboxRuleUpcoming({}).catch((e) =>
-        console.warn('Startup thin Reminder inbox rule failed:', e.message)
+        console.warn('Startup From-you junk inbox rules failed:', e.message)
       );
     }, IS_CLOUD ? 90_000 : 25_000);
   } else {
-    console.log('🧹 Thin self-reminder email purge OFF');
+    console.log('🧹 From-you junk email purge OFF');
   }
 
   // Chanakya weekly review: HARD-LOCKED Friday 18:00 America/New_York, once per week
@@ -12184,6 +12225,7 @@ function startServer() {
   ensurePurgeThinSelfReminderEmails();
   ensureBlockThinReminderVoiceCalls();
   ensureHenryReminderCallsStayOffV2();
+  ensurePurgeSelfDuplicateBriefsV3();
   if (IS_CLOUD && !DASHBOARD_ACCESS_TOKEN) {
     console.warn('🔐 SECURITY: DASHBOARD_ACCESS_TOKEN is not set — Config API/UI are open to the internet. Set a long random token on Render and unlock the Vercel UI.');
   } else if (DASHBOARD_ACCESS_TOKEN) {

@@ -3017,10 +3017,10 @@ export const ConfigDashboard: React.FC = () => {
                       onChange={(e) => setConfig({ ...config, briefings: { ...config.briefings, purgeThinSelfReminderEmails: e.target.checked }})}
                       className="rounded border-gray-500 bg-gray-600 text-lobster-500 focus:ring-lobster-500"
                     />
-                    <span className="text-sm text-gray-400">Auto-delete From-you one-liner Reminder emails (keeps laptop Outlook pop-ups)</span>
+                    <span className="text-sm text-gray-400">Auto-delete From-you Reminder one-liners + Morning/Evening brief duplicates (keeps laptop Outlook pop-ups)</span>
                   </label>
                   <p className="text-xs text-gray-500 -mt-1 pl-7">
-                    Stops From-yourself online one-liners like <span className="text-gray-400">Reminder: Weekly Leads Connect at 1:00 PM ET</span> without killing laptop Outlook pop-ups. Purges Inbox/Sent every minute (<span className="text-gray-400">Mail.ReadWrite</span>) and installs an Exchange inbox rule on arrival (<span className="text-gray-400">MailboxSettings.ReadWrite</span>). These are <span className="text-gray-400">not Henry</span> — agent Twilio voice for any <span className="text-gray-400">Reminder:</span> script is hard-blocked. If the phone still rings without hearing &quot;Strategic AI Advisor&quot; / &quot;This is Henry&quot;, silence Outlook/mail notifications on the phone (laptop pop-ups can stay). Also check <span className="text-gray-400">flow.microsoft.com</span> for an &quot;email me before meetings&quot; flow.
+                    Stops From-yourself online junk: <span className="text-gray-400">Reminder: … at … ET</span> one-liners and <span className="text-gray-400">Morning brief — …</span> / <span className="text-gray-400">Evening summary — …</span> (BOTTOM LINE / ACT TODAY) that arrive alongside Chanakya. Does <span className="text-gray-400">not</span> delete Chanakya SendGrid digests (<span className="text-gray-400">☀️ Briefing</span>) or kill laptop Outlook pop-ups. Purges Inbox/Sent every minute (<span className="text-gray-400">Mail.ReadWrite</span>) and installs Exchange inbox rules on arrival (<span className="text-gray-400">MailboxSettings.ReadWrite</span>). Twilio voice for any <span className="text-gray-400">Reminder:</span> script is hard-blocked. If the phone still buzzes at 2:40 AM without hearing &quot;Strategic AI Advisor&quot; / &quot;This is Henry&quot;, silence Outlook/mail notifications on the phone. The From-you morning brief is an external Azure Graph agent (not this repo) — purge stops delivery into your inbox; disable that agent to stop generation.
                   </p>
                   <div className="flex items-center gap-3 flex-wrap pl-7">
                     <button
@@ -3052,7 +3052,7 @@ export const ConfigDashboard: React.FC = () => {
                         setTimeout(() => setMessage(null), 14000);
                       }}
                     >
-                      Delete thin Reminder emails now
+                      Delete From-you Reminder + brief junk now
                     </button>
                     <button
                       type="button"
@@ -3075,12 +3075,12 @@ export const ConfigDashboard: React.FC = () => {
                               : (data.message || data.error || 'Inbox rule update finished.'),
                           });
                         } catch {
-                          setMessage({ type: 'error', text: 'Could not reach backend to install Reminder inbox rule.' });
+                          setMessage({ type: 'error', text: 'Could not reach backend to install Reminder/brief inbox rules.' });
                         }
                         setTimeout(() => setMessage(null), 16000);
                       }}
                     >
-                      Install inbox rule (delete on arrival)
+                      Install inbox rules (delete on arrival)
                     </button>
                     <button
                       type="button"
