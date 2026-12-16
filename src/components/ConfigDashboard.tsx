@@ -1906,7 +1906,7 @@ export const ConfigDashboard: React.FC = () => {
         improvementUseWebResearch: true,
         improvementAutoApplyConfig: false,
         improvementAlertWhatsApp: true,
-        improvementAlertEmail: false,
+        improvementAlertEmail: true,
         ideationEnabled: true,
       },
     };
@@ -4329,7 +4329,7 @@ export const ConfigDashboard: React.FC = () => {
                 Capability improvement &amp; new-agent ideation
               </h2>
               <p className="text-sm text-gray-400 mb-4">
-                Separate from the ~30‑minute health check. This job runs on the improve interval (default every 24h), invents fleet upgrades plus new/marketable agents, and digests to WhatsApp when ideas exist (email digests are off unless you enable them below). Open proposals also show here after <strong>Run invent / improve</strong>. Safe config gaps can auto-apply; new agents stay as recommendations (no blind auto-coding). WhatsApp: <code className="text-gray-300">cos invent</code> forces a pass now.
+                Separate from the ~30‑minute health check. This job runs on the improve interval (default every 24h), invents fleet upgrades plus new/marketable agents, and digests to WhatsApp + email when ideas exist (all on by default after deploy). Open proposals also show here after <strong>Run invent / improve</strong>. Safe config gaps can auto-apply; new agents stay as recommendations (no blind auto-coding). WhatsApp: <code className="text-gray-300">cos invent</code> forces a pass now.
               </p>
               <div className="space-y-4">
                 <div className="flex items-center gap-3">
@@ -4433,7 +4433,7 @@ export const ConfigDashboard: React.FC = () => {
                     <input
                       type="checkbox"
                       id="cosImproveAlertEmail"
-                      checked={config.chiefOfStaff?.improvementAlertEmail === true}
+                      checked={config.chiefOfStaff?.improvementAlertEmail !== false}
                       onChange={(e) =>
                         setConfig({
                           ...config,
@@ -4442,7 +4442,7 @@ export const ConfigDashboard: React.FC = () => {
                       }
                       className="rounded border-gray-600"
                     />
-                    <label htmlFor="cosImproveAlertEmail" className="text-sm">Email improvement digests</label>
+                    <label htmlFor="cosImproveAlertEmail" className="text-sm">Email improvement digests (on by default)</label>
                   </div>
                   <div className="flex items-end gap-3 pb-2">
                     <input
