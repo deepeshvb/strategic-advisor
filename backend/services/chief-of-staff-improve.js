@@ -999,7 +999,10 @@ Output plain text (markdown ok), max ~900 words, with sections: Goal, User flows
       !store.lastDigestAt ||
       Date.now() - Date.parse(store.lastDigestAt) > 20 * 60 * 60 * 1000;
 
-    if (shouldDigest && (result.openCount > 0 || applied.length || result.newAgentCount || result.marketAgentCount)) {
+    const hasIdeas =
+      result.openCount > 0 || applied.length || result.newAgentCount || result.marketAgentCount;
+
+    if (shouldDigest && hasIdeas) {
       if (notifyWa && twilioReady?.() && typeof sendWhatsApp === 'function') {
         try {
           await sendWhatsApp(formatImproveWhatsApp(result), false);
@@ -1023,6 +1026,23 @@ Output plain text (markdown ok), max ~900 words, with sections: Goal, User flows
       }
       saveStore(store);
       result.proposals = store.proposals;
+    } else if (shouldDigest && runIdeation && !hasIdeas) {
+      // Heartbeat so a silent empty invent cycle is still visible (LLM miss / no web / disabled askAI).
+      const heartbeat =
+        '👔 Chief of Staff invent ran, but produced 0 new/market agent ideas this cycle. ' +
+        'Reply "cos invent" to force another pass, or check Console → Chief of Staff → Last improve run.';
+      if (notifyWa && twilioReady?.() && typeof sendWhatsApp === 'function') {
+        try {
+          await sendWhatsApp(heartbeat, false);
+          store.lastDigestAt = new Date().toISOString();
+          saveStore(store);
+        } catch (e) {
+          console.warn('CoS invent heartbeat WhatsApp failed:', e.message);
+        }
+      } else {
+        console.warn('👔 CoS invent: 0 ideas and WhatsApp not ready — heartbeat skipped');
+      }
+      result.heartbeat = true;
     }
 
     return result;
