@@ -926,7 +926,7 @@ Output plain text (markdown ok), max ~900 words, with sections: Goal, User flows
     const useWeb = opts.useWebResearch !== false && cos.improvementUseWebResearch !== false;
     const autoApply = opts.autoApplyConfig === true || cos.improvementAutoApplyConfig === true;
     const notifyWa = opts.notifyWhatsApp !== false && cos.improvementAlertWhatsApp !== false;
-    const notifyEmail = opts.notifyEmail === true || cos.improvementAlertEmail === true;
+    const notifyEmail = opts.notifyEmail === true || (opts.notifyEmail !== false && cos.improvementAlertEmail !== false);
     const ideationOnly = opts.ideationOnly === true;
     const runFleetImprove = !ideationOnly && opts.fleetImprove !== false;
     const runIdeation =
