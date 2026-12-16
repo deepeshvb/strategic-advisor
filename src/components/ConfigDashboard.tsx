@@ -4329,7 +4329,7 @@ export const ConfigDashboard: React.FC = () => {
                 Capability improvement &amp; new-agent ideation
               </h2>
               <p className="text-sm text-gray-400 mb-4">
-                Inventories what each agent can do, reviews org data and public usage patterns, proposes fleet upgrades, and invents <em>new</em> bots for your efficiency plus groundbreaking agents you could build and release to market. Safe config gaps can be auto-applied; new agents stay as recommendations (no blind auto-coding from the web).
+                Separate from the ~30‑minute health check. This job runs on the improve interval (default every 24h), invents fleet upgrades plus new/marketable agents, and digests to WhatsApp when ideas exist (email digests are off unless you enable them below). Open proposals also show here after <strong>Run invent / improve</strong>. Safe config gaps can auto-apply; new agents stay as recommendations (no blind auto-coding). WhatsApp: <code className="text-gray-300">cos invent</code> forces a pass now.
               </p>
               <div className="space-y-4">
                 <div className="flex items-center gap-3">

@@ -1,5 +1,5 @@
 /** Version marker - bump to verify new code is deployed */
-const BACKEND_VERSION = '2026-12-10-purge-from-you-duplicate-briefs';
+const BACKEND_VERSION = '2026-12-16-cos-improve-health-visibility';
 
 /** Effective cloud briefing Graph caps (safe to expose on /health — not secrets). */
 function getCloudBriefingCaps() {
@@ -5650,10 +5650,36 @@ app.get('/health', (req, res) => {
     chiefOfStaff: (() => {
       try {
         const state = chiefOfStaff.loadState();
+        const cosCfg = loadConfig()?.chiefOfStaff || {};
+        let improve = null;
+        try {
+          const store = chiefOfStaffImprove.loadStore();
+          const open = (store.proposals || []).filter((p) => p.status === 'open' || p.status === 'sent');
+          improve = {
+            enabled: cosCfg.improvementEnabled !== false && cosCfg.enabled !== false,
+            ideationEnabled: cosCfg.ideationEnabled !== false,
+            intervalHours: Math.max(6, Math.min(168, parseInt(cosCfg.improvementIntervalHours, 10) || 24)),
+            alertWhatsApp: cosCfg.improvementAlertWhatsApp !== false,
+            alertEmail: cosCfg.improvementAlertEmail === true,
+            lastRunAt: store.lastRunAt || null,
+            lastIdeationAt: store.lastIdeationAt || null,
+            lastDigestAt: store.lastDigestAt || null,
+            openCount: open.length,
+            newAgentCount: open.filter((p) => p.actionType === 'new_agent').length,
+            marketAgentCount: open.filter((p) => p.actionType === 'market_agent').length,
+            appliedCount: (store.appliedConfigPatches || []).length,
+            buildsCount: (store.builds || []).length,
+          };
+        } catch (_) {
+          improve = { error: 'improve_store_unreadable' };
+        }
         return {
+          enabled: cosCfg.enabled !== false,
           lastRunAt: state.lastRunAt || null,
           overall: state.lastReport?.overall || null,
           issueCount: state.lastReport?.issueCount ?? null,
+          // Health check (every ~30m) ≠ capability improve / invent (every N hours).
+          improve,
         };
       } catch {
         return null;
