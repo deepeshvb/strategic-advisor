@@ -257,7 +257,7 @@ def build_doc() -> Document:
     table(
         ["Agent", "Typical messages", "WhatsApp", "Email", "Phone", "Other"],
         [
-            ["Chief of Staff", "Health OK/WARN, remediations; capability + new/market agent digests", "Yes", "Optional", "—", "Console"],
+            ["Chief of Staff", "Health OK/WARN, remediations; capability + new/market agent digests", "Yes", "Yes", "—", "Console"],
             ["Chanakya", "Briefings; meeting prep Reminder; meeting minutes; urgent", "Yes", "Yes", "No (prep)", "Notion (optional minutes)"],
             ["Henry", "Trip plans; reservation-window / price alerts; appointment reminders", "Yes", "Yes", "Yes (reminders)", "—"],
             ["StarkNavigator", "Morning digest; hot-buy alerts", "Yes", "Yes", "—", "—"],
@@ -582,7 +582,7 @@ def build_doc() -> Document:
             "Set improve interval (default 24 hours).",
             "Keep Use org signals and Web research on unless you want catalog-only proposals.",
             "Optional: Auto-apply safe config upgrades (high-priority config gaps only). Feature ideas stay recommendations.",
-            "Optional: WhatsApp and/or email digests when new recommendations appear.",
+            "Leave WhatsApp and email digests on (both default on). Recommendations email the admin address.",
             "Click Run capability review once. Review Fleet upgrades; Dismiss ones you do not want.",
         ]
     )
@@ -712,7 +712,7 @@ def build_doc() -> Document:
             "Health: WhatsApp `cos` / `cos fix`, or scheduled health cycle (~30 min).",
             "Capability improvements: WhatsApp `cos improve`, Console → Run capability review, or scheduled improve cycle (default every 24h). Digests can list fleet upgrades, applied safe config changes, new internal agents, and market ideas.",
             "New / market agents: WhatsApp `cos invent` / `new agents`, or Console → Invent new agents.",
-            "Channel: WhatsApp to CEO contact (optional email digests for improvements).",
+            "Channel: WhatsApp + email to the CEO/admin contact. Scheduled improve runs every 24 hours by default; digests send at most about once every 20 hours per channel.",
             "Sample health card below; invent/improve digests follow the same WhatsApp thread with sections for Fleet upgrades, New agents, and Market ideas.",
         ]
     )

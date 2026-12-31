@@ -1,5 +1,5 @@
 /** Version marker - bump to verify new code is deployed */
-const BACKEND_VERSION = '2026-12-16-cos-improve-health-visibility';
+const BACKEND_VERSION = '2026-12-31-cos-email-digests';
 
 /** Effective cloud briefing Graph caps (safe to expose on /health — not secrets). */
 function getCloudBriefingCaps() {
@@ -5660,10 +5660,11 @@ app.get('/health', (req, res) => {
             ideationEnabled: cosCfg.ideationEnabled !== false,
             intervalHours: Math.max(6, Math.min(168, parseInt(cosCfg.improvementIntervalHours, 10) || 24)),
             alertWhatsApp: cosCfg.improvementAlertWhatsApp !== false,
-            alertEmail: cosCfg.improvementAlertEmail === true,
+            alertEmail: cosCfg.improvementAlertEmail !== false,
             lastRunAt: store.lastRunAt || null,
             lastIdeationAt: store.lastIdeationAt || null,
             lastDigestAt: store.lastDigestAt || null,
+            lastEmailDigestAt: store.lastEmailDigestAt || null,
             openCount: open.length,
             newAgentCount: open.filter((p) => p.actionType === 'new_agent').length,
             marketAgentCount: open.filter((p) => p.actionType === 'market_agent').length,
@@ -7497,6 +7498,26 @@ function ensurePurgeSelfDuplicateBriefsV3() {
   }
 }
 
+/**
+ * One-time: Chief of Staff recommendation digests go to email as well as WhatsApp.
+ * Saved configs often persisted the old opt-in default (`improvementAlertEmail: false`).
+ */
+function ensureChiefOfStaffEmailDigestsV1() {
+  try {
+    const cfg = loadConfig() || {};
+    if (Number(cfg.chiefOfStaffEmailDigestsVersion) >= 1) return;
+    cfg.chiefOfStaff = {
+      ...(cfg.chiefOfStaff || {}),
+      improvementAlertEmail: true,
+    };
+    cfg.chiefOfStaffEmailDigestsVersion = 1;
+    fs.writeFileSync(CONFIG_PATH, JSON.stringify(cfg, null, 2), 'utf8');
+    console.log('👔 CoS recommendation email digests v1: ON (WhatsApp unchanged)');
+  } catch (e) {
+    console.warn('CoS email digest defaults v1 failed:', e.message);
+  }
+}
+
 /** True when meeting-related Twilio voice/WhatsApp should stay off (default after kill migration). */
 function meetingTwilioAlertsAllowed(cfg = null) {
   const c = cfg || loadConfig();
@@ -7661,7 +7682,7 @@ app.get('/api/config', (req, res) => {
       improvementUseWebResearch: cfg?.chiefOfStaff?.improvementUseWebResearch !== false,
       improvementAutoApplyConfig: cfg?.chiefOfStaff?.improvementAutoApplyConfig === true,
       improvementAlertWhatsApp: cfg?.chiefOfStaff?.improvementAlertWhatsApp !== false,
-      improvementAlertEmail: cfg?.chiefOfStaff?.improvementAlertEmail === true,
+      improvementAlertEmail: cfg?.chiefOfStaff?.improvementAlertEmail !== false,
       ideationEnabled: cfg?.chiefOfStaff?.ideationEnabled !== false,
     },
     notion: (() => {
@@ -7699,6 +7720,7 @@ app.get('/api/chief-of-staff/status', (req, res) => {
         lastRunAt: improveStore.lastRunAt || null,
         lastIdeationAt: improveStore.lastIdeationAt || null,
         lastDigestAt: improveStore.lastDigestAt || null,
+        lastEmailDigestAt: improveStore.lastEmailDigestAt || null,
         openCount: openProposals.length,
         newAgentCount: openProposals.filter((p) => p.actionType === 'new_agent').length,
         marketAgentCount: openProposals.filter((p) => p.actionType === 'market_agent').length,
@@ -7717,7 +7739,7 @@ app.get('/api/chief-of-staff/status', (req, res) => {
         improvementUseWebResearch: cosCfg.improvementUseWebResearch !== false,
         improvementAutoApplyConfig: cosCfg.improvementAutoApplyConfig === true,
         improvementAlertWhatsApp: cosCfg.improvementAlertWhatsApp !== false,
-        improvementAlertEmail: cosCfg.improvementAlertEmail === true,
+        improvementAlertEmail: cosCfg.improvementAlertEmail !== false,
         ideationEnabled: cosCfg.ideationEnabled !== false,
       },
     });
@@ -12252,6 +12274,7 @@ function startServer() {
   ensureBlockThinReminderVoiceCalls();
   ensureHenryReminderCallsStayOffV2();
   ensurePurgeSelfDuplicateBriefsV3();
+  ensureChiefOfStaffEmailDigestsV1();
   if (IS_CLOUD && !DASHBOARD_ACCESS_TOKEN) {
     console.warn('🔐 SECURITY: DASHBOARD_ACCESS_TOKEN is not set — Config API/UI are open to the internet. Set a long random token on Render and unlock the Vercel UI.');
   } else if (DASHBOARD_ACCESS_TOKEN) {

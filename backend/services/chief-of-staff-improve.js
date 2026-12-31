@@ -154,13 +154,13 @@ export function createChiefOfStaffImprove(deps) {
   function loadStore() {
     try {
       if (!fs.existsSync(STORE_PATH)) {
-        return { proposals: [], lastRunAt: null, lastDigestAt: null, appliedConfigPatches: [], builds: [] };
+        return { proposals: [], lastRunAt: null, lastDigestAt: null, lastEmailDigestAt: null, appliedConfigPatches: [], builds: [] };
       }
       const store = JSON.parse(fs.readFileSync(STORE_PATH, 'utf8'));
       if (!Array.isArray(store.builds)) store.builds = loadBuildsFile();
       return store;
     } catch {
-      return { proposals: [], lastRunAt: null, lastDigestAt: null, appliedConfigPatches: [], builds: [] };
+      return { proposals: [], lastRunAt: null, lastDigestAt: null, lastEmailDigestAt: null, appliedConfigPatches: [], builds: [] };
     }
   }
 
@@ -926,7 +926,10 @@ Output plain text (markdown ok), max ~900 words, with sections: Goal, User flows
     const useWeb = opts.useWebResearch !== false && cos.improvementUseWebResearch !== false;
     const autoApply = opts.autoApplyConfig === true || cos.improvementAutoApplyConfig === true;
     const notifyWa = opts.notifyWhatsApp !== false && cos.improvementAlertWhatsApp !== false;
-    const notifyEmail = opts.notifyEmail === true || cos.improvementAlertEmail === true;
+    // Email digests default on. Explicit notifyEmail:false (WhatsApp/Console on-demand) still wins.
+    const notifyEmail =
+      opts.notifyEmail === true ||
+      (opts.notifyEmail !== false && cos.improvementAlertEmail !== false);
     const ideationOnly = opts.ideationOnly === true;
     const runFleetImprove = !ideationOnly && opts.fleetImprove !== false;
     const runIdeation =
@@ -994,54 +997,92 @@ Output plain text (markdown ok), max ~900 words, with sections: Goal, User flows
       webResearchSummary: (webResearch || []).map((w) => ({ agentId: w.agentId, hits: (w.hits || []).length })),
     };
 
-    const shouldDigest =
-      opts.forceNotify === true ||
-      !store.lastDigestAt ||
-      Date.now() - Date.parse(store.lastDigestAt) > 20 * 60 * 60 * 1000;
+    const digestWindowMs = 20 * 60 * 60 * 1000;
+    const digestDue = (iso) => {
+      const at = iso ? Date.parse(iso) : 0;
+      return !at || Number.isNaN(at) || Date.now() - at > digestWindowMs;
+    };
+    // Track email separately so a recent WhatsApp-only digest cannot block the first email.
+    const shouldDigestWa = notifyWa && (opts.forceNotify === true || digestDue(store.lastDigestAt));
+    const shouldDigestEmail = notifyEmail && (opts.forceNotify === true || digestDue(store.lastEmailDigestAt));
 
     const hasIdeas =
       result.openCount > 0 || applied.length || result.newAgentCount || result.marketAgentCount;
 
-    if (shouldDigest && hasIdeas) {
-      if (notifyWa && twilioReady?.() && typeof sendWhatsApp === 'function') {
+    const sendImproveEmail = async (subject, body) => {
+      if (typeof sendEmailReply !== 'function' || typeof getAdminEmail !== 'function') {
+        console.warn('CoS improve email skipped: mail helpers unavailable');
+        return false;
+      }
+      const to = getAdminEmail();
+      if (!to) {
+        console.warn('CoS improve email skipped: no admin email configured');
+        return false;
+      }
+      try {
+        const emailResult = await sendEmailReply(to, subject, body);
+        if (emailResult?.sent) {
+          console.log('📧 CoS improve digest emailed');
+          return true;
+        }
+        console.warn('CoS improve email not sent:', emailResult?.reason || 'unknown');
+        return false;
+      } catch (e) {
+        console.warn('CoS improve email failed:', e.message);
+        return false;
+      }
+    };
+
+    if ((shouldDigestWa || shouldDigestEmail) && hasIdeas) {
+      let waOk = false;
+      let emailOk = false;
+      if (shouldDigestWa && twilioReady?.() && typeof sendWhatsApp === 'function') {
         try {
           await sendWhatsApp(formatImproveWhatsApp(result), false);
+          waOk = true;
         } catch (e) {
           console.warn('CoS improve WhatsApp failed:', e.message);
         }
+      } else if (shouldDigestWa) {
+        console.warn('CoS improve WhatsApp skipped: Twilio not ready');
       }
-      if (notifyEmail && typeof sendEmailReply === 'function' && typeof getAdminEmail === 'function') {
-        const to = getAdminEmail();
-        if (to) {
-          try {
-            await sendEmailReply(to, 'Chief of Staff — improvements & new agents', formatImproveEmail(result));
-          } catch (e) {
-            console.warn('CoS improve email failed:', e.message);
-          }
+      if (shouldDigestEmail) {
+        emailOk = await sendImproveEmail(
+          'Chief of Staff — improvements & new agents',
+          formatImproveEmail(result)
+        );
+      }
+      if (waOk) store.lastDigestAt = new Date().toISOString();
+      if (emailOk) store.lastEmailDigestAt = new Date().toISOString();
+      if (waOk || emailOk) {
+        for (const p of store.proposals) {
+          if (p.status === 'open') p.status = 'sent';
         }
+        saveStore(store);
+        result.proposals = store.proposals;
       }
-      store.lastDigestAt = new Date().toISOString();
-      for (const p of store.proposals) {
-        if (p.status === 'open') p.status = 'sent';
-      }
-      saveStore(store);
-      result.proposals = store.proposals;
-    } else if (shouldDigest && runIdeation && !hasIdeas) {
+    } else if ((shouldDigestWa || shouldDigestEmail) && runIdeation && !hasIdeas) {
       // Heartbeat so a silent empty invent cycle is still visible (LLM miss / no web / disabled askAI).
       const heartbeat =
         '👔 Chief of Staff invent ran, but produced 0 new/market agent ideas this cycle. ' +
         'Reply "cos invent" to force another pass, or check Console → Chief of Staff → Last improve run.';
-      if (notifyWa && twilioReady?.() && typeof sendWhatsApp === 'function') {
+      let waOk = false;
+      let emailOk = false;
+      if (shouldDigestWa && twilioReady?.() && typeof sendWhatsApp === 'function') {
         try {
           await sendWhatsApp(heartbeat, false);
-          store.lastDigestAt = new Date().toISOString();
-          saveStore(store);
+          waOk = true;
         } catch (e) {
           console.warn('CoS invent heartbeat WhatsApp failed:', e.message);
         }
-      } else {
-        console.warn('👔 CoS invent: 0 ideas and WhatsApp not ready — heartbeat skipped');
       }
+      if (shouldDigestEmail) {
+        emailOk = await sendImproveEmail('Chief of Staff — invent heartbeat', heartbeat);
+      }
+      if (waOk) store.lastDigestAt = new Date().toISOString();
+      if (emailOk) store.lastEmailDigestAt = new Date().toISOString();
+      if (waOk || emailOk) saveStore(store);
+      else console.warn('👔 CoS invent: 0 ideas and no digest channel delivered — heartbeat skipped');
       result.heartbeat = true;
     }
 
