@@ -1,5 +1,5 @@
 /** Version marker - bump to verify new code is deployed */
-const BACKEND_VERSION = '2026-12-31-multi-cloud-llm';
+const BACKEND_VERSION = '2026-12-31-not-copied-triage';
 
 /** Effective cloud briefing Graph caps (safe to expose on /health — not secrets). */
 function getCloudBriefingCaps() {
@@ -122,6 +122,11 @@ import { transcribeVoiceNote, getFfmpegPath } from './voice-transcription.js';
 import { createEmailCompliance } from './communications/email-compliance.js';
 import { createChiefOfStaff } from './services/chief-of-staff.js';
 import { createChiefOfStaffImprove } from './services/chief-of-staff-improve.js';
+import {
+  buildNotCopiedTriage,
+  collectCeoEmails,
+  formatNotCopiedTriageWhatsApp,
+} from './services/not-copied-triage.js';
 import {
   askCloudProvider,
   cloudLlmReady,
@@ -261,6 +266,35 @@ function loadBriefingChannelSnapshot({ maxAgeMs = BRIEFING_SNAPSHOT_MAX_AGE_MS }
     console.warn('Briefing snapshot load failed:', e.message);
     return null;
   }
+}
+
+function loadNotCopiedTriage({ includeRepeat = false, limit = 40 } = {}) {
+  const snap = loadBriefingChannelSnapshot({ maxAgeMs: Math.max(BRIEFING_SNAPSHOT_MAX_AGE_MS, 36 * 60 * 60 * 1000) });
+  if (!snap?.data) {
+    return {
+      ready: false,
+      error: 'No recent full briefing snapshot. Run a Chanakya brief first.',
+      items: [],
+    };
+  }
+  const cfg = loadConfig();
+  const triage = buildNotCopiedTriage(snap.data, {
+    ceoEmails: [
+      ...collectCeoEmails(cfg, snap.data),
+      'deepesh.vellore@jerseytechpartners.com',
+    ],
+    memory: loadBriefingMemory() || {},
+    includeRepeat,
+    limit,
+  });
+  return {
+    ready: true,
+    source: 'snapshot',
+    snapshotAt: snap.savedAt,
+    snapshotAgeSec: snap.ageSec,
+    mailboxes: snap.mailboxes,
+    ...triage,
+  };
 }
 
 function briefingSnapshotHealth() {
@@ -5315,6 +5349,17 @@ app.post('/api/meeting-transcription/run', express.json(), async (req, res) => {
   }
 });
 
+app.get('/api/chanakya/not-copied-triage', (req, res) => {
+  try {
+    const includeRepeat = String(req.query?.includeRepeat || '') === '1';
+    const limit = parseInt(req.query?.limit, 10) || 40;
+    const result = loadNotCopiedTriage({ includeRepeat, limit });
+    res.json({ success: true, ...result, whatsapp: formatNotCopiedTriageWhatsApp(result) });
+  } catch (e) {
+    res.status(500).json({ success: false, error: e.message });
+  }
+});
+
 app.post('/api/notion/test', express.json(), async (req, res) => {
   try {
     const cfg = loadConfig();
@@ -6789,6 +6834,23 @@ app.post('/webhook/whatsapp', async (req, res) => {
 
       let response;
 
+      const wantsNotCopiedTriage =
+        lowerBody === 'triage' ||
+        lowerBody === 'not copied' ||
+        lowerBody === 'not-copied' ||
+        lowerBody === 'not copied triage' ||
+        lowerBody === 'triage not copied';
+      if (wantsNotCopiedTriage) {
+        try {
+          const triage = loadNotCopiedTriage({ limit: 12 });
+          response = formatNotCopiedTriageWhatsApp(triage, { limit: 8 });
+        } catch (e) {
+          response = `📋 Not-copied triage failed: ${e.message}`;
+        }
+        await sendWhatsApp(response, false, From);
+        return;
+      }
+
       // Short briefing commands → full company-wide pack. Longer freeform chat stays on the agent path.
       const wantsBriefing =
         lowerBody === 'brief' ||
@@ -6878,6 +6940,7 @@ app.post('/webhook/whatsapp', async (req, res) => {
 • "meeting prep" / "prep" - Upcoming meeting reminders with attendees, purpose, prep notes
 • "cos" / "chief of staff" - Agent health check (add "fix" to force remediations)
 • "cos improve" / "improve agents" - Capability review + new-agent ideas
+• "triage" / "not copied" - Ranked not-copied backlog with mailbox owners
 • "cos invent" / "new agents" - Invent efficiency + marketable agents
 • "BUILD B1" / "BUILD <name>" / "approve <name>" - Green-light an idea
 • "critical" - Show urgent items

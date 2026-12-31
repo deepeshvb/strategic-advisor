@@ -1655,6 +1655,25 @@ type AdditionalMailbox = { id?: string; provider: string; adminEmail: string; ap
 
 export const ConfigDashboard: React.FC = () => {
   const [activeTab, setActiveTab] = useState('general');
+  const [notCopiedTriage, setNotCopiedTriage] = useState<{
+    ready?: boolean;
+    error?: string;
+    snapshotAt?: string;
+    notCopiedTotal?: number;
+    uniqueThreads?: number;
+    items?: Array<{
+      rank: number;
+      status: string;
+      owner: string;
+      subject: string;
+      from: string;
+      received?: string | null;
+      preview?: string;
+      action?: string;
+      score?: number;
+    }>;
+  } | null>(null);
+  const [notCopiedTriageLoading, setNotCopiedTriageLoading] = useState(false);
   const [config, setConfig] = useState<Config | null>(null);
   const [authorizedNumbers, setAuthorizedNumbers] = useState<AuthorizedNumber[]>([]);
   const [companies, setCompanies] = useState<Company[]>([]);
@@ -1831,6 +1850,14 @@ export const ConfigDashboard: React.FC = () => {
         .then((r) => r.json())
         .then((d) => setHenryHasPaymentMethod(!!d?.hasPaymentMethod))
         .catch(() => setHenryHasPaymentMethod(false));
+    }
+    if (activeTab === 'strategic-advisor') {
+      setNotCopiedTriageLoading(true);
+      fetch('/api/chanakya/not-copied-triage')
+        .then((r) => r.json())
+        .then((d) => setNotCopiedTriage(d?.success ? d : { ready: false, error: d?.error || 'Could not load triage list' }))
+        .catch(() => setNotCopiedTriage({ ready: false, error: 'Could not load triage list' }))
+        .finally(() => setNotCopiedTriageLoading(false));
     }
     if (activeTab === 'chief-of-staff') {
       fetch('/api/chief-of-staff/status')
@@ -2820,6 +2847,63 @@ export const ConfigDashboard: React.FC = () => {
                 {saving ? 'Saving...' : 'Save Chanakya changes'}
               </button>
             </div>
+            <section className="config-card">
+              <div className="mb-3 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                <h2 className="config-heading">
+                  <Mail className="config-heading-icon" />
+                  Not-copied triage
+                </h2>
+                <button
+                  type="button"
+                  className="btn-secondary w-full justify-center sm:w-auto"
+                  disabled={notCopiedTriageLoading}
+                  onClick={() => {
+                    setNotCopiedTriageLoading(true);
+                    fetch('/api/chanakya/not-copied-triage')
+                      .then((r) => r.json())
+                      .then((d) => setNotCopiedTriage(d?.success ? d : { ready: false, error: d?.error || 'Could not load triage list' }))
+                      .catch(() => setNotCopiedTriage({ ready: false, error: 'Could not load triage list' }))
+                      .finally(() => setNotCopiedTriageLoading(false));
+                  }}
+                >
+                  {notCopiedTriageLoading ? 'Refreshing…' : 'Refresh list'}
+                </button>
+              </div>
+              <p className="text-sm text-gray-400 mb-4">
+                Ranked action list of employee mail where you were not on To/Cc. Each row is tagged with the mailbox owner. WhatsApp: <code className="text-gray-300">triage</code>.
+              </p>
+              {notCopiedTriageLoading && !notCopiedTriage ? (
+                <p className="text-sm text-gray-500">Loading latest snapshot…</p>
+              ) : !notCopiedTriage?.ready ? (
+                <p className="text-sm text-amber-300">{notCopiedTriage?.error || 'No briefing snapshot yet. Run a Chanakya brief, then refresh.'}</p>
+              ) : (
+                <>
+                  <p className="text-xs text-gray-500 mb-3">
+                    {notCopiedTriage.notCopiedTotal ?? 0} not-copied messages · {notCopiedTriage.uniqueThreads ?? 0} threads
+                    {notCopiedTriage.snapshotAt ? ` · snapshot ${new Date(notCopiedTriage.snapshotAt).toLocaleString()}` : ''}
+                  </p>
+                  {(notCopiedTriage.items || []).length === 0 ? (
+                    <p className="text-sm text-gray-400">No new or still-open not-copied items in the latest snapshot.</p>
+                  ) : (
+                    <ul className="space-y-2">
+                      {(notCopiedTriage.items || []).slice(0, 20).map((item) => (
+                        <li key={`${item.rank}-${item.subject}-${item.owner}`} className="rounded-lg border border-white/10 bg-black/20 px-3 py-2">
+                          <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1 text-sm">
+                            <span className="text-lobster-400 font-medium">#{item.rank}</span>
+                            <span className="text-xs uppercase tracking-wide text-gray-500">{item.status}</span>
+                            <span className="font-medium text-white">{item.owner}</span>
+                          </div>
+                          <div className="text-sm text-gray-200 mt-1">{item.subject}</div>
+                          <div className="text-xs text-gray-500 mt-1">From {item.from}{item.received ? ` · ${new Date(item.received).toLocaleString()}` : ''}</div>
+                          {item.preview ? <div className="text-xs text-gray-400 mt-1">{item.preview}</div> : null}
+                          {item.action ? <div className="text-xs text-gray-300 mt-1">{item.action}</div> : null}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </>
+              )}
+            </section>
             <section className="config-card">
               <h2 className="config-heading">
                 <Clock className="config-heading-icon" />
