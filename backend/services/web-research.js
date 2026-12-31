@@ -490,20 +490,42 @@ export function createWebResearch(deps = {}) {
   async function searchQueriesFanout(list, providers, limit) {
     const errors = [];
     const used = new Set();
+    const others = providers.filter((id) => id !== 'claude');
+    const claudeBatchPromise = providers.includes('claude')
+      ? searchClaudeBatch(list, limit)
+      : Promise.resolve(null);
+
+    const resultsPromise = mapPool(list, 2, async (item) => {
+      const extra = await mapPool(others, Math.max(others.length, 1), async (provider) => {
+        const found = provider === 'brave' ? await searchBrave(item.query, limit) : await searchCloud(provider, item.query, limit);
+        if (found.error && !found.hits?.length) errors.push(`${item.query} via ${provider}: ${found.error}`);
+        return {
+          provider,
+          hits: (found.hits || []).filter(isUsableHit).map((hit) => ({
+            ...hit,
+            query: item.query,
+            provider,
+          })),
+        };
+      });
+      return { item, extra };
+    });
+
+    const [batched, pooled] = await Promise.all([claudeBatchPromise, resultsPromise]);
     let claudeRows = null;
     if (providers.includes('claude')) {
-      const batched = await searchClaudeBatch(list, limit);
-      const batchedHits = (batched.items || []).reduce((sum, row) => sum + (row.hits || []).length, 0);
+      const batchedHits = (batched?.items || []).reduce((sum, row) => sum + (row.hits || []).length, 0);
       if (batchedHits) {
         claudeRows = batched.items;
         used.add('claude');
-      } else if (batched.error) {
+      } else if (batched?.error) {
         errors.push(batched.error);
       }
     }
 
-    const others = providers.filter((id) => id !== 'claude');
-    const results = await mapPool(list, 2, async (item, idx) => {
+    const results = [];
+    for (let idx = 0; idx < pooled.length; idx += 1) {
+      const { item, extra } = pooled[idx];
       const groups = [];
       const claudeHits = (claudeRows?.[idx]?.hits || []).filter(isUsableHit).map((hit) => ({
         ...hit,
@@ -524,31 +546,18 @@ export function createWebResearch(deps = {}) {
           groups.push(hits);
         }
       }
-
-      const extra = await mapPool(others, 2, async (provider) => {
-        const found = provider === 'brave' ? await searchBrave(item.query, limit) : await searchCloud(provider, item.query, limit);
-        if (found.error && !found.hits?.length) errors.push(`${item.query} via ${provider}: ${found.error}`);
-        return {
-          provider,
-          hits: (found.hits || []).filter(isUsableHit).map((hit) => ({
-            ...hit,
-            query: item.query,
-            provider,
-          })),
-        };
-      });
       for (const row of extra) {
         if (row.hits.length) {
           used.add(row.provider);
           groups.push(row.hits);
         }
       }
-      return {
+      results.push({
         agentId: item.agentId,
         query: item.query,
         hits: mergeSearchHits(groups, Math.max(limit * Math.max(providers.length, 1), 8)),
-      };
-    });
+      });
+    }
 
     const hitCount = results.reduce((sum, row) => sum + (row.hits || []).length, 0);
     const usedProviders = [...used];

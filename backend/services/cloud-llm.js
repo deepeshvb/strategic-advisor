@@ -166,13 +166,11 @@ export function publicLlmKeyFields() {
 }
 
 export function resolveChiefOfStaffModels(cfg = {}) {
-  const assignedRaw = Array.isArray(cfg?.chiefOfStaff?.modelProviders)
-    ? cfg.chiefOfStaff.modelProviders
-    : Object.keys(CLOUD_PROVIDERS);
-  const assigned = [...new Set(assignedRaw.map((id) => String(id || '').trim().toLowerCase()).filter((id) => CLOUD_PROVIDERS[id]))];
   const models = cfg?.chiefOfStaff?.models && typeof cfg.chiefOfStaff.models === 'object' ? cfg.chiefOfStaff.models : {};
   const ready = [];
-  for (const id of assigned) {
+  // Use every maker that has a key. Fall back to a single maker only when that
+  // is the only configured key — never because Chanakya's chat provider is set.
+  for (const id of Object.keys(CLOUD_PROVIDERS)) {
     if (!isProviderConfigured(id)) continue;
     const spec = CLOUD_PROVIDERS[id];
     let model = String(models[id] || '').trim() || spec.defaultModel;
@@ -181,12 +179,7 @@ export function resolveChiefOfStaffModels(cfg = {}) {
     if (inferred && inferred !== id) model = spec.defaultModel;
     ready.push({ provider: id, model, label: spec.label });
   }
-  if (ready.length) return ready;
-  const active = resolveActiveCloudSelection(cfg);
-  if (isProviderConfigured(active.provider)) {
-    return [{ provider: active.provider, model: active.model, label: active.label }];
-  }
-  return [];
+  return ready;
 }
 
 export function isProviderConfigured(provider) {

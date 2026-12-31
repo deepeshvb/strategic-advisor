@@ -1788,6 +1788,7 @@ export const ConfigDashboard: React.FC = () => {
         brief?: string;
       }>;
     } | null;
+    modelsUsed?: Array<{ provider: string; model: string; label: string }>;
   } | null>(null);
   const [cosImproveResult, setCosImproveResult] = useState<{
     at?: string;
@@ -4570,70 +4571,85 @@ export const ConfigDashboard: React.FC = () => {
               <div className="space-y-4 mb-6">
                 <p className="text-sm text-gray-300">Chief of Staff model makers</p>
                 <p className="text-xs text-gray-500">
-                  Assign one or more makers for recommendations. Before it recommends, Chief of Staff searches with every configured maker’s search agent, plus Brave if that key is saved.
+                  Chief of Staff queries every model maker that has an API key, at the same time. It uses a single maker only when that is the only key saved. Pick the model each maker should run. Before it recommends, it also searches with every configured maker’s search agent, plus Brave if that key is saved.
                 </p>
                 {(['anthropic', 'xai', 'openai', 'google'] as const).map((id) => {
                   const spec = config.llm.providers?.[id];
-                  const assigned = (config.chiefOfStaff?.modelProviders || ['anthropic', 'xai', 'openai', 'google']).includes(id);
                   const models = spec?.models || [];
                   return (
                     <div key={id} className="rounded-lg border border-white/10 bg-black/20 px-3 py-3 space-y-2">
-                      <label className="flex items-center gap-3 text-sm">
-                        <input
-                          type="checkbox"
-                          checked={assigned}
-                          onChange={(e) => {
-                            const current = config.chiefOfStaff?.modelProviders || ['anthropic', 'xai', 'openai', 'google'];
-                            const next = e.target.checked
-                              ? [...new Set([...current, id])]
-                              : current.filter((item) => item !== id);
-                            setConfig({
-                              ...config,
-                              chiefOfStaff: { ...(config.chiefOfStaff || {}), modelProviders: next } as Config['chiefOfStaff'],
-                            });
-                          }}
-                          className="rounded border-gray-600"
-                        />
+                      <div className="flex items-center gap-3 text-sm">
                         <span>{spec?.label || id}</span>
-                        <span className="text-xs text-gray-500">({spec?.configured ? 'key ready' : 'needs API key'})</span>
-                      </label>
-                      {assigned && (
-                        <select
-                          className="config-input"
-                          value={config.chiefOfStaff?.models?.[id] || spec?.defaultModel || ''}
-                          onChange={(e) =>
-                            setConfig({
-                              ...config,
-                              chiefOfStaff: {
-                                ...(config.chiefOfStaff || {}),
-                                models: { ...(config.chiefOfStaff?.models || {}), [id]: e.target.value },
-                              },
-                            })
-                          }
-                        >
-                          {(models.length ? models : [{ id: config.chiefOfStaff?.models?.[id] || spec?.defaultModel || id, label: config.chiefOfStaff?.models?.[id] || spec?.defaultModel || id }]).map((model) => (
-                            <option key={model.id} value={model.id}>{model.label}</option>
-                          ))}
-                        </select>
-                      )}
+                        <span className="text-xs text-gray-500">
+                          {spec?.configured ? 'included — key ready' : 'skipped until an API key is saved'}
+                        </span>
+                      </div>
+                      <select
+                        className="config-input"
+                        value={config.chiefOfStaff?.models?.[id] || spec?.defaultModel || ''}
+                        onChange={(e) =>
+                          setConfig({
+                            ...config,
+                            chiefOfStaff: {
+                              ...(config.chiefOfStaff || {}),
+                              models: { ...(config.chiefOfStaff?.models || {}), [id]: e.target.value },
+                            },
+                          })
+                        }
+                      >
+                        {(models.length ? models : [{ id: config.chiefOfStaff?.models?.[id] || spec?.defaultModel || id, label: config.chiefOfStaff?.models?.[id] || spec?.defaultModel || id }]).map((model) => (
+                          <option key={model.id} value={model.id}>{model.label}</option>
+                        ))}
+                      </select>
                     </div>
                   );
                 })}
-                <div className="flex items-center gap-3">
-                  <input
-                    type="checkbox"
-                    id="cosResearchAll"
-                    checked={config.chiefOfStaff?.researchAllProviders !== false}
-                    onChange={(e) =>
-                      setConfig({
-                        ...config,
-                        chiefOfStaff: { ...(config.chiefOfStaff || {}), researchAllProviders: e.target.checked } as Config['chiefOfStaff'],
-                      })
-                    }
-                    className="rounded border-gray-600"
-                  />
-                  <label htmlFor="cosResearchAll" className="text-sm">Research with every configured model maker and search agent before recommending</label>
-                </div>
+                {(() => {
+                  const readyMakers = (['anthropic', 'xai', 'openai', 'google'] as const)
+                    .map((id) => config.llm.providers?.[id])
+                    .filter((spec) => spec?.configured);
+                  const keyedMakerCount = readyMakers.length;
+                  const researchLocked = keyedMakerCount > 1;
+                  const makerSummary = !keyedMakerCount
+                    ? 'No model maker keys are saved yet. Save at least one key under Chanakya → LLM Strategy.'
+                    : keyedMakerCount === 1
+                      ? `Only ${readyMakers[0]?.label || 'one maker'} has a key, so Chief of Staff will use that maker.`
+                      : `This cycle will query ${(() => {
+                        const labels = readyMakers.map((spec) => spec?.label).filter(Boolean) as string[];
+                        if (labels.length === 2) return `${labels[0]} and ${labels[1]}`;
+                        return `${labels.slice(0, -1).join(', ')}, and ${labels[labels.length - 1]}`;
+                      })()} at the same time.`;
+                  return (
+                    <p className="text-xs text-gray-400">{makerSummary}</p>
+                  );
+                })()}
+                {(() => {
+                  const keyedMakerCount = (['anthropic', 'xai', 'openai', 'google'] as const).filter(
+                    (id) => config.llm.providers?.[id]?.configured
+                  ).length;
+                  const researchLocked = keyedMakerCount > 1;
+                  return (
+                    <div className="flex items-center gap-3">
+                      <input
+                        type="checkbox"
+                        id="cosResearchAll"
+                        checked={researchLocked || config.chiefOfStaff?.researchAllProviders !== false}
+                        disabled={researchLocked}
+                        onChange={(e) =>
+                          setConfig({
+                            ...config,
+                            chiefOfStaff: { ...(config.chiefOfStaff || {}), researchAllProviders: e.target.checked } as Config['chiefOfStaff'],
+                          })
+                        }
+                        className="rounded border-gray-600"
+                      />
+                      <label htmlFor="cosResearchAll" className="text-sm">
+                        Research with every configured model maker and search agent before recommending
+                        {researchLocked ? ' (always on while two or more maker keys are saved)' : ''}
+                      </label>
+                    </div>
+                  );
+                })()}
               </div>
               <div className="space-y-4">
                 <div className="flex items-center gap-3">
@@ -4976,6 +4992,9 @@ export const ConfigDashboard: React.FC = () => {
                       : ''}
                     {cosImproveResult?.ideation ? ' · ideation on' : ''}
                     {cosImproveResult?.applied?.length ? ` · applied ${cosImproveResult.applied.length}` : ''}
+                    {cosImproveResult?.modelsUsed?.length
+                      ? ` · makers ${cosImproveResult.modelsUsed.map((row) => row.label).join(', ')}`
+                      : ''}
                   </p>
                   <ul className="space-y-2">
                     {(cosImproveResult?.proposals || cosStatus?.improvements?.proposals || []).slice(0, 16).map((p) => (

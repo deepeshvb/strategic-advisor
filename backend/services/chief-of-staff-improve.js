@@ -8,7 +8,7 @@ import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
 import { createWebResearch } from './web-research.js';
-import { resolveChiefOfStaffModels } from './cloud-llm.js';
+import { listConfiguredProviders, resolveChiefOfStaffModels } from './cloud-llm.js';
 
 /** Public research queries for white-space / novel agent product ideas. */
 const NEW_AGENT_RESEARCH_QUERIES = [
@@ -347,7 +347,10 @@ export function createChiefOfStaffImprove(deps) {
     }
     const queries = collectResearchQueries(inventory, includeIdeation);
     const cfg = (typeof loadConfig === 'function' ? loadConfig() : {}) || {};
-    const fanout = cfg?.chiefOfStaff?.researchAllProviders !== false;
+    const keyedMakers = listConfiguredProviders();
+    // Search every keyed maker when two or more keys exist. A single-maker
+    // install can still opt into full fan-out (for example with Brave).
+    const fanout = keyedMakers.length > 1 || cfg?.chiefOfStaff?.researchAllProviders !== false;
     try {
       const researched = await webResearchClient.searchQueries(queries, { limit: 3, fanout });
       if (!researched?.meta?.used) {
@@ -504,22 +507,24 @@ export function createChiefOfStaffImprove(deps) {
       const raw = await askAI(query, '', { ...opts, systemPrompt });
       return [{ provider: 'default', model: '', label: 'default', raw }];
     }
-    const outputs = [];
-    for (const assignment of assignments) {
-      try {
-        const raw = await askAI(query, '', {
-          ...opts,
-          systemPrompt,
-          provider: assignment.provider,
-          model: assignment.model,
-          forceCloud: true,
-        });
-        outputs.push({ ...assignment, raw });
-      } catch (e) {
-        console.warn(`CoS ${assignment.label} recommendation failed:`, e.message);
-      }
-    }
-    return outputs;
+    const settled = await Promise.all(
+      assignments.map(async (assignment) => {
+        try {
+          const raw = await askAI(query, '', {
+            ...opts,
+            systemPrompt,
+            provider: assignment.provider,
+            model: assignment.model,
+            forceCloud: true,
+          });
+          return { ...assignment, raw };
+        } catch (e) {
+          console.warn(`CoS ${assignment.label} recommendation failed:`, e.message);
+          return null;
+        }
+      })
+    );
+    return settled.filter(Boolean);
   }
 
   function mergeModelProposals(outputs, defaults, max = 16) {
@@ -905,7 +910,9 @@ Output plain text (markdown ok), max ~900 words, with sections: Goal, User flows
     const lines = [
       '👔 Chief of Staff — Improvements & new agents',
       '',
-      `Reviewed fleet + ${formatWebResearchLabel(result)} + org${result.ideation ? ' + ideation' : ''}.`,
+      `Reviewed fleet + ${formatWebResearchLabel(result)} + org${result.ideation ? ' + ideation' : ''}${
+        result.modelsUsed?.length ? ` with ${result.modelsUsed.map((row) => row.label).join(', ')}` : ''
+      }.`,
     ];
     if (result.applied?.length) {
       lines.push('', 'Applied safe config upgrades:');
