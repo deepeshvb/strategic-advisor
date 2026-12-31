@@ -1709,6 +1709,15 @@ export const ConfigDashboard: React.FC = () => {
     improvements?: {
       lastRunAt?: string | null;
       lastIdeationAt?: string | null;
+      lastWebResearch?: {
+        at?: string | null;
+        attempted?: boolean;
+        used?: boolean;
+        provider?: string | null;
+        hitCount?: number;
+        queryCount?: number;
+        error?: string | null;
+      } | null;
       openCount?: number;
       newAgentCount?: number;
       marketAgentCount?: number;
@@ -1747,6 +1756,10 @@ export const ConfigDashboard: React.FC = () => {
     newAgentCount?: number;
     marketAgentCount?: number;
     usedWeb?: boolean;
+    webAttempted?: boolean;
+    webProvider?: string | null;
+    webHitCount?: number;
+    webError?: string | null;
     ideation?: boolean;
     applied?: Array<{ title: string }>;
     proposals?: Array<{
@@ -4395,7 +4408,7 @@ export const ConfigDashboard: React.FC = () => {
                       }
                       className="rounded border-gray-600"
                     />
-                    <label htmlFor="cosImproveWeb" className="text-sm">Web research (public snippets)</label>
+                    <label htmlFor="cosImproveWeb" className="text-sm">Web research (Claude / Brave search)</label>
                   </div>
                 </div>
                 <div className="grid md:grid-cols-3 gap-4">
@@ -4481,6 +4494,13 @@ export const ConfigDashboard: React.FC = () => {
                   {cosStatus.improvements.openCount != null ? ` · ${cosStatus.improvements.openCount} open` : ''}
                   {cosStatus.improvements.newAgentCount ? ` · ${cosStatus.improvements.newAgentCount} new-agent` : ''}
                   {cosStatus.improvements.marketAgentCount ? ` · ${cosStatus.improvements.marketAgentCount} market` : ''}
+                  {cosStatus.improvements.lastWebResearch
+                    ? cosStatus.improvements.lastWebResearch.used
+                      ? ` · web ${cosStatus.improvements.lastWebResearch.hitCount || 0} hits${cosStatus.improvements.lastWebResearch.provider ? ` via ${cosStatus.improvements.lastWebResearch.provider}` : ''}`
+                      : cosStatus.improvements.lastWebResearch.attempted
+                        ? ' · web unavailable'
+                        : ' · web off'
+                    : ''}
                 </p>
               )}
               <div className="flex flex-wrap gap-3 mb-4">
@@ -4644,7 +4664,13 @@ export const ConfigDashboard: React.FC = () => {
                 <div className="space-y-3">
                   <p className="text-sm text-gray-300">
                     Recommendations
-                    {cosImproveResult?.usedWeb != null ? ` · web ${cosImproveResult.usedWeb ? 'used' : 'skipped'}` : ''}
+                    {cosImproveResult?.usedWeb != null
+                      ? cosImproveResult.usedWeb
+                        ? ` · web ${cosImproveResult.webHitCount || 0} hits${cosImproveResult.webProvider ? ` via ${cosImproveResult.webProvider}` : ''}`
+                        : cosImproveResult.webAttempted
+                          ? ' · web unavailable'
+                          : ' · web off'
+                      : ''}
                     {cosImproveResult?.ideation ? ' · ideation on' : ''}
                     {cosImproveResult?.applied?.length ? ` · applied ${cosImproveResult.applied.length}` : ''}
                   </p>

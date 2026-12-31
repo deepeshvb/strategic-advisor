@@ -7,6 +7,7 @@
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
+import { createWebResearch } from './web-research.js';
 
 /** Public research queries for white-space / novel agent product ideas. */
 const NEW_AGENT_RESEARCH_QUERIES = [
@@ -122,17 +123,6 @@ function fingerprint(agentId, title) {
     .slice(0, 16);
 }
 
-function stripHtml(html) {
-  return String(html || '')
-    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
-    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
-    .replace(/<[^>]+>/g, ' ')
-    .replace(/&nbsp;/g, ' ')
-    .replace(/&amp;/g, '&')
-    .replace(/\s+/g, ' ')
-    .trim();
-}
-
 export function createChiefOfStaffImprove(deps) {
   const {
     dataDir,
@@ -146,7 +136,10 @@ export function createChiefOfStaffImprove(deps) {
     sendEmailReply,
     sendWhatsApp,
     twilioReady,
+    getCloudModel,
   } = deps;
+
+  const webResearchClient = createWebResearch({ loadConfig, getCloudModel });
 
   const STORE_PATH = path.join(dataDir, 'chief-of-staff-improvements.json');
   const BUILDS_PATH = path.join(dataDir, 'chief-of-staff-builds.json');
@@ -154,13 +147,13 @@ export function createChiefOfStaffImprove(deps) {
   function loadStore() {
     try {
       if (!fs.existsSync(STORE_PATH)) {
-        return { proposals: [], lastRunAt: null, lastDigestAt: null, lastEmailDigestAt: null, appliedConfigPatches: [], builds: [] };
+        return { proposals: [], lastRunAt: null, lastDigestAt: null, lastEmailDigestAt: null, lastWebResearch: null, appliedConfigPatches: [], builds: [] };
       }
       const store = JSON.parse(fs.readFileSync(STORE_PATH, 'utf8'));
       if (!Array.isArray(store.builds)) store.builds = loadBuildsFile();
       return store;
     } catch {
-      return { proposals: [], lastRunAt: null, lastDigestAt: null, lastEmailDigestAt: null, appliedConfigPatches: [], builds: [] };
+      return { proposals: [], lastRunAt: null, lastDigestAt: null, lastEmailDigestAt: null, lastWebResearch: null, appliedConfigPatches: [], builds: [] };
     }
   }
 
@@ -322,59 +315,63 @@ export function createChiefOfStaffImprove(deps) {
     return signals;
   }
 
-  async function fetchWebSnippets(query, limit = 4) {
-    const q = encodeURIComponent(query);
-    const url = `https://duckduckgo.com/html/?q=${q}`;
-    const ctrl = new AbortController();
-    const t = setTimeout(() => ctrl.abort(), 12000);
-    try {
-      const res = await fetch(url, {
-        signal: ctrl.signal,
-        headers: {
-          'User-Agent': 'LobsterConsole-ChiefOfStaff/1.0 (+capability-research)',
-          Accept: 'text/html',
-        },
-      });
-      if (!res.ok) return [];
-      const html = await res.text();
-      const snippets = [];
-      const re = /class="result__a"[^>]*>([\s\S]*?)<\/a>[\s\S]*?class="result__snippet"[^>]*>([\s\S]*?)<\/(?:a|td)/gi;
-      let m;
-      while ((m = re.exec(html)) && snippets.length < limit) {
-        const title = stripHtml(m[1]).slice(0, 160);
-        const snip = stripHtml(m[2]).slice(0, 280);
-        if (title || snip) snippets.push({ title, snippet: snip, query });
-      }
-      // Fallback parse
-      if (!snippets.length) {
-        const plain = stripHtml(html).slice(0, 2500);
-        if (plain.length > 200) snippets.push({ title: query, snippet: plain.slice(0, 400), query });
-      }
-      return snippets;
-    } catch (e) {
-      console.warn('CoS web research failed:', e.message);
-      return [];
-    } finally {
-      clearTimeout(t);
-    }
-  }
-
-  async function gatherWebResearch(inventory, enabled, includeIdeation = true) {
-    if (!enabled) return [];
-    const out = [];
+  function collectResearchQueries(inventory, includeIdeation = true) {
+    const queries = [];
     for (const agent of inventory.filter((a) => a.enabled).slice(0, 5)) {
       for (const q of (agent.researchQueries || []).slice(0, 1)) {
-        const hits = await fetchWebSnippets(q, 3);
-        out.push({ agentId: agent.id, query: q, hits });
+        queries.push({ agentId: agent.id, query: q });
       }
     }
     if (includeIdeation) {
       for (const q of NEW_AGENT_RESEARCH_QUERIES.slice(0, 3)) {
-        const hits = await fetchWebSnippets(q, 3);
-        out.push({ agentId: 'new-agent-ideation', query: q, hits });
+        queries.push({ agentId: 'new-agent-ideation', query: q });
       }
     }
-    return out;
+    return queries;
+  }
+
+  async function gatherWebResearch(inventory, enabled, includeIdeation = true) {
+    if (!enabled) {
+      return {
+        items: [],
+        meta: {
+          attempted: false,
+          used: false,
+          provider: null,
+          hitCount: 0,
+          queryCount: 0,
+          error: null,
+        },
+      };
+    }
+    const queries = collectResearchQueries(inventory, includeIdeation);
+    try {
+      const researched = await webResearchClient.searchQueries(queries, { limit: 3 });
+      if (!researched?.meta?.used) {
+        console.warn(
+          `CoS web research produced 0 usable hits` +
+            (researched?.meta?.error ? `: ${researched.meta.error}` : '')
+        );
+      } else {
+        console.log(
+          `👔 CoS web research: ${researched.meta.hitCount} hits via ${researched.meta.provider} across ${researched.meta.queryCount} queries`
+        );
+      }
+      return researched;
+    } catch (e) {
+      console.warn('CoS web research failed:', e.message);
+      return {
+        items: queries.map((q) => ({ ...q, hits: [] })),
+        meta: {
+          attempted: true,
+          used: false,
+          provider: webResearchClient.preferredProvider(),
+          hitCount: 0,
+          queryCount: queries.length,
+          error: e.message,
+        },
+      };
+    }
   }
 
   function mergeDeep(base, patch) {
@@ -493,7 +490,7 @@ Rules:
 - actionType must be one of: "config" (toggle/settings already in product), "process" (ops habit / prompt / cadence), "feature" (new capability that would need engineering).
 - For actionType=config, include configPatch as a partial JSON object matching Lobster config keys when possible (briefings.*, travelAgent.*, starkNavigator.*, kandidly.*, chiefOfStaff.*, notion.*).
 - Do NOT invent secrets or ask for credentials in proposals.
-- Use evidence from org signals and web snippets when provided.
+- Use evidence from org signals and web snippets when provided. Cite hit titles and URLs. If webResearch hits are empty, do not invent web sources.
 - Output JSON only: { "proposals": [ { "agentId", "title", "rationale", "priority":"high|medium|low", "actionType", "configPatch": null|object, "evidence":[string] } ] }
 - Max 8 proposals. Skip duplicates of capabilities already listed as present.`;
 
@@ -510,7 +507,11 @@ Rules:
         .map((w) => ({
           agentId: w.agentId,
           query: w.query,
-          hits: (w.hits || []).slice(0, 3),
+          hits: (w.hits || []).slice(0, 3).map((h) => ({
+            title: h.title,
+            snippet: h.snippet,
+            url: h.url || null,
+          })),
         })),
     };
 
@@ -536,7 +537,7 @@ Rules:
 - actionType must be exactly "new_agent" or "market_agent".
 - agentId: use a short kebab slug for the idea (e.g. "deal-radar", "board-pack").
 - Include: title, proposedName, audience, problem, rationale, differentiator, goToMarket (for market_agent; for new_agent say how it plugs into Lobster), buildComplexity ("low"|"medium"|"high"), priority, evidence.
-- Use org signals (companies, channels, email subjects) and web research when present — invent less when evidence exists.
+- Use org signals (companies, channels, email subjects) and web research when present — invent less when evidence exists. Cite hit titles and URLs. If webResearch hits are empty, do not invent web sources.
 - Do NOT invent fake company secrets; keep proposals high-level.
 - Output JSON only: { "proposals": [ { "agentId", "title", "proposedName", "actionType", "audience", "problem", "rationale", "differentiator", "goToMarket", "buildComplexity", "priority", "evidence":[string] } ] }`;
 
@@ -548,7 +549,11 @@ Rules:
       webResearch: (webResearch || []).map((w) => ({
         agentId: w.agentId,
         query: w.query,
-        hits: (w.hits || []).slice(0, 3),
+        hits: (w.hits || []).slice(0, 3).map((h) => ({
+          title: h.title,
+          snippet: h.snippet,
+          url: h.url || null,
+        })),
       })),
     };
 
@@ -811,6 +816,16 @@ Output plain text (markdown ok), max ~900 words, with sections: Goal, User flows
     return msg;
   }
 
+  function formatWebResearchLabel(result) {
+    if (result?.usedWeb) {
+      const hits = result.webHitCount ? ` ${result.webHitCount} hits` : '';
+      const via = result.webProvider ? ` via ${result.webProvider}` : '';
+      return `web${hits}${via}`;
+    }
+    if (result?.webAttempted) return 'catalog (web research unavailable)';
+    return 'catalog';
+  }
+
   function formatImproveWhatsApp(result) {
     const openAll = assignReplyCodes((result.proposals || []).filter((p) => p.status === 'open' || p.status === 'sent'));
     // Persist codes so BUILD B1 works later
@@ -830,7 +845,7 @@ Output plain text (markdown ok), max ~900 words, with sections: Goal, User flows
     const lines = [
       '👔 Chief of Staff — Improvements & new agents',
       '',
-      `Reviewed fleet + ${result.usedWeb ? 'web' : 'catalog'} + org${result.ideation ? ' + ideation' : ''}.`,
+      `Reviewed fleet + ${formatWebResearchLabel(result)} + org${result.ideation ? ' + ideation' : ''}.`,
     ];
     if (result.applied?.length) {
       lines.push('', 'Applied safe config upgrades:');
@@ -878,7 +893,7 @@ Output plain text (markdown ok), max ~900 words, with sections: Goal, User flows
     const lines = [
       'Chief of Staff — Capability improvement & new-agent ideation',
       `At: ${result.at}`,
-      `Web research: ${result.usedWeb ? 'yes' : 'no'} | Ideation: ${result.ideation ? 'yes' : 'no'}`,
+      `Web research: ${formatWebResearchLabel(result)} | Ideation: ${result.ideation ? 'yes' : 'no'}`,
       '',
       'To green-light an idea, reply to this email (or WhatsApp) with:',
       '  BUILD B1',
@@ -938,7 +953,9 @@ Output plain text (markdown ok), max ~900 words, with sections: Goal, User flows
 
     const inventory = buildCapabilityInventory(cfg0);
     const orgSignals = useOrg ? collectOrgSignals(cfg0) : { gaps: [], companies: [], briefing: null, cache: null };
-    const webResearch = await gatherWebResearch(inventory, useWeb, runIdeation);
+    const webResearchResult = await gatherWebResearch(inventory, useWeb, runIdeation);
+    const webResearch = webResearchResult.items || [];
+    const webMeta = webResearchResult.meta || {};
 
     const gapProposals =
       !ideationOnly && runFleetImprove
@@ -980,21 +997,40 @@ Output plain text (markdown ok), max ~900 words, with sections: Goal, User flows
 
     store.lastRunAt = new Date().toISOString();
     if (ideationProposals.length) store.lastIdeationAt = store.lastRunAt;
+    store.lastWebResearch = {
+      at: store.lastRunAt,
+      attempted: webMeta.attempted === true,
+      used: webMeta.used === true,
+      provider: webMeta.provider || null,
+      hitCount: webMeta.hitCount || 0,
+      queryCount: webMeta.queryCount || 0,
+      error: webMeta.error || null,
+    };
     saveStore(store);
 
     const openLike = (p) => p.status === 'open' || p.status === 'sent';
     const result = {
       at: store.lastRunAt,
-      usedWeb: !!(webResearch || []).some((w) => (w.hits || []).length),
+      usedWeb: webMeta.used === true,
       usedOrg: useOrg,
       ideation: runIdeation,
+      webAttempted: webMeta.attempted === true,
+      webProvider: webMeta.provider || null,
+      webHitCount: webMeta.hitCount || 0,
+      webQueryCount: webMeta.queryCount || 0,
+      webError: webMeta.error || null,
       proposals: store.proposals,
       openCount: store.proposals.filter((p) => p.status === 'open').length,
       newAgentCount: store.proposals.filter((p) => openLike(p) && p.actionType === 'new_agent').length,
       marketAgentCount: store.proposals.filter((p) => openLike(p) && p.actionType === 'market_agent').length,
       applied,
       inventory,
-      webResearchSummary: (webResearch || []).map((w) => ({ agentId: w.agentId, hits: (w.hits || []).length })),
+      webResearchSummary: (webResearch || []).map((w) => ({
+        agentId: w.agentId,
+        query: w.query,
+        hits: (w.hits || []).length,
+        titles: (w.hits || []).slice(0, 3).map((h) => h.title).filter(Boolean),
+      })),
     };
 
     const digestWindowMs = 20 * 60 * 60 * 1000;

@@ -221,7 +221,7 @@ def build_doc() -> Document:
         [
             "Inventories what each agent already can do (catalog + your config flags).",
             "Reads org signals: companies/channels, briefing memory, sample email subjects from the cache (not full bodies sent to search engines).",
-            "Optional public web research (snippets) on how similar executive / travel / hiring / investment agents are used.",
+            "Optional public web research (Claude web search, or Brave if BRAVE_SEARCH_API_KEY is set) on how similar executive / travel / hiring / investment agents are used.",
             "Proposes ranked upgrades: config toggles, process/cadence changes, or feature ideas that would need engineering.",
             "Optional auto-apply of high-priority safe config gaps only (example: calendar/Teams is configured but meeting prep is off → turn meeting prep on). Feature ideas stay as recommendations — no blind auto-coding from the web.",
             "Scheduled about every 24 hours (configurable), or on demand via WhatsApp `cos improve` / Console → Run capability review.",
