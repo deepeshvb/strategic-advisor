@@ -9,6 +9,7 @@ import { AGI_STRATEGIC_PROMPT } from '../prompts/agi-strategic-prompt';
 import { Message } from '../types';
 import { localLLMService } from './localLLMService';
 import { companyService } from './companyService';
+import { withDashboardAuthHeaders } from './dashboardAuth';
 
 /**
  * Context structure for CEO strategic analysis
@@ -293,7 +294,38 @@ export async function generateCEOResponse(
     }
   }
   
-  // Cloud API mode (default fallback)
+  // Cloud API mode: prefer the backend so Console chat uses the selected provider
+  // (Claude, Grok, OpenAI, or Gemini) without putting keys in the browser.
+  try {
+    const backendRes = await fetch('/api/chat', withDashboardAuthHeaders({
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        message: userMessage,
+        context: contextPrompt,
+      }),
+    }));
+    if (backendRes.ok) {
+      const data = await backendRes.json();
+      if (data?.success && data.content) {
+        return {
+          id: `msg-${Date.now()}`,
+          role: 'assistant',
+          content: data.content,
+          timestamp: new Date(),
+          metadata: {
+            sources: ['Teams', 'Email', 'Calendar'],
+            provider: data.provider,
+            model: data.model,
+          },
+        };
+      }
+    }
+  } catch (backendError) {
+    console.warn('Backend chat unavailable, falling back to browser Claude path:', backendError);
+  }
+
+  // Browser Claude fallback when the backend chat route is unavailable
   const apiKey = import.meta.env.VITE_ANTHROPIC_API_KEY;
   
   if (!apiKey || apiKey === 'placeholder-using-local-llm') {

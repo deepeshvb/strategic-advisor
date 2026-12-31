@@ -1,8 +1,18 @@
 /**
  * Public web research for Chief of Staff improve / invent cycles.
- * Uses Brave Search when BRAVE_SEARCH_API_KEY is set, otherwise Claude web search
- * with the existing ANTHROPIC_API_KEY. Challenge pages and empty scrapes never count as hits.
+ * Uses Brave Search when BRAVE_SEARCH_API_KEY is set, otherwise the configured
+ * cloud provider's web search (Claude, Grok, OpenAI, or Gemini). Challenge pages
+ * and empty scrapes never count as hits.
  */
+
+import {
+  isProviderConfigured,
+  listConfiguredProviders,
+  resolveActiveCloudSelection,
+  resolveCloudSelection,
+  searchWithCloudProvider,
+  CLOUD_PROVIDERS,
+} from './cloud-llm.js';
 
 const CHALLENGE_RE =
   /bots use duckduckgo|complete the following challenge|anomaly-modal|unusual traffic from your computer network|captcha/i;
@@ -122,16 +132,22 @@ async function mapPool(items, concurrency, worker) {
 export function createWebResearch(deps = {}) {
   const { loadConfig, getCloudModel } = deps;
 
-  function resolveModel() {
+  function currentConfig() {
     try {
-      const cfg = typeof loadConfig === 'function' ? loadConfig() : {};
-      if (typeof getCloudModel === 'function') {
-        return getCloudModel(cfg?.llm?.cloudModel);
-      }
-      return String(cfg?.llm?.cloudModel || process.env.ANTHROPIC_MODEL || DEFAULT_MODEL).trim() || DEFAULT_MODEL;
+      return typeof loadConfig === 'function' ? loadConfig() : {};
     } catch {
-      return process.env.ANTHROPIC_MODEL || DEFAULT_MODEL;
+      return {};
     }
+  }
+
+  function resolveModel() {
+    const selected = resolveCloudSelection(currentConfig());
+    if (selected.provider === 'anthropic') return selected.model;
+    if (typeof getCloudModel === 'function') {
+      const maybeClaude = getCloudModel(CLOUD_PROVIDERS.anthropic.defaultModel);
+      if (maybeClaude) return maybeClaude;
+    }
+    return CLOUD_PROVIDERS.anthropic.defaultModel || DEFAULT_MODEL;
   }
 
   function braveKey() {
@@ -297,28 +313,44 @@ export function createWebResearch(deps = {}) {
     }
   }
 
+  function searchProviderOrder() {
+    const order = [];
+    if (braveKey()) order.push('brave');
+    const active = resolveActiveCloudSelection(currentConfig());
+    const preferredCloud = active?.provider === 'anthropic' ? 'claude' : active?.provider;
+    if (preferredCloud && preferredCloud !== 'brave') {
+      if (preferredCloud === 'claude' ? anthropicKey() : isProviderConfigured(preferredCloud)) {
+        order.push(preferredCloud);
+      }
+    }
+    for (const provider of listConfiguredProviders()) {
+      const mapped = provider === 'anthropic' ? 'claude' : provider;
+      if (!order.includes(mapped)) order.push(mapped);
+    }
+    return order;
+  }
+
   function preferredProvider() {
-    if (braveKey()) return 'brave';
-    if (anthropicKey()) return 'claude';
-    return null;
+    return searchProviderOrder()[0] || null;
+  }
+
+  async function searchCloud(provider, query, limit = 4) {
+    if (provider === 'claude') return searchClaude(query, limit);
+    const selected = resolveCloudSelection(currentConfig());
+    const model = selected.provider === provider ? selected.model : CLOUD_PROVIDERS[provider]?.defaultModel;
+    return searchWithCloudProvider(provider, query, { model, limit });
   }
 
   async function searchOne(query, limit = 4) {
-    const provider = preferredProvider();
-    if (provider === 'brave') {
-      const brave = await searchBrave(query, limit);
-      if (brave.hits.length) return { ...brave, provider };
-      if (anthropicKey()) {
-        const claude = await searchClaude(query, limit);
-        return { ...claude, provider: claude.hits.length ? 'claude' : 'brave' };
-      }
-      return { ...brave, provider };
+    const order = searchProviderOrder();
+    if (!order.length) return { hits: [], provider: null, error: 'no_search_provider' };
+    let last = { hits: [], provider: order[0], error: 'no_usable_hits' };
+    for (const provider of order) {
+      const found = provider === 'brave' ? await searchBrave(query, limit) : await searchCloud(provider, query, limit);
+      last = { ...found, provider };
+      if (found.hits?.length) return last;
     }
-    if (provider === 'claude') {
-      const claude = await searchClaude(query, limit);
-      return { ...claude, provider };
-    }
-    return { hits: [], provider: null, error: 'no_search_provider' };
+    return last;
   }
 
   /**
@@ -349,7 +381,7 @@ export function createWebResearch(deps = {}) {
           provider: null,
           hitCount: 0,
           queryCount: list.length,
-          error: 'Web research needs ANTHROPIC_API_KEY (Claude web search) or BRAVE_SEARCH_API_KEY.',
+          error: 'Web research needs BRAVE_SEARCH_API_KEY, or a cloud key with web search (ANTHROPIC_API_KEY, XAI_API_KEY, OPENAI_API_KEY, or GEMINI_API_KEY).',
         },
       };
     }
@@ -383,7 +415,7 @@ export function createWebResearch(deps = {}) {
         });
       }
     } else {
-      const concurrency = 3;
+      const concurrency = provider === 'brave' ? 3 : 2;
       results = await mapPool(list, concurrency, async (item) => {
         const found = await searchOne(item.query, limit);
         if (found.error && !found.hits.length) errors.push(`${item.query}: ${found.error}`);

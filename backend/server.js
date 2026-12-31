@@ -1,5 +1,5 @@
 /** Version marker - bump to verify new code is deployed */
-const BACKEND_VERSION = '2026-12-31-cos-web-research';
+const BACKEND_VERSION = '2026-12-31-multi-cloud-llm';
 
 /** Effective cloud briefing Graph caps (safe to expose on /health — not secrets). */
 function getCloudBriefingCaps() {
@@ -122,6 +122,13 @@ import { transcribeVoiceNote, getFfmpegPath } from './voice-transcription.js';
 import { createEmailCompliance } from './communications/email-compliance.js';
 import { createChiefOfStaff } from './services/chief-of-staff.js';
 import { createChiefOfStaffImprove } from './services/chief-of-staff-improve.js';
+import {
+  askCloudProvider,
+  cloudLlmReady,
+  getCloudProviderStatus,
+  resolveActiveCloudSelection,
+  resolveCloudSelection,
+} from './services/cloud-llm.js';
 // Cloud: mount a persistent disk at DATA_DIR (default /data). Local: backend/.
 const DATA_DIR = process.env.DATA_DIR
   ? path.resolve(process.env.DATA_DIR)
@@ -330,6 +337,14 @@ try {
     console.log('✅ Claude AI initialized');
   } else {
     console.warn('⚠️ Claude AI not configured');
+  }
+  const configuredCloud = getCloudProviderStatus();
+  for (const spec of Object.values(configuredCloud)) {
+    if (spec.id === 'anthropic') continue;
+    if (spec.configured) console.log(`✅ ${spec.label} initialized`);
+  }
+  if (!cloudLlmReady()) {
+    console.warn('⚠️ No cloud LLM configured. Set ANTHROPIC_API_KEY, XAI_API_KEY, OPENAI_API_KEY, or GEMINI_API_KEY.');
   }
 
   // Email - SendGrid (API key, no SMTP password) or Gmail/Outlook 365
@@ -1126,10 +1141,10 @@ Output valid HTML only (no markdown): <h3>, <ul>, <li>, <p>, <strong>. Scannable
     let raw = (response || '').trim();
     let html = raw.replace(/^```html?\s*/i, '').replace(/\s*```\s*$/i, '').trim();
     if (!html || html.toLowerCase() === 'null') {
-      if (channelData?.companies?.length && anthropicClient) {
-        console.warn('Live briefing: primary LLM returned no content, retrying with Claude...');
+      if (channelData?.companies?.length && cloudLlmReady()) {
+        console.warn('Live briefing: primary LLM returned no content, retrying with cloud LLM...');
         try {
-          response = await askClaude(instruction, contextStr, 0, null);
+          response = await askAI(instruction, contextStr);
           raw = (response || '').trim();
           html = raw.replace(/^```html?\s*/i, '').replace(/\s*```\s*$/i, '').trim();
         } catch (e) {
@@ -2591,7 +2606,7 @@ const chiefOfStaff = createChiefOfStaff({
   loadBriefingMemory,
   briefingSnapshotHealth,
   twilioReady: () => !!twilioClient,
-  claudeReady: () => !!anthropicClient,
+  claudeReady: () => cloudLlmReady(),
   emailReady: () => !!(useSendGrid || emailTransporter),
   dashboardAuthRequired: () => !!DASHBOARD_ACCESS_TOKEN,
   isCloud: IS_CLOUD,
@@ -5589,6 +5604,10 @@ app.get('/health', (req, res) => {
     services: {
       twilio: !!twilioClient,
       claude: !!anthropicClient,
+      llm: cloudLlmReady(),
+      llmProviders: Object.fromEntries(
+        Object.entries(getCloudProviderStatus()).map(([id, spec]) => [id, !!spec.configured])
+      ),
       email: !!(useSendGrid || emailTransporter),
       /** True if Alpha Vantage key is present (env or Config → StarkNavigator). Never exposes the key. */
       alphaVantage: !!getStarkStockApiKey(),
@@ -6126,7 +6145,8 @@ async function askClaude(query, context = '', retryCount = 0, systemPromptOverri
   const systemPrompt = systemPromptOverride != null ? systemPromptOverride : CEO_SYSTEM_PROMPT;
   try {
     const cfg = loadConfig();
-    const model = resolveCloudModel(cfg?.llm?.cloudModel);
+    const selected = resolveCloudSelection(cfg);
+    const model = selected.provider === 'anthropic' ? selected.model : DEFAULT_CLOUD_MODEL;
     // Sonnet 5.5: no temperature; adaptive thinking is on by default and counts toward max_tokens.
     // Use between_tools so short agent replies aren't empty, and collect all text blocks.
     // Meeting prep / structured briefs can pass maxTokens + effort to leave room for the actual text.
@@ -6260,15 +6280,34 @@ async function askAI(query, context = '', options = {}) {
     return askOllama(query, context, systemPrompt, localModel);
   };
 
-  const tryClaude = () => askClaude(query, context, 0, systemPrompt, claudeOpts);
+  const tryCloud = async () => {
+    const active = resolveActiveCloudSelection(cfg);
+    if (!cloudLlmReady()) {
+      throw new Error('No cloud LLM configured. Set ANTHROPIC_API_KEY, XAI_API_KEY, OPENAI_API_KEY, or GEMINI_API_KEY.');
+    }
+    if (active.fallback) {
+      console.warn(`⚠️ Requested ${active.requestedProvider} is not configured; using ${active.label} instead.`);
+    }
+    console.log(`🤖 Asking ${active.label} (${active.model}):`, query.substring(0, 100));
+    return askCloudProvider({
+      provider: active.provider,
+      model: active.model,
+      query,
+      context,
+      systemPrompt,
+      maxTokens: claudeOpts.maxTokens ?? (IS_CLOUD ? 8192 : 16384),
+      timeoutMs: claudeOpts.timeoutMs ?? (IS_CLOUD ? 90000 : 600000),
+      askClaude: (q, ctx, _retry, prompt, opts) => askClaude(q, ctx, 0, prompt, { ...claudeOpts, ...opts }),
+    });
+  };
 
   if (strategy === 'local') {
     try {
       return await tryOllama();
     } catch (e) {
-      console.warn('⚠️ Local LLM failed, falling back to Claude:', e.message);
-      if (anthropicClient) return await tryClaude();
-      throw new Error('Local LLM failed and Claude is not configured. Start Ollama or set ANTHROPIC_API_KEY.');
+      console.warn('⚠️ Local LLM failed, falling back to cloud LLM:', e.message);
+      if (cloudLlmReady()) return await tryCloud();
+      throw new Error('Local LLM failed and no cloud LLM is configured. Start Ollama or set a cloud API key.');
     }
   }
 
@@ -6276,15 +6315,15 @@ async function askAI(query, context = '', options = {}) {
     try {
       return await tryOllama();
     } catch (e) {
-      console.warn('⚠️ Hybrid: local LLM unavailable, using Claude:', e.message);
-      if (anthropicClient) return await tryClaude();
-      throw new Error('Ollama unavailable and Claude not configured. Start Ollama or set ANTHROPIC_API_KEY.');
+      console.warn('⚠️ Hybrid: local LLM unavailable, using cloud LLM:', e.message);
+      if (cloudLlmReady()) return await tryCloud();
+      throw new Error('Ollama unavailable and no cloud LLM is configured. Start Ollama or set a cloud API key.');
     }
   }
 
   // cloud or unknown
-  if (anthropicClient) return await tryClaude();
-  throw new Error('Claude AI not configured. Set ANTHROPIC_API_KEY or switch to Local/Hybrid in Config Dashboard.');
+  if (cloudLlmReady()) return await tryCloud();
+  throw new Error('No cloud LLM configured. Set ANTHROPIC_API_KEY, XAI_API_KEY, OPENAI_API_KEY, or GEMINI_API_KEY, or switch to Local/Hybrid.');
 }
 
 // Ollama status for dashboard (is it running, is configured model available?)
@@ -6307,6 +6346,37 @@ app.get('/api/ollama/status', async (req, res) => {
     res.json({ running: true, models, configuredModel: localModel, modelLoaded });
   } catch (e) {
     res.json({ running: false, error: e.name === 'AbortError' ? 'Timeout (is Ollama running?)' : (e.message || 'Not reachable') });
+  }
+});
+
+app.get('/api/llm/status', (req, res) => {
+  const cfg = loadConfig();
+  const selected = resolveCloudSelection(cfg);
+  const active = resolveActiveCloudSelection(cfg);
+  res.json({
+    success: true,
+    ready: cloudLlmReady(),
+    selected,
+    active,
+    providers: getCloudProviderStatus(),
+  });
+});
+
+app.post('/api/chat', express.json({ limit: '2mb' }), async (req, res) => {
+  try {
+    const message = String(req.body?.message || req.body?.query || '').trim();
+    const context = String(req.body?.context || '');
+    if (!message) return res.status(400).json({ success: false, error: 'message required' });
+    const content = await askAI(message, context, {
+      systemPrompt: req.body?.systemPrompt,
+      timeoutMs: req.body?.timeoutMs,
+      maxTokens: req.body?.maxTokens,
+    });
+    const active = resolveActiveCloudSelection(loadConfig());
+    res.json({ success: true, content, provider: active.provider, model: active.model });
+  } catch (e) {
+    console.error('Chat API failed:', e.message);
+    res.status(500).json({ success: false, error: e.message });
   }
 });
 
@@ -7550,9 +7620,7 @@ const RETIRED_CLOUD_MODELS = new Set([
   'claude-opus-4-1-20250805',
 ]);
 function resolveCloudModel(preferred) {
-  const candidate = (preferred || process.env.ANTHROPIC_MODEL || DEFAULT_CLOUD_MODEL).trim();
-  if (!candidate || RETIRED_CLOUD_MODELS.has(candidate)) return DEFAULT_CLOUD_MODEL;
-  return candidate;
+  return resolveCloudSelection({ llm: { cloudModel: preferred } }).model;
 }
 
 function getAdminEmail() {
@@ -7626,11 +7694,16 @@ app.get('/api/config', (req, res) => {
       phoneNumber: cfg?.twilio?.phoneNumber ?? process.env.TWILIO_PHONE_NUMBER ?? '',
       whatsappEnabled: !!(cfg?.twilio?.whatsappEnabled ?? process.env.TWILIO_WHATSAPP_NUMBER),
     },
-    llm: {
-      strategy: cfg?.llm?.strategy ?? process.env.LLM_STRATEGY ?? 'cloud',
-      cloudModel: resolveCloudModel(cfg?.llm?.cloudModel),
-      localModel: cfg?.llm?.localModel ?? process.env.LOCAL_LLM_MODEL ?? 'llama3.1:8b',
-    },
+    llm: (() => {
+      const selected = resolveCloudSelection(cfg);
+      return {
+        strategy: cfg?.llm?.strategy ?? process.env.LLM_STRATEGY ?? 'cloud',
+        cloudProvider: selected.provider,
+        cloudModel: selected.model,
+        localModel: cfg?.llm?.localModel ?? process.env.LOCAL_LLM_MODEL ?? 'llama3.1:8b',
+        providers: getCloudProviderStatus(),
+      };
+    })(),
     travelAgent: {
       enabled: cfg?.travelAgent?.enabled ?? process.env.TRAVEL_AGENT_ENABLED === 'true' ?? false,
       currency: cfg?.travelAgent?.currency ?? process.env.TRAVEL_CURRENCY ?? 'USD',
@@ -7916,7 +7989,10 @@ app.post('/api/config', express.json(), (req, res) => {
       }
     }
     if (incoming.llm) {
-      incoming.llm.cloudModel = resolveCloudModel(incoming.llm.cloudModel);
+      const selected = resolveCloudSelection({ llm: incoming.llm });
+      incoming.llm.cloudProvider = selected.provider;
+      incoming.llm.cloudModel = selected.model;
+      delete incoming.llm.providers;
     }
     // Henry/calendar Reminder: voice stays hard-blocked — never re-enable via Config save.
     if (incoming.travelAgent && typeof incoming.travelAgent === 'object') {

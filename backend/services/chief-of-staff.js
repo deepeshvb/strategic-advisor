@@ -58,7 +58,7 @@ export function createChiefOfStaff(deps) {
     const issues = [];
     const remediations = [];
     if (!twilioReady()) issues.push(issue('platform', 'fail', 'twilio', 'Twilio not configured — WhatsApp/voice will fail'));
-    if (!claudeReady()) issues.push(issue('platform', 'fail', 'claude', 'Claude/Anthropic not configured — AI replies and briefs will fail'));
+    if (!claudeReady()) issues.push(issue('platform', 'fail', 'llm', 'No cloud LLM configured — AI replies and briefs will fail. Set a Claude, Grok, OpenAI, or Gemini API key.'));
     if (!emailReady()) issues.push(issue('platform', 'warn', 'email', 'Email (SendGrid/SMTP) not configured — briefings/alerts by email unavailable'));
     if (isCloud && !dashboardAuthRequired()) {
       issues.push(issue('platform', 'fail', 'dashboard_auth', 'DASHBOARD_ACCESS_TOKEN not set — Config API is publicly writable'));
@@ -252,7 +252,7 @@ export function createChiefOfStaff(deps) {
       return { id: 'kandidly', name: 'Kandidly', status: 'disabled', summary: 'Disabled', issues: [], remediations: [] };
     }
     const issues = [];
-    if (!claudeReady()) issues.push(issue('kandidly', 'fail', 'llm', 'Kandidly needs Claude/LLM configured'));
+    if (!claudeReady()) issues.push(issue('kandidly', 'fail', 'llm', 'Kandidly needs a cloud LLM configured'));
     const worst = issues.length ? 'fail' : 'ok';
     return {
       id: 'kandidly',
