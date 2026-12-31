@@ -1,0 +1,38 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  inferProviderFromModel,
+  resolveCloudSelection,
+  CLOUD_PROVIDERS,
+} from './cloud-llm.js';
+
+test('infers provider from model id', () => {
+  assert.equal(inferProviderFromModel('claude-sonnet-5-5'), 'anthropic');
+  assert.equal(inferProviderFromModel('grok-4.7'), 'xai');
+  assert.equal(inferProviderFromModel('gpt-6.2-sol'), 'openai');
+  assert.equal(inferProviderFromModel('gemini-4-neon'), 'google');
+});
+
+test('keeps Claude as the default selection', () => {
+  const selected = resolveCloudSelection({});
+  assert.equal(selected.provider, 'anthropic');
+  assert.equal(selected.model, CLOUD_PROVIDERS.anthropic.defaultModel);
+});
+
+test('does not rewrite a Grok model to Claude', () => {
+  const selected = resolveCloudSelection({ llm: { cloudProvider: 'xai', cloudModel: 'grok-4.7' } });
+  assert.equal(selected.provider, 'xai');
+  assert.equal(selected.model, 'grok-4.7');
+});
+
+test('retired Claude ids still resolve to the current Sonnet default', () => {
+  const selected = resolveCloudSelection({ llm: { cloudModel: 'claude-sonnet-4-5' } });
+  assert.equal(selected.provider, 'anthropic');
+  assert.equal(selected.model, 'claude-sonnet-5-5');
+});
+
+test('explicit provider wins when the saved model belongs to someone else', () => {
+  const selected = resolveCloudSelection({ llm: { cloudProvider: 'openai', cloudModel: 'grok-4.7' } });
+  assert.equal(selected.provider, 'openai');
+  assert.equal(selected.model, CLOUD_PROVIDERS.openai.defaultModel);
+});

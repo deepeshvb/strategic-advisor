@@ -90,8 +90,17 @@ interface Config {
   };
   llm: {
     strategy: string;
+    cloudProvider?: string;
     cloudModel: string;
     localModel: string;
+    providers?: Record<string, {
+      id: string;
+      label: string;
+      configured: boolean;
+      defaultModel: string;
+      models: Array<{ id: string; label: string }>;
+      keyNames: string[];
+    }>;
   };
   travelAgent?: {
     enabled: boolean;
@@ -1884,7 +1893,7 @@ export const ConfigDashboard: React.FC = () => {
       briefings: { morningTime: '08:00', eveningTime: '18:00', voiceMorning: false, voiceEvening: false, emailMorning: true, emailEvening: true, frequency: 'weekdays', meetingPrepEnabled: true, meetingPrepTimezone: 'Eastern Standard Time', suppressOutlookReminders: false, purgeThinSelfReminderEmails: true, meetingPrepWhatsAppEnabled: false, meetingTwilioAlertsEnabled: false, meetingTranscriptionEnabled: false, meetingTranscriptionHoursLookback: 4, meetingMinutesAcceptedOnly: true, meetingMinutesWhatsApp: true, weeklyReviewEnabled: false, weeklyReviewDay: 5, weeklyReviewTime: '18:00', weekAheadEnabled: true, weekAheadTime: '07:00' },
       notion: { enabled: false, apiKey: '', parentPageId: '', parentDatabaseId: '' },
       twilio: { phoneNumber: '', whatsappEnabled: false },
-      llm: { strategy: 'cloud', cloudModel: 'claude-sonnet-5-5', localModel: 'llama3.1:8b' },
+      llm: { strategy: 'cloud', cloudProvider: 'anthropic', cloudModel: 'claude-sonnet-5-5', localModel: 'llama3.1:8b' },
       travelAgent: {
         enabled: false,
         currency: 'USD',
@@ -3689,22 +3698,57 @@ export const ConfigDashboard: React.FC = () => {
                     onChange={(e) => setConfig({ ...config, llm: { ...config.llm, strategy: e.target.value }})}
                     className="config-input"
                   >
-                    <option value="cloud">Cloud API only (Anthropic Claude)</option>
+                    <option value="cloud">Cloud API only</option>
                     <option value="local">Local LLM only (Ollama)</option>
                     <option value="hybrid">Hybrid (local for sensitive, cloud for complex)</option>
                   </select>
                 </div>
                 {(config.llm.strategy === 'cloud' || config.llm.strategy === 'hybrid') && (
-                  <div>
-                    <label className="config-label">Cloud model</label>
-                    <input
-                      type="text"
-                      value={config.llm.cloudModel}
-                      disabled
-                      className="config-input bg-gray-700/70 text-gray-400 cursor-not-allowed"
-                    />
-                    <p className="text-xs text-gray-500 mt-1">Anthropic Claude Sonnet 5.5</p>
-                  </div>
+                  <>
+                    <div>
+                      <label className="config-label">Cloud provider</label>
+                      <select
+                        value={config.llm.cloudProvider || 'anthropic'}
+                        onChange={(e) => {
+                          const cloudProvider = e.target.value;
+                          const spec = config.llm.providers?.[cloudProvider];
+                          setConfig({
+                            ...config,
+                            llm: {
+                              ...config.llm,
+                              cloudProvider,
+                              cloudModel: spec?.defaultModel || config.llm.cloudModel,
+                            },
+                          });
+                        }}
+                        className="config-input"
+                      >
+                        <option value="anthropic">Anthropic Claude</option>
+                        <option value="xai">xAI Grok</option>
+                        <option value="openai">OpenAI</option>
+                        <option value="google">Google Gemini</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="config-label">Cloud model</label>
+                      <select
+                        value={config.llm.cloudModel}
+                        onChange={(e) => setConfig({ ...config, llm: { ...config.llm, cloudModel: e.target.value } })}
+                        className="config-input"
+                      >
+                        {(config.llm.providers?.[config.llm.cloudProvider || 'anthropic']?.models || [
+                          { id: config.llm.cloudModel, label: config.llm.cloudModel },
+                        ]).map((model) => (
+                          <option key={model.id} value={model.id}>{model.label}</option>
+                        ))}
+                      </select>
+                      <p className="text-xs text-gray-500 mt-1">
+                        {(config.llm.providers?.[config.llm.cloudProvider || 'anthropic']?.configured)
+                          ? `${config.llm.providers?.[config.llm.cloudProvider || 'anthropic']?.label} key is configured on the backend.`
+                          : `Add ${(config.llm.providers?.[config.llm.cloudProvider || 'anthropic']?.keyNames || ['the provider API key']).join(' or ')} on the backend, then save.`}
+                      </p>
+                    </div>
+                  </>
                 )}
                 {(config.llm.strategy === 'local' || config.llm.strategy === 'hybrid') && (
                   <div>
@@ -4408,7 +4452,7 @@ export const ConfigDashboard: React.FC = () => {
                       }
                       className="rounded border-gray-600"
                     />
-                    <label htmlFor="cosImproveWeb" className="text-sm">Web research (Claude / Brave search)</label>
+                    <label htmlFor="cosImproveWeb" className="text-sm">Web research (Brave or cloud provider search)</label>
                   </div>
                 </div>
                 <div className="grid md:grid-cols-3 gap-4">
