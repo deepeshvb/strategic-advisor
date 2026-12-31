@@ -13,6 +13,8 @@ html, body {
 /* Ensure containers stay within viewport - avoid * which can break flex layouts */
 html, body, #root {
   min-height: 100vh;
+  width: 100%;
+  max-width: 100%;
   box-sizing: border-box;
 }
 * {
@@ -59,7 +61,7 @@ html, body, #root {
 /* Lobster Console — modern dashboard styles */
 @layer components {
   .config-card {
-    @apply rounded-2xl border border-white/[0.06] bg-gray-800/60 backdrop-blur-xl p-6 shadow-card transition-shadow hover:shadow-card hover:border-white/[0.08];
+    @apply min-w-0 rounded-2xl border border-white/[0.06] bg-gray-800/60 backdrop-blur-xl p-4 sm:p-6 shadow-card transition-shadow hover:shadow-card hover:border-white/[0.08];
   }
   .config-heading {
     @apply text-lg font-semibold flex items-center gap-2.5 text-white/95 mb-1 tracking-tight;
@@ -106,13 +108,33 @@ html, body, #root {
     @apply inline-flex items-center gap-2 rounded-xl bg-amber-600 px-4 py-2.5 text-sm font-medium text-white
            hover:bg-amber-500 focus:ring-2 focus:ring-amber-500/40 focus:outline-none transition-all disabled:opacity-50;
   }
+  .console-tabbar {
+    @apply flex w-full min-w-0 max-w-full gap-1.5 overflow-x-auto rounded-xl bg-gray-950/80 p-1.5 border border-white/[0.08];
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: thin;
+  }
   .console-tab {
-    @apply flex items-center gap-2.5 px-5 py-3 rounded-xl font-medium text-sm transition-all duration-200;
+    @apply flex shrink-0 items-center gap-2 whitespace-nowrap px-3 py-2.5 sm:px-5 sm:py-3 rounded-xl font-medium text-sm transition-all duration-200;
   }
   .console-tab-active {
     @apply bg-lobster-500/15 text-lobster-400 border border-lobster-500/30 shadow-sm;
   }
   .console-tab-inactive {
     @apply text-gray-400 hover:text-white hover:bg-white/5 border border-transparent;
+  }
+}
+
+@media (min-width: 1024px) {
+  .console-tab {
+    flex: 1 1 0;
+    justify-content: center;
+  }
+}
+
+@media (max-width: 640px) {
+  .config-card .flex.items-center.justify-between,
+  .config-card .flex.justify-between {
+    flex-wrap: wrap;
+    gap: 0.75rem;
   }
 }

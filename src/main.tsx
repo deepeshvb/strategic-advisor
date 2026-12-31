@@ -26,6 +26,8 @@ function bootstrap() {
     return
   }
   try {
+    // Drop the static loading shell styles so the mounted app can use the full viewport.
+    rootEl.removeAttribute('style')
     ReactDOM.createRoot(rootEl).render(
       <React.StrictMode>
         <App />
