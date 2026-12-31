@@ -1,5 +1,5 @@
 /** Version marker - bump to verify new code is deployed */
-const BACKEND_VERSION = '2026-12-31-not-copied-triage';
+const BACKEND_VERSION = '2026-12-31-cos-multi-model-keys';
 
 /** Effective cloud briefing Graph caps (safe to expose on /health — not secrets). */
 function getCloudBriefingCaps() {
@@ -129,9 +129,16 @@ import {
 } from './services/not-copied-triage.js';
 import {
   askCloudProvider,
+  bindCloudLlmConfig,
   cloudLlmReady,
+  CLOUD_PROVIDERS,
   getCloudProviderStatus,
+  getProviderApiKey,
+  isProviderConfigured,
+  mergeLlmKeysOnSave,
+  publicLlmKeyFields,
   resolveActiveCloudSelection,
+  resolveChiefOfStaffModels,
   resolveCloudSelection,
 } from './services/cloud-llm.js';
 // Cloud: mount a persistent disk at DATA_DIR (default /data). Local: backend/.
@@ -144,6 +151,14 @@ try {
   /* ignore */
 }
 const CONFIG_PATH = path.join(DATA_DIR, 'config.json');
+bindCloudLlmConfig(() => {
+  try {
+    if (fs.existsSync(CONFIG_PATH)) return JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
+  } catch (_) {
+    /* ignore */
+  }
+  return {};
+});
 const COMPANIES_CONFIG_PATH = path.join(DATA_DIR, 'companies-config.json');
 const BRIEFING_MEMORY_PATH = path.join(DATA_DIR, 'briefing-memory.json');
 const BRIEFING_SNAPSHOT_PATH = path.join(DATA_DIR, 'briefing-channel-snapshot.json');
@@ -348,6 +363,24 @@ if (IS_CLOUD) {
 // Initialize services
 let twilioClient;
 let anthropicClient;
+let anthropicClientKey = '';
+
+function getAnthropicClient() {
+  const key = getProviderApiKey('anthropic');
+  if (!key) {
+    anthropicClient = null;
+    anthropicClientKey = '';
+    return null;
+  }
+  if (!anthropicClient || anthropicClientKey !== key) {
+    anthropicClient = new Anthropic({
+      apiKey: key,
+      timeout: 900000,
+    });
+    anthropicClientKey = key;
+  }
+  return anthropicClient;
+}
 let emailTransporter;
 let emailFromAddress;
 let useSendGrid = false;
@@ -362,12 +395,8 @@ try {
     console.warn('   In .env use exactly: TWILIO_ACCOUNT_SID=... and TWILIO_AUTH_TOKEN=... (no spaces, no VITE_ prefix)');
   }
 
-  // Claude AI
-  if (process.env.ANTHROPIC_API_KEY) {
-    anthropicClient = new Anthropic({
-      apiKey: process.env.ANTHROPIC_API_KEY,
-      timeout: 900000, // 15 min for enterprise-wide + large context
-    });
+  // Claude AI — env key and/or Console-saved key
+  if (getAnthropicClient()) {
     console.log('✅ Claude AI initialized');
   } else {
     console.warn('⚠️ Claude AI not configured');
@@ -5648,7 +5677,7 @@ app.get('/health', (req, res) => {
     },
     services: {
       twilio: !!twilioClient,
-      claude: !!anthropicClient,
+      claude: isProviderConfigured('anthropic'),
       llm: cloudLlmReady(),
       llmProviders: Object.fromEntries(
         Object.entries(getCloudProviderStatus()).map(([id, spec]) => [id, !!spec.configured])
@@ -6183,7 +6212,8 @@ async function askClaude(query, context = '', retryCount = 0, systemPromptOverri
   const retryDelayMs = 10000; // 10 sec
   const timeoutMs = opts.timeoutMs ?? (IS_CLOUD ? 90000 : 600000);
 
-  if (!anthropicClient) throw new Error('Claude AI not configured');
+  const claude = getAnthropicClient();
+  if (!claude) throw new Error('Claude AI not configured');
 
   console.log('🤖 Asking Claude:', query.substring(0, 100), `| timeout=${Math.round(timeoutMs / 1000)}s`);
 
@@ -6191,7 +6221,7 @@ async function askClaude(query, context = '', retryCount = 0, systemPromptOverri
   try {
     const cfg = loadConfig();
     const selected = resolveCloudSelection(cfg);
-    const model = selected.provider === 'anthropic' ? selected.model : DEFAULT_CLOUD_MODEL;
+    const model = opts.model || (selected.provider === 'anthropic' ? selected.model : DEFAULT_CLOUD_MODEL);
     // Sonnet 5.5: no temperature; adaptive thinking is on by default and counts toward max_tokens.
     // Use between_tools so short agent replies aren't empty, and collect all text blocks.
     // Meeting prep / structured briefs can pass maxTokens + effort to leave room for the actual text.
@@ -6216,7 +6246,7 @@ async function askClaude(query, context = '', retryCount = 0, systemPromptOverri
     if (opts.effort) {
       createBody.output_config = { effort: opts.effort };
     }
-    const response = await anthropicClient.messages.create(createBody, { timeout: timeoutMs });
+    const response = await claude.messages.create(createBody, { timeout: timeoutMs });
 
     const blocks = Array.isArray(response.content) ? response.content : [];
     const text = blocks
@@ -6326,12 +6356,28 @@ async function askAI(query, context = '', options = {}) {
   };
 
   const tryCloud = async () => {
-    const active = resolveActiveCloudSelection(cfg);
-    if (!cloudLlmReady()) {
-      throw new Error('No cloud LLM configured. Set ANTHROPIC_API_KEY, XAI_API_KEY, OPENAI_API_KEY, or GEMINI_API_KEY.');
-    }
-    if (active.fallback) {
-      console.warn(`⚠️ Requested ${active.requestedProvider} is not configured; using ${active.label} instead.`);
+    let active;
+    if (options.provider) {
+      const provider = String(options.provider).trim().toLowerCase();
+      const spec = CLOUD_PROVIDERS[provider];
+      if (!spec) throw new Error(`Unknown cloud provider: ${provider}`);
+      if (!isProviderConfigured(provider)) {
+        throw new Error(`${spec.label} is not configured. Save its API key in Console or set ${(spec.keyNames || []).join(' or ')}.`);
+      }
+      active = {
+        provider,
+        model: String(options.model || spec.defaultModel).trim() || spec.defaultModel,
+        label: spec.label,
+        fallback: false,
+      };
+    } else {
+      active = resolveActiveCloudSelection(cfg);
+      if (!cloudLlmReady()) {
+        throw new Error('No cloud LLM configured. Set ANTHROPIC_API_KEY, XAI_API_KEY, OPENAI_API_KEY, or GEMINI_API_KEY.');
+      }
+      if (active.fallback) {
+        console.warn(`⚠️ Requested ${active.requestedProvider} is not configured; using ${active.label} instead.`);
+      }
     }
     console.log(`🤖 Asking ${active.label} (${active.model}):`, query.substring(0, 100));
     return askCloudProvider({
@@ -6345,6 +6391,10 @@ async function askAI(query, context = '', options = {}) {
       askClaude: (q, ctx, _retry, prompt, opts) => askClaude(q, ctx, 0, prompt, { ...claudeOpts, ...opts }),
     });
   };
+
+  if (options.forceCloud === true) {
+    return tryCloud();
+  }
 
   if (strategy === 'local') {
     try {
@@ -7765,6 +7815,7 @@ app.get('/api/config', (req, res) => {
         cloudModel: selected.model,
         localModel: cfg?.llm?.localModel ?? process.env.LOCAL_LLM_MODEL ?? 'llama3.1:8b',
         providers: getCloudProviderStatus(),
+        ...publicLlmKeyFields(),
       };
     })(),
     travelAgent: {
@@ -7822,6 +7873,16 @@ app.get('/api/config', (req, res) => {
       improvementAlertWhatsApp: cfg?.chiefOfStaff?.improvementAlertWhatsApp !== false,
       improvementAlertEmail: cfg?.chiefOfStaff?.improvementAlertEmail !== false,
       ideationEnabled: cfg?.chiefOfStaff?.ideationEnabled !== false,
+      modelProviders: Array.isArray(cfg?.chiefOfStaff?.modelProviders)
+        ? cfg.chiefOfStaff.modelProviders.filter((id) => CLOUD_PROVIDERS[id])
+        : Object.keys(CLOUD_PROVIDERS),
+      models: {
+        anthropic: cfg?.chiefOfStaff?.models?.anthropic || CLOUD_PROVIDERS.anthropic.defaultModel,
+        xai: cfg?.chiefOfStaff?.models?.xai || CLOUD_PROVIDERS.xai.defaultModel,
+        openai: cfg?.chiefOfStaff?.models?.openai || CLOUD_PROVIDERS.openai.defaultModel,
+        google: cfg?.chiefOfStaff?.models?.google || CLOUD_PROVIDERS.google.defaultModel,
+      },
+      researchAllProviders: cfg?.chiefOfStaff?.researchAllProviders !== false,
     },
     notion: (() => {
       const token = String(cfg?.notion?.apiKey || process.env.NOTION_API_KEY || '').trim();
@@ -7880,6 +7941,10 @@ app.get('/api/chief-of-staff/status', (req, res) => {
         improvementAlertWhatsApp: cosCfg.improvementAlertWhatsApp !== false,
         improvementAlertEmail: cosCfg.improvementAlertEmail !== false,
         ideationEnabled: cosCfg.ideationEnabled !== false,
+        modelProviders: Array.isArray(cosCfg.modelProviders)
+          ? cosCfg.modelProviders.filter((id) => CLOUD_PROVIDERS[id])
+          : Object.keys(CLOUD_PROVIDERS),
+        modelsUsed: resolveChiefOfStaffModels(loadConfig() || {}),
       },
     });
   } catch (e) {
@@ -7925,6 +7990,8 @@ app.post('/api/chief-of-staff/improve', express.json(), async (req, res) => {
         ideation: result.ideation,
         webAttempted: result.webAttempted,
         webProvider: result.webProvider,
+        webProviders: result.webProviders || [],
+        modelsUsed: result.modelsUsed || [],
         webHitCount: result.webHitCount,
         webQueryCount: result.webQueryCount,
         webError: result.webError,
@@ -8055,7 +8122,35 @@ app.post('/api/config', express.json(), (req, res) => {
       const selected = resolveCloudSelection({ llm: incoming.llm });
       incoming.llm.cloudProvider = selected.provider;
       incoming.llm.cloudModel = selected.model;
+      incoming.llm.keys = mergeLlmKeysOnSave(incoming.llm, cfg?.llm || {});
       delete incoming.llm.providers;
+      delete incoming.llm.keysConfigured;
+      delete incoming.llm.keysFromEnv;
+      delete incoming.llm.keysFromConfig;
+      delete incoming.llm.clearKeys;
+    } else if (cfg?.llm?.keys) {
+      incoming.llm = { ...(cfg.llm || {}) };
+    }
+    if (incoming.chiefOfStaff && typeof incoming.chiefOfStaff === 'object') {
+      const assigned = Array.isArray(incoming.chiefOfStaff.modelProviders)
+        ? incoming.chiefOfStaff.modelProviders
+            .map((id) => String(id || '').trim().toLowerCase())
+            .filter((id) => CLOUD_PROVIDERS[id])
+        : cfg?.chiefOfStaff?.modelProviders;
+      incoming.chiefOfStaff.modelProviders = Array.isArray(assigned) && assigned.length
+        ? [...new Set(assigned)]
+        : Object.keys(CLOUD_PROVIDERS);
+      const prevModels = cfg?.chiefOfStaff?.models || {};
+      const nextModels = incoming.chiefOfStaff.models && typeof incoming.chiefOfStaff.models === 'object'
+        ? incoming.chiefOfStaff.models
+        : {};
+      incoming.chiefOfStaff.models = {
+        anthropic: String(nextModels.anthropic || prevModels.anthropic || CLOUD_PROVIDERS.anthropic.defaultModel),
+        xai: String(nextModels.xai || prevModels.xai || CLOUD_PROVIDERS.xai.defaultModel),
+        openai: String(nextModels.openai || prevModels.openai || CLOUD_PROVIDERS.openai.defaultModel),
+        google: String(nextModels.google || prevModels.google || CLOUD_PROVIDERS.google.defaultModel),
+      };
+      incoming.chiefOfStaff.researchAllProviders = incoming.chiefOfStaff.researchAllProviders !== false;
     }
     // Henry/calendar Reminder: voice stays hard-blocked — never re-enable via Config save.
     if (incoming.travelAgent && typeof incoming.travelAgent === 'object') {

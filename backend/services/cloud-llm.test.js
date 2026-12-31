@@ -1,8 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  bindCloudLlmConfig,
   inferProviderFromModel,
+  mergeLlmKeysOnSave,
+  resolveChiefOfStaffModels,
   resolveCloudSelection,
+  getProviderApiKey,
   CLOUD_PROVIDERS,
 } from './cloud-llm.js';
 
@@ -35,4 +39,51 @@ test('explicit provider wins when the saved model belongs to someone else', () =
   const selected = resolveCloudSelection({ llm: { cloudProvider: 'openai', cloudModel: 'grok-4.7' } });
   assert.equal(selected.provider, 'openai');
   assert.equal(selected.model, CLOUD_PROVIDERS.openai.defaultModel);
+});
+
+test('Console-saved provider key overrides env', () => {
+  const prev = process.env.OPENAI_API_KEY;
+  process.env.OPENAI_API_KEY = 'env-openai-key';
+  bindCloudLlmConfig(() => ({ llm: { keys: { openai: 'console-openai-key' } } }));
+  try {
+    assert.equal(getProviderApiKey('openai'), 'console-openai-key');
+  } finally {
+    if (prev == null) delete process.env.OPENAI_API_KEY;
+    else process.env.OPENAI_API_KEY = prev;
+    bindCloudLlmConfig(() => ({}));
+  }
+});
+
+test('masked or blank Console keys keep the previously saved secret', () => {
+  const merged = mergeLlmKeysOnSave(
+    { keys: { openai: '', anthropic: '••••••••' } },
+    { keys: { openai: 'old-openai', anthropic: 'old-claude' } }
+  );
+  assert.equal(merged.openai, 'old-openai');
+  assert.equal(merged.anthropic, 'old-claude');
+});
+
+test('Chief of Staff uses every assigned maker that has a key', () => {
+  const prevOpenAi = process.env.OPENAI_API_KEY;
+  const prevXai = process.env.XAI_API_KEY;
+  process.env.OPENAI_API_KEY = 'openai-key';
+  process.env.XAI_API_KEY = 'xai-key';
+  bindCloudLlmConfig(() => ({}));
+  try {
+    const models = resolveChiefOfStaffModels({
+      chiefOfStaff: {
+        modelProviders: ['openai', 'xai', 'google'],
+        models: { openai: 'gpt-6.2-sol', xai: 'grok-4.7' },
+      },
+    });
+    assert.deepEqual(
+      models.map((row) => row.provider),
+      ['openai', 'xai']
+    );
+  } finally {
+    if (prevOpenAi == null) delete process.env.OPENAI_API_KEY;
+    else process.env.OPENAI_API_KEY = prevOpenAi;
+    if (prevXai == null) delete process.env.XAI_API_KEY;
+    else process.env.XAI_API_KEY = prevXai;
+  }
 });

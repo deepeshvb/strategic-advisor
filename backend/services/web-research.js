@@ -1,11 +1,13 @@
 /**
  * Public web research for Chief of Staff improve / invent cycles.
- * Uses Brave Search when BRAVE_SEARCH_API_KEY is set, otherwise the configured
- * cloud provider's web search (Claude, Grok, OpenAI, or Gemini). Challenge pages
- * and empty scrapes never count as hits.
+ * Uses Brave Search when a Brave key is set, plus every configured cloud
+ * provider's web search (Claude, Grok, OpenAI, Gemini) when CoS asks for a
+ * full fan-out. Challenge pages and empty scrapes never count as hits.
  */
 
 import {
+  getBraveApiKey,
+  getProviderApiKey,
   isProviderConfigured,
   listConfiguredProviders,
   resolveActiveCloudSelection,
@@ -97,6 +99,24 @@ export function extractHitsFromClaudeMessage(message, fallbackQuery = '', limit 
   return hits;
 }
 
+export function mergeSearchHits(hitGroups, limit = 8) {
+  const hits = [];
+  const seen = new Set();
+  for (const group of hitGroups || []) {
+    for (const hit of group || []) {
+      if (!isUsableHit(hit)) continue;
+      const key = String(hit.url || `${hit.title}::${hit.snippet}` || '')
+        .trim()
+        .toLowerCase();
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      hits.push(hit);
+      if (hits.length >= limit) return hits;
+    }
+  }
+  return hits;
+}
+
 export function extractBraveHits(payload, query, limit = 4) {
   const results = Array.isArray(payload?.web?.results) ? payload.web.results : [];
   const hits = [];
@@ -141,7 +161,10 @@ export function createWebResearch(deps = {}) {
   }
 
   function resolveModel() {
-    const selected = resolveCloudSelection(currentConfig());
+    const cfg = currentConfig();
+    const cosClaude = String(cfg?.chiefOfStaff?.models?.anthropic || '').trim();
+    if (cosClaude) return cosClaude;
+    const selected = resolveCloudSelection(cfg);
     if (selected.provider === 'anthropic') return selected.model;
     if (typeof getCloudModel === 'function') {
       const maybeClaude = getCloudModel(CLOUD_PROVIDERS.anthropic.defaultModel);
@@ -151,11 +174,20 @@ export function createWebResearch(deps = {}) {
   }
 
   function braveKey() {
-    return String(process.env.BRAVE_SEARCH_API_KEY || '').trim();
+    return getBraveApiKey();
   }
 
   function anthropicKey() {
-    return String(process.env.ANTHROPIC_API_KEY || '').trim();
+    return getProviderApiKey('anthropic');
+  }
+
+  function searchModelFor(provider) {
+    const cfg = currentConfig();
+    const assigned = String(cfg?.chiefOfStaff?.models?.[provider] || '').trim();
+    if (assigned) return assigned;
+    const selected = resolveCloudSelection(cfg);
+    if (selected.provider === provider) return selected.model;
+    return CLOUD_PROVIDERS[provider]?.defaultModel;
   }
 
   async function searchBrave(query, limit = 4) {
@@ -336,9 +368,7 @@ export function createWebResearch(deps = {}) {
 
   async function searchCloud(provider, query, limit = 4) {
     if (provider === 'claude') return searchClaude(query, limit);
-    const selected = resolveCloudSelection(currentConfig());
-    const model = selected.provider === provider ? selected.model : CLOUD_PROVIDERS[provider]?.defaultModel;
-    return searchWithCloudProvider(provider, query, { model, limit });
+    return searchWithCloudProvider(provider, query, { model: searchModelFor(provider), limit });
   }
 
   async function searchOne(query, limit = 4) {
@@ -356,9 +386,10 @@ export function createWebResearch(deps = {}) {
   /**
    * @param {Array<{agentId: string, query: string}>} items
    */
-  async function searchQueries(items, { limit = 3 } = {}) {
+  async function searchQueries(items, { limit = 3, fanout = false } = {}) {
     const list = Array.isArray(items) ? items.filter((item) => item?.query) : [];
     const provider = preferredProvider();
+    const providers = searchProviderOrder();
     if (!list.length) {
       return {
         items: [],
@@ -366,6 +397,7 @@ export function createWebResearch(deps = {}) {
           attempted: false,
           used: false,
           provider,
+          providers,
           hitCount: 0,
           queryCount: 0,
           error: null,
@@ -379,11 +411,16 @@ export function createWebResearch(deps = {}) {
           attempted: true,
           used: false,
           provider: null,
+          providers: [],
           hitCount: 0,
           queryCount: list.length,
           error: 'Web research needs BRAVE_SEARCH_API_KEY, or a cloud key with web search (ANTHROPIC_API_KEY, XAI_API_KEY, OPENAI_API_KEY, or GEMINI_API_KEY).',
         },
       };
+    }
+
+    if (fanout) {
+      return searchQueriesFanout(list, providers, limit);
     }
 
     const errors = [];
@@ -442,6 +479,86 @@ export function createWebResearch(deps = {}) {
         attempted: true,
         used: hitCount > 0,
         provider: usedProvider,
+        providers: usedProvider ? [usedProvider] : [],
+        hitCount,
+        queryCount: list.length,
+        error: hitCount > 0 ? null : errors[0] || 'no_usable_hits',
+      },
+    };
+  }
+
+  async function searchQueriesFanout(list, providers, limit) {
+    const errors = [];
+    const used = new Set();
+    let claudeRows = null;
+    if (providers.includes('claude')) {
+      const batched = await searchClaudeBatch(list, limit);
+      const batchedHits = (batched.items || []).reduce((sum, row) => sum + (row.hits || []).length, 0);
+      if (batchedHits) {
+        claudeRows = batched.items;
+        used.add('claude');
+      } else if (batched.error) {
+        errors.push(batched.error);
+      }
+    }
+
+    const others = providers.filter((id) => id !== 'claude');
+    const results = await mapPool(list, 2, async (item, idx) => {
+      const groups = [];
+      const claudeHits = (claudeRows?.[idx]?.hits || []).filter(isUsableHit).map((hit) => ({
+        ...hit,
+        query: item.query,
+        provider: 'claude',
+      }));
+      if (claudeHits.length) groups.push(claudeHits);
+      else if (providers.includes('claude')) {
+        const found = await searchClaude(item.query, limit);
+        if (found.error && !found.hits.length) errors.push(`${item.query} via claude: ${found.error}`);
+        const hits = (found.hits || []).filter(isUsableHit).map((hit) => ({
+          ...hit,
+          query: item.query,
+          provider: 'claude',
+        }));
+        if (hits.length) {
+          used.add('claude');
+          groups.push(hits);
+        }
+      }
+
+      const extra = await mapPool(others, 2, async (provider) => {
+        const found = provider === 'brave' ? await searchBrave(item.query, limit) : await searchCloud(provider, item.query, limit);
+        if (found.error && !found.hits?.length) errors.push(`${item.query} via ${provider}: ${found.error}`);
+        return {
+          provider,
+          hits: (found.hits || []).filter(isUsableHit).map((hit) => ({
+            ...hit,
+            query: item.query,
+            provider,
+          })),
+        };
+      });
+      for (const row of extra) {
+        if (row.hits.length) {
+          used.add(row.provider);
+          groups.push(row.hits);
+        }
+      }
+      return {
+        agentId: item.agentId,
+        query: item.query,
+        hits: mergeSearchHits(groups, Math.max(limit * Math.max(providers.length, 1), 8)),
+      };
+    });
+
+    const hitCount = results.reduce((sum, row) => sum + (row.hits || []).length, 0);
+    const usedProviders = [...used];
+    return {
+      items: results,
+      meta: {
+        attempted: true,
+        used: hitCount > 0,
+        provider: usedProviders.join(', ') || providers[0] || null,
+        providers: usedProviders,
         hitCount,
         queryCount: list.length,
         error: hitCount > 0 ? null : errors[0] || 'no_usable_hits',
@@ -453,9 +570,11 @@ export function createWebResearch(deps = {}) {
     searchQueries,
     searchOne,
     preferredProvider,
+    searchProviderOrder,
     extractHitsFromClaudeMessage,
     extractBraveHits,
     isUsableHit,
     queriesMatch,
+    mergeSearchHits,
   };
 }

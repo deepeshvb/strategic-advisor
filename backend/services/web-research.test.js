@@ -4,6 +4,7 @@ import {
   isUsableHit,
   extractHitsFromClaudeMessage,
   extractBraveHits,
+  mergeSearchHits,
 } from './web-research.js';
 
 test('rejects DuckDuckGo bot-challenge text as a search hit', () => {
@@ -105,4 +106,20 @@ test('extracts Brave web results', () => {
   );
   assert.equal(hits.length, 1);
   assert.equal(hits[0].title, 'Hiring screener agents');
+});
+
+test('merges hits from several search agents and drops duplicate URLs', () => {
+  const hits = mergeSearchHits(
+    [
+      [{ title: 'Agent fleets', snippet: 'Claude result', url: 'https://example.com/fleets', provider: 'claude' }],
+      [
+        { title: 'Agent fleets again', snippet: 'Grok result', url: 'https://example.com/fleets', provider: 'xai' },
+        { title: 'Market agents', snippet: 'OpenAI result', url: 'https://example.com/market', provider: 'openai' },
+      ],
+    ],
+    8
+  );
+  assert.equal(hits.length, 2);
+  assert.equal(hits[0].provider, 'claude');
+  assert.equal(hits[1].url, 'https://example.com/market');
 });

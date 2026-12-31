@@ -8,6 +8,7 @@ import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
 import { createWebResearch } from './web-research.js';
+import { resolveChiefOfStaffModels } from './cloud-llm.js';
 
 /** Public research queries for white-space / novel agent product ideas. */
 const NEW_AGENT_RESEARCH_QUERIES = [
@@ -345,8 +346,10 @@ export function createChiefOfStaffImprove(deps) {
       };
     }
     const queries = collectResearchQueries(inventory, includeIdeation);
+    const cfg = (typeof loadConfig === 'function' ? loadConfig() : {}) || {};
+    const fanout = cfg?.chiefOfStaff?.researchAllProviders !== false;
     try {
-      const researched = await webResearchClient.searchQueries(queries, { limit: 3 });
+      const researched = await webResearchClient.searchQueries(queries, { limit: 3, fanout });
       if (!researched?.meta?.used) {
         console.warn(
           `CoS web research produced 0 usable hits` +
@@ -478,6 +481,68 @@ export function createChiefOfStaffImprove(deps) {
     }
   }
 
+  function currentCosModels() {
+    try {
+      return resolveChiefOfStaffModels(typeof loadConfig === 'function' ? loadConfig() || {} : {});
+    } catch {
+      return [];
+    }
+  }
+
+  function webHitsForPrompt(hits, max = 8) {
+    return (hits || []).slice(0, max).map((h) => ({
+      title: h.title,
+      snippet: h.snippet,
+      url: h.url || null,
+      provider: h.provider || null,
+    }));
+  }
+
+  async function askAssignedModels(query, systemPrompt, opts = {}) {
+    const assignments = currentCosModels();
+    if (!assignments.length) {
+      const raw = await askAI(query, '', { ...opts, systemPrompt });
+      return [{ provider: 'default', model: '', label: 'default', raw }];
+    }
+    const outputs = [];
+    for (const assignment of assignments) {
+      try {
+        const raw = await askAI(query, '', {
+          ...opts,
+          systemPrompt,
+          provider: assignment.provider,
+          model: assignment.model,
+          forceCloud: true,
+        });
+        outputs.push({ ...assignment, raw });
+      } catch (e) {
+        console.warn(`CoS ${assignment.label} recommendation failed:`, e.message);
+      }
+    }
+    return outputs;
+  }
+
+  function mergeModelProposals(outputs, defaults, max = 16) {
+    const merged = [];
+    const seen = new Set();
+    for (const output of outputs || []) {
+      const parsed = parseProposalJson(output.raw, {
+        ...defaults,
+        source: defaults?.source ? `${defaults.source}:${output.provider}` : output.provider,
+      });
+      for (const proposal of parsed) {
+        const fp = proposal.fingerprint || fingerprint(proposal.agentId, proposal.title);
+        if (seen.has(fp)) continue;
+        seen.add(fp);
+        const who = output.label && output.model ? `${output.label} (${output.model})` : output.label;
+        proposal.evidence = [...(proposal.evidence || []), who ? `Proposed by ${who}` : null].filter(Boolean);
+        merged.push(proposal);
+        if (merged.length >= max) return merged;
+      }
+    }
+    return merged;
+  }
+
   async function proposeWithLlm(inventory, orgSignals, webResearch) {
     if (typeof askAI !== 'function') return [];
     const systemPrompt = `You are the Chief of Staff for a CEO's multi-agent assistant fleet (Lobster Console).
@@ -507,20 +572,16 @@ Rules:
         .map((w) => ({
           agentId: w.agentId,
           query: w.query,
-          hits: (w.hits || []).slice(0, 3).map((h) => ({
-            title: h.title,
-            snippet: h.snippet,
-            url: h.url || null,
-          })),
+          hits: webHitsForPrompt(w.hits),
         })),
     };
 
-    const raw = await askAI(
+    const outputs = await askAssignedModels(
       `Propose improvements for this agent fleet:\n${JSON.stringify(payload, null, 2)}`,
-      '',
-      { systemPrompt, maxTokens: 4096, effort: 'medium', timeoutMs: 120000 }
+      systemPrompt,
+      { maxTokens: 4096, effort: 'medium', timeoutMs: 120000 }
     );
-    return parseProposalJson(raw, { source: 'llm' });
+    return mergeModelProposals(outputs, { source: 'llm' }, 16);
   }
 
   async function proposeNewAgentsWithLlm(inventory, orgSignals, webResearch) {
@@ -549,20 +610,16 @@ Rules:
       webResearch: (webResearch || []).map((w) => ({
         agentId: w.agentId,
         query: w.query,
-        hits: (w.hits || []).slice(0, 3).map((h) => ({
-          title: h.title,
-          snippet: h.snippet,
-          url: h.url || null,
-        })),
+        hits: webHitsForPrompt(w.hits),
       })),
     };
 
-    const raw = await askAI(
+    const outputs = await askAssignedModels(
       `Invent new agents for this CEO/org (efficiency + market):\n${JSON.stringify(payload, null, 2)}`,
-      '',
-      { systemPrompt, maxTokens: 5096, effort: 'high', timeoutMs: 150000 }
+      systemPrompt,
+      { maxTokens: 5096, effort: 'high', timeoutMs: 150000 }
     );
-    return parseProposalJson(raw, { source: 'ideation' });
+    return mergeModelProposals(outputs, { source: 'ideation' }, 16);
   }
 
   function applySafeConfigPatches(cfg, proposals, autoApply) {
@@ -819,7 +876,10 @@ Output plain text (markdown ok), max ~900 words, with sections: Goal, User flows
   function formatWebResearchLabel(result) {
     if (result?.usedWeb) {
       const hits = result.webHitCount ? ` ${result.webHitCount} hits` : '';
-      const via = result.webProvider ? ` via ${result.webProvider}` : '';
+      const viaList = Array.isArray(result.webProviders) && result.webProviders.length
+        ? result.webProviders.join(', ')
+        : result.webProvider;
+      const via = viaList ? ` via ${viaList}` : '';
       return `web${hits}${via}`;
     }
     if (result?.webAttempted) return 'catalog (web research unavailable)';
@@ -1002,6 +1062,7 @@ Output plain text (markdown ok), max ~900 words, with sections: Goal, User flows
       attempted: webMeta.attempted === true,
       used: webMeta.used === true,
       provider: webMeta.provider || null,
+      providers: Array.isArray(webMeta.providers) ? webMeta.providers : webMeta.provider ? [webMeta.provider] : [],
       hitCount: webMeta.hitCount || 0,
       queryCount: webMeta.queryCount || 0,
       error: webMeta.error || null,
@@ -1016,9 +1077,11 @@ Output plain text (markdown ok), max ~900 words, with sections: Goal, User flows
       ideation: runIdeation,
       webAttempted: webMeta.attempted === true,
       webProvider: webMeta.provider || null,
+      webProviders: Array.isArray(webMeta.providers) ? webMeta.providers : webMeta.provider ? [webMeta.provider] : [],
       webHitCount: webMeta.hitCount || 0,
       webQueryCount: webMeta.queryCount || 0,
       webError: webMeta.error || null,
+      modelsUsed: currentCosModels(),
       proposals: store.proposals,
       openCount: store.proposals.filter((p) => p.status === 'open').length,
       newAgentCount: store.proposals.filter((p) => openLike(p) && p.actionType === 'new_agent').length,
