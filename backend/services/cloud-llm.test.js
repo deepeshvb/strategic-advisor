@@ -63,27 +63,57 @@ test('masked or blank Console keys keep the previously saved secret', () => {
   assert.equal(merged.anthropic, 'old-claude');
 });
 
-test('Chief of Staff uses every assigned maker that has a key', () => {
-  const prevOpenAi = process.env.OPENAI_API_KEY;
-  const prevXai = process.env.XAI_API_KEY;
-  process.env.OPENAI_API_KEY = 'openai-key';
-  process.env.XAI_API_KEY = 'xai-key';
+const LLM_ENV_KEYS = [
+  'ANTHROPIC_API_KEY',
+  'XAI_API_KEY',
+  'GROK_API_KEY',
+  'OPENAI_API_KEY',
+  'GEMINI_API_KEY',
+  'GOOGLE_API_KEY',
+  'GOOGLE_AI_API_KEY',
+];
+
+function withIsolatedLlmEnv(keys, fn) {
+  const previous = Object.fromEntries(LLM_ENV_KEYS.map((name) => [name, process.env[name]]));
+  for (const name of LLM_ENV_KEYS) delete process.env[name];
+  for (const [name, value] of Object.entries(keys)) process.env[name] = value;
   bindCloudLlmConfig(() => ({}));
   try {
+    return fn();
+  } finally {
+    for (const name of LLM_ENV_KEYS) {
+      if (previous[name] == null) delete process.env[name];
+      else process.env[name] = previous[name];
+    }
+    bindCloudLlmConfig(() => ({}));
+  }
+}
+
+test('Chief of Staff uses every maker that has a key, even if an old assignment listed only one', () => {
+  withIsolatedLlmEnv({ OPENAI_API_KEY: 'openai-key', XAI_API_KEY: 'xai-key' }, () => {
     const models = resolveChiefOfStaffModels({
+      llm: { cloudProvider: 'anthropic', cloudModel: 'claude-sonnet-5-5' },
       chiefOfStaff: {
-        modelProviders: ['openai', 'xai', 'google'],
+        modelProviders: ['anthropic'],
         models: { openai: 'gpt-6.2-sol', xai: 'grok-4.7' },
       },
     });
     assert.deepEqual(
       models.map((row) => row.provider),
-      ['openai', 'xai']
+      ['xai', 'openai']
     );
-  } finally {
-    if (prevOpenAi == null) delete process.env.OPENAI_API_KEY;
-    else process.env.OPENAI_API_KEY = prevOpenAi;
-    if (prevXai == null) delete process.env.XAI_API_KEY;
-    else process.env.XAI_API_KEY = prevXai;
-  }
+  });
+});
+
+test('Chief of Staff uses a single maker only when that is the only key saved', () => {
+  withIsolatedLlmEnv({ XAI_API_KEY: 'xai-key' }, () => {
+    const models = resolveChiefOfStaffModels({
+      llm: { cloudProvider: 'anthropic', cloudModel: 'claude-sonnet-5-5' },
+      chiefOfStaff: { models: { xai: 'grok-4.7' } },
+    });
+    assert.deepEqual(
+      models.map((row) => ({ provider: row.provider, model: row.model })),
+      [{ provider: 'xai', model: 'grok-4.7' }]
+    );
+  });
 });

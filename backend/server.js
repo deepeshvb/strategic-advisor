@@ -135,6 +135,7 @@ import {
   getCloudProviderStatus,
   getProviderApiKey,
   isProviderConfigured,
+  listConfiguredProviders,
   mergeLlmKeysOnSave,
   publicLlmKeyFields,
   resolveActiveCloudSelection,
@@ -7873,9 +7874,7 @@ app.get('/api/config', (req, res) => {
       improvementAlertWhatsApp: cfg?.chiefOfStaff?.improvementAlertWhatsApp !== false,
       improvementAlertEmail: cfg?.chiefOfStaff?.improvementAlertEmail !== false,
       ideationEnabled: cfg?.chiefOfStaff?.ideationEnabled !== false,
-      modelProviders: Array.isArray(cfg?.chiefOfStaff?.modelProviders)
-        ? cfg.chiefOfStaff.modelProviders.filter((id) => CLOUD_PROVIDERS[id])
-        : Object.keys(CLOUD_PROVIDERS),
+      modelProviders: Object.keys(CLOUD_PROVIDERS),
       models: {
         anthropic: cfg?.chiefOfStaff?.models?.anthropic || CLOUD_PROVIDERS.anthropic.defaultModel,
         xai: cfg?.chiefOfStaff?.models?.xai || CLOUD_PROVIDERS.xai.defaultModel,
@@ -7941,9 +7940,7 @@ app.get('/api/chief-of-staff/status', (req, res) => {
         improvementAlertWhatsApp: cosCfg.improvementAlertWhatsApp !== false,
         improvementAlertEmail: cosCfg.improvementAlertEmail !== false,
         ideationEnabled: cosCfg.ideationEnabled !== false,
-        modelProviders: Array.isArray(cosCfg.modelProviders)
-          ? cosCfg.modelProviders.filter((id) => CLOUD_PROVIDERS[id])
-          : Object.keys(CLOUD_PROVIDERS),
+        modelProviders: Object.keys(CLOUD_PROVIDERS),
         modelsUsed: resolveChiefOfStaffModels(loadConfig() || {}),
       },
     });
@@ -8132,14 +8129,7 @@ app.post('/api/config', express.json(), (req, res) => {
       incoming.llm = { ...(cfg.llm || {}) };
     }
     if (incoming.chiefOfStaff && typeof incoming.chiefOfStaff === 'object') {
-      const assigned = Array.isArray(incoming.chiefOfStaff.modelProviders)
-        ? incoming.chiefOfStaff.modelProviders
-            .map((id) => String(id || '').trim().toLowerCase())
-            .filter((id) => CLOUD_PROVIDERS[id])
-        : cfg?.chiefOfStaff?.modelProviders;
-      incoming.chiefOfStaff.modelProviders = Array.isArray(assigned) && assigned.length
-        ? [...new Set(assigned)]
-        : Object.keys(CLOUD_PROVIDERS);
+      incoming.chiefOfStaff.modelProviders = Object.keys(CLOUD_PROVIDERS);
       const prevModels = cfg?.chiefOfStaff?.models || {};
       const nextModels = incoming.chiefOfStaff.models && typeof incoming.chiefOfStaff.models === 'object'
         ? incoming.chiefOfStaff.models
@@ -8150,7 +8140,8 @@ app.post('/api/config', express.json(), (req, res) => {
         openai: String(nextModels.openai || prevModels.openai || CLOUD_PROVIDERS.openai.defaultModel),
         google: String(nextModels.google || prevModels.google || CLOUD_PROVIDERS.google.defaultModel),
       };
-      incoming.chiefOfStaff.researchAllProviders = incoming.chiefOfStaff.researchAllProviders !== false;
+      incoming.chiefOfStaff.researchAllProviders =
+        listConfiguredProviders().length > 1 || incoming.chiefOfStaff.researchAllProviders !== false;
     }
     // Henry/calendar Reminder: voice stays hard-blocked — never re-enable via Config save.
     if (incoming.travelAgent && typeof incoming.travelAgent === 'object') {
