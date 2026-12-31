@@ -1804,6 +1804,11 @@ export const ConfigDashboard: React.FC = () => {
     loadConfig();
   }, []);
 
+  useEffect(() => {
+    const active = document.querySelector('.console-tab-active');
+    active?.scrollIntoView({ inline: 'center', block: 'nearest', behavior: 'smooth' });
+  }, [activeTab]);
+
   // Handle return from Gmail OAuth: show message and refresh config
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
@@ -2403,25 +2408,25 @@ export const ConfigDashboard: React.FC = () => {
   }
 
   return (
-    <div className="min-h-screen bg-gradient-to-b from-gray-950 via-gray-900 to-gray-950 text-white relative">
+    <div className="min-h-screen w-full max-w-full overflow-x-hidden bg-gradient-to-b from-gray-950 via-gray-900 to-gray-950 text-white relative">
       <LobsterBackground />
       <AgentTabBackground activeTab={activeTab} />
       {/* Header */}
       <header className="sticky top-0 z-40 border-b border-white/[0.06] bg-gray-950/80 backdrop-blur-xl relative">
-        <div className="max-w-7xl mx-auto flex items-center justify-between px-4 py-4 sm:px-6">
-          <div className="flex items-center gap-4">
-            <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-lobster-500/15 border border-lobster-500/30 shadow-glow">
+        <div className="mx-auto flex w-full max-w-7xl min-w-0 flex-col gap-3 px-4 py-3 sm:flex-row sm:items-center sm:justify-between sm:px-6 sm:py-4">
+          <div className="flex min-w-0 items-center gap-3 sm:gap-4">
+            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-lobster-500/15 border border-lobster-500/30 shadow-glow sm:h-11 sm:w-11">
               <LayoutDashboard className="text-lobster-400" size={24} strokeWidth={1.8} />
             </div>
-            <div>
-              <h1 className="text-xl font-semibold tracking-tight text-white font-display">Lobster Console</h1>
-              <p className="text-gray-500 text-sm">General setup & agents</p>
+            <div className="min-w-0">
+              <h1 className="truncate text-lg font-semibold tracking-tight text-white font-display sm:text-xl">Lobster Console</h1>
+              <p className="truncate text-gray-500 text-sm">General setup & agents</p>
             </div>
           </div>
           <button
             onClick={saveConfig}
             disabled={saving}
-            className="btn-primary px-5 py-2.5"
+            className="btn-primary w-full justify-center px-5 py-2.5 sm:w-auto"
           >
             <Save size={18} strokeWidth={2} />
             {saving ? 'Saving...' : 'Save global config'}
@@ -2446,10 +2451,10 @@ export const ConfigDashboard: React.FC = () => {
         </div>
       )}
 
-      <div className="max-w-7xl mx-auto px-4 py-6 sm:px-6 relative z-10">
+      <div className="relative z-10 mx-auto w-full max-w-7xl min-w-0 px-3 py-4 sm:px-6 sm:py-6">
         {/* Tabs: General | Chanakya | Henry | (more agents later) */}
-        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 mb-8">
-          <div className="flex gap-1.5 overflow-x-auto rounded-xl bg-white/[0.03] p-1.5 border border-white/[0.06] flex-1 min-w-0">
+        <div className="mb-6 sm:mb-8">
+          <div className="console-tabbar">
             {[
               { id: 'general', label: 'General', icon: Settings, desc: 'Contact, companies, users' },
               { id: 'chief-of-staff', label: 'Chief of Staff', icon: Shield, desc: 'Health, upgrades, and invents new / marketable agents' },
@@ -2462,11 +2467,11 @@ export const ConfigDashboard: React.FC = () => {
               <button
                 key={tab.id}
                 onClick={() => setActiveTab(tab.id)}
-                className={`console-tab flex-1 min-w-0 justify-center ${
+                className={`console-tab ${
                   activeTab === tab.id ? 'console-tab-active' : 'console-tab-inactive'
                 }`}
               >
-                <tab.icon size={20} strokeWidth={1.8} />
+                <tab.icon size={18} strokeWidth={1.8} />
                 <span>{tab.label}</span>
               </button>
             ))}
@@ -2547,7 +2552,7 @@ export const ConfigDashboard: React.FC = () => {
             </section>
 
             <section className="config-card">
-              <div className="flex items-center justify-between mb-4">
+              <div className="mb-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
                 <h2 className="config-heading">
                   <Building2 className="config-heading-icon" />
                   Companies & Monitoring Channels
@@ -2702,7 +2707,7 @@ export const ConfigDashboard: React.FC = () => {
                     <div className="space-y-2">
                       <h4 className="text-sm font-semibold text-gray-300 mb-3">Channels</h4>
                       {company.channels.map((channel) => (
-                        <div key={channel.id} className="bg-gray-800/60 rounded-lg p-3 flex items-center justify-between">
+                        <div key={channel.id} className="bg-gray-800/60 rounded-lg p-3 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
                           <div className="flex items-center gap-3">
                             <input
                               type="checkbox"
@@ -2775,7 +2780,7 @@ export const ConfigDashboard: React.FC = () => {
               </div>
               <div className="space-y-3">
                 {authorizedNumbers.map((number) => (
-                  <div key={number.id} className="bg-gray-700/50 rounded-xl p-4 flex items-center justify-between border border-gray-600/50">
+                  <div key={number.id} className="bg-gray-700/50 rounded-xl p-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between border border-gray-600/50">
                     <div className="flex items-center gap-4">
                       <div className={`w-3 h-3 rounded-full ${number.active ? 'bg-lobster-500' : 'bg-gray-500'}`} />
                       <div>
@@ -2809,7 +2814,7 @@ export const ConfigDashboard: React.FC = () => {
               <button
                 onClick={saveConfig}
                 disabled={saving}
-                className="btn-primary px-4 py-2.5"
+                className="btn-primary w-full justify-center px-4 py-2.5 sm:w-auto"
               >
                 <Save size={18} strokeWidth={2} />
                 {saving ? 'Saving...' : 'Save Chanakya changes'}
@@ -3927,7 +3932,7 @@ export const ConfigDashboard: React.FC = () => {
               <button
                 onClick={saveConfig}
                 disabled={saving}
-                className="btn-primary px-4 py-2.5"
+                className="btn-primary w-full justify-center px-4 py-2.5 sm:w-auto"
               >
                 <Save size={18} strokeWidth={2} />
                 {saving ? 'Saving...' : 'Save Henry changes'}
@@ -4860,8 +4865,8 @@ export const ConfigDashboard: React.FC = () => {
               )}
             </section>
 
-            <div className="flex justify-end">
-              <button type="button" onClick={saveConfig} disabled={saving} className="btn-primary flex items-center gap-2">
+            <div className="flex justify-stretch sm:justify-end">
+              <button type="button" onClick={saveConfig} disabled={saving} className="btn-primary flex w-full items-center justify-center gap-2 sm:w-auto">
                 <Save size={16} />
                 {saving ? 'Saving…' : 'Save Chief of Staff settings'}
               </button>
