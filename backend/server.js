@@ -1,5 +1,5 @@
 /** Version marker - bump to verify new code is deployed */
-const BACKEND_VERSION = '2026-12-31-cos-email-digests';
+const BACKEND_VERSION = '2026-12-31-cos-web-research';
 
 /** Effective cloud briefing Graph caps (safe to expose on /health — not secrets). */
 function getCloudBriefingCaps() {
@@ -2621,6 +2621,7 @@ const chiefOfStaffImprove = createChiefOfStaffImprove({
   sendEmailReply,
   sendWhatsApp,
   twilioReady: () => !!twilioClient,
+  getCloudModel: (preferred) => resolveCloudModel(preferred),
 });
 
 async function runChiefOfStaffCycle() {
@@ -2692,7 +2693,7 @@ async function runChiefOfStaffImproveCycle(opts = {}) {
     fleetImprove: opts.fleetImprove,
   });
   console.log(
-    `👔 CoS improve: open=${result?.openCount ?? 0} new=${result?.newAgentCount ?? 0} market=${result?.marketAgentCount ?? 0} applied=${result?.applied?.length || 0} web=${result?.usedWeb ? 'yes' : 'no'}`
+    `👔 CoS improve: open=${result?.openCount ?? 0} new=${result?.newAgentCount ?? 0} market=${result?.marketAgentCount ?? 0} applied=${result?.applied?.length || 0} web=${result?.usedWeb ? `yes/${result.webHitCount || 0}` : 'no'}`
   );
   return result;
 }
@@ -5665,6 +5666,7 @@ app.get('/health', (req, res) => {
             lastIdeationAt: store.lastIdeationAt || null,
             lastDigestAt: store.lastDigestAt || null,
             lastEmailDigestAt: store.lastEmailDigestAt || null,
+            lastWebResearch: store.lastWebResearch || null,
             openCount: open.length,
             newAgentCount: open.filter((p) => p.actionType === 'new_agent').length,
             marketAgentCount: open.filter((p) => p.actionType === 'market_agent').length,
@@ -7721,6 +7723,7 @@ app.get('/api/chief-of-staff/status', (req, res) => {
         lastIdeationAt: improveStore.lastIdeationAt || null,
         lastDigestAt: improveStore.lastDigestAt || null,
         lastEmailDigestAt: improveStore.lastEmailDigestAt || null,
+        lastWebResearch: improveStore.lastWebResearch || null,
         openCount: openProposals.length,
         newAgentCount: openProposals.filter((p) => p.actionType === 'new_agent').length,
         marketAgentCount: openProposals.filter((p) => p.actionType === 'market_agent').length,
@@ -7784,6 +7787,11 @@ app.post('/api/chief-of-staff/improve', express.json(), async (req, res) => {
         usedWeb: result.usedWeb,
         usedOrg: result.usedOrg,
         ideation: result.ideation,
+        webAttempted: result.webAttempted,
+        webProvider: result.webProvider,
+        webHitCount: result.webHitCount,
+        webQueryCount: result.webQueryCount,
+        webError: result.webError,
         openCount: result.openCount,
         newAgentCount: result.newAgentCount,
         marketAgentCount: result.marketAgentCount,
