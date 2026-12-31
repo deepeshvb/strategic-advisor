@@ -93,10 +93,17 @@ interface Config {
     cloudProvider?: string;
     cloudModel: string;
     localModel: string;
+    keys?: Record<string, string>;
+    keysConfigured?: Record<string, boolean>;
+    keysFromEnv?: Record<string, boolean>;
+    keysFromConfig?: Record<string, boolean>;
+    clearKeys?: Record<string, boolean>;
     providers?: Record<string, {
       id: string;
       label: string;
       configured: boolean;
+      fromConfig?: boolean;
+      fromEnv?: boolean;
       defaultModel: string;
       models: Array<{ id: string; label: string }>;
       keyNames: string[];
@@ -155,6 +162,9 @@ interface Config {
     improvementAlertWhatsApp?: boolean;
     improvementAlertEmail?: boolean;
     ideationEnabled?: boolean;
+    modelProviders?: string[];
+    models?: Record<string, string>;
+    researchAllProviders?: boolean;
   };
   notion?: {
     enabled?: boolean;
@@ -1742,6 +1752,7 @@ export const ConfigDashboard: React.FC = () => {
         attempted?: boolean;
         used?: boolean;
         provider?: string | null;
+        providers?: string[];
         hitCount?: number;
         queryCount?: number;
         error?: string | null;
@@ -1786,6 +1797,8 @@ export const ConfigDashboard: React.FC = () => {
     usedWeb?: boolean;
     webAttempted?: boolean;
     webProvider?: string | null;
+    webProviders?: string[];
+    modelsUsed?: Array<{ provider: string; model: string; label: string }>;
     webHitCount?: number;
     webError?: string | null;
     ideation?: boolean;
@@ -1925,7 +1938,7 @@ export const ConfigDashboard: React.FC = () => {
       briefings: { morningTime: '08:00', eveningTime: '18:00', voiceMorning: false, voiceEvening: false, emailMorning: true, emailEvening: true, frequency: 'weekdays', meetingPrepEnabled: true, meetingPrepTimezone: 'Eastern Standard Time', suppressOutlookReminders: false, purgeThinSelfReminderEmails: true, meetingPrepWhatsAppEnabled: false, meetingTwilioAlertsEnabled: false, meetingTranscriptionEnabled: false, meetingTranscriptionHoursLookback: 4, meetingMinutesAcceptedOnly: true, meetingMinutesWhatsApp: true, weeklyReviewEnabled: false, weeklyReviewDay: 5, weeklyReviewTime: '18:00', weekAheadEnabled: true, weekAheadTime: '07:00' },
       notion: { enabled: false, apiKey: '', parentPageId: '', parentDatabaseId: '' },
       twilio: { phoneNumber: '', whatsappEnabled: false },
-      llm: { strategy: 'cloud', cloudProvider: 'anthropic', cloudModel: 'claude-sonnet-5-5', localModel: 'llama3.1:8b' },
+      llm: { strategy: 'cloud', cloudProvider: 'anthropic', cloudModel: 'claude-sonnet-5-5', localModel: 'llama3.1:8b', keys: { anthropic: '', xai: '', openai: '', google: '', brave: '' } },
       travelAgent: {
         enabled: false,
         currency: 'USD',
@@ -1962,6 +1975,9 @@ export const ConfigDashboard: React.FC = () => {
         improvementAlertWhatsApp: true,
         improvementAlertEmail: true,
         ideationEnabled: true,
+        modelProviders: ['anthropic', 'xai', 'openai', 'google'],
+        models: { anthropic: 'claude-sonnet-5-5', xai: 'grok-4.7', openai: 'gpt-6.2-sol', google: 'gemini-4-neon' },
+        researchAllProviders: true,
       },
     };
     const defaultNumbers: AuthorizedNumber[] = [];
@@ -2085,6 +2101,12 @@ export const ConfigDashboard: React.FC = () => {
       const result = await response.json();
       if (response.ok) {
         setMessage({ type: 'success', text: result.message || 'Configuration saved.' });
+        try {
+          const refreshed = await fetch('/api/config');
+          if (refreshed.ok) setConfig(await refreshed.json());
+        } catch {
+          /* keep local values if reload fails */
+        }
       } else {
         setMessage({ type: 'error', text: result.error || 'Failed to save configuration' });
       }
@@ -3833,8 +3855,8 @@ export const ConfigDashboard: React.FC = () => {
                       </select>
                       <p className="text-xs text-gray-500 mt-1">
                         {(config.llm.providers?.[config.llm.cloudProvider || 'anthropic']?.configured)
-                          ? `${config.llm.providers?.[config.llm.cloudProvider || 'anthropic']?.label} key is configured on the backend.`
-                          : `Add ${(config.llm.providers?.[config.llm.cloudProvider || 'anthropic']?.keyNames || ['the provider API key']).join(' or ')} on the backend, then save.`}
+                          ? `${config.llm.providers?.[config.llm.cloudProvider || 'anthropic']?.label} key is configured.`
+                          : `Paste the ${(config.llm.providers?.[config.llm.cloudProvider || 'anthropic']?.label || 'provider')} API key below, then save.`}
                       </p>
                     </div>
                   </>
@@ -3873,6 +3895,74 @@ export const ConfigDashboard: React.FC = () => {
                     </div>
                   </div>
                 )}
+                <div className="space-y-3 pt-2">
+                  <p className="text-sm text-gray-300">Model maker API keys</p>
+                  <p className="text-xs text-gray-500">
+                    Paste keys here. They are stored on the backend and never shown again. A Console key overrides the matching Render env var. Leave a field blank to keep the current key.
+                  </p>
+                  {[
+                    { id: 'anthropic', label: 'Anthropic Claude', hint: 'sk-ant-…' },
+                    { id: 'xai', label: 'xAI Grok', hint: 'xai-…' },
+                    { id: 'openai', label: 'OpenAI', hint: 'sk-…' },
+                    { id: 'google', label: 'Google Gemini', hint: 'Gemini API key' },
+                    { id: 'brave', label: 'Brave Search (optional)', hint: 'BSA…' },
+                  ].map((row) => {
+                    const configured = !!config.llm.keysConfigured?.[row.id];
+                    const fromEnv = !!config.llm.keysFromEnv?.[row.id];
+                    const fromConfig = !!config.llm.keysFromConfig?.[row.id];
+                    return (
+                      <div key={row.id}>
+                        <label className="config-label">{row.label}</label>
+                        <div className="flex flex-col gap-2 sm:flex-row">
+                          <input
+                            type="password"
+                            autoComplete="off"
+                            placeholder={configured ? '•••••••• (saved — paste to replace)' : row.hint}
+                            value={config.llm.keys?.[row.id] && config.llm.keys[row.id] !== '••••••••' ? config.llm.keys[row.id] : ''}
+                            onChange={(e) =>
+                              setConfig({
+                                ...config,
+                                llm: {
+                                  ...config.llm,
+                                  keys: { ...(config.llm.keys || {}), [row.id]: e.target.value },
+                                  clearKeys: { ...(config.llm.clearKeys || {}), [row.id]: false },
+                                },
+                              })
+                            }
+                            className="config-input flex-1"
+                          />
+                          {fromConfig && (
+                            <button
+                              type="button"
+                              className="btn-secondary"
+                              onClick={() =>
+                                setConfig({
+                                  ...config,
+                                  llm: {
+                                    ...config.llm,
+                                    keys: { ...(config.llm.keys || {}), [row.id]: '' },
+                                    clearKeys: { ...(config.llm.clearKeys || {}), [row.id]: true },
+                                  },
+                                })
+                              }
+                            >
+                              Clear Console key
+                            </button>
+                          )}
+                        </div>
+                        <p className="text-xs text-gray-500 mt-1">
+                          {fromConfig
+                            ? 'Saved in Console.'
+                            : fromEnv
+                              ? 'Configured on the backend env. Paste a key here to override it.'
+                              : configured
+                                ? 'Configured.'
+                                : 'Not configured yet.'}
+                        </p>
+                      </div>
+                    );
+                  })}
+                </div>
               </div>
             </section>
           </div>
@@ -4477,6 +4567,74 @@ export const ConfigDashboard: React.FC = () => {
               <p className="text-sm text-gray-400 mb-4">
                 Separate from the ~30‑minute health check. This job runs on the improve interval (default every 24 hours; allowed range 6–168), invents fleet upgrades plus new/marketable agents, and digests recommendations to WhatsApp and email when ideas exist (at most about once every 20 hours per channel). Open proposals also show here after <strong>Run invent / improve</strong>. Safe config gaps can auto-apply; new agents stay as recommendations (no blind auto-coding). WhatsApp: <code className="text-gray-300">cos invent</code> forces a pass now.
               </p>
+              <div className="space-y-4 mb-6">
+                <p className="text-sm text-gray-300">Chief of Staff model makers</p>
+                <p className="text-xs text-gray-500">
+                  Assign one or more makers for recommendations. Before it recommends, Chief of Staff searches with every configured maker’s search agent, plus Brave if that key is saved.
+                </p>
+                {(['anthropic', 'xai', 'openai', 'google'] as const).map((id) => {
+                  const spec = config.llm.providers?.[id];
+                  const assigned = (config.chiefOfStaff?.modelProviders || ['anthropic', 'xai', 'openai', 'google']).includes(id);
+                  const models = spec?.models || [];
+                  return (
+                    <div key={id} className="rounded-lg border border-white/10 bg-black/20 px-3 py-3 space-y-2">
+                      <label className="flex items-center gap-3 text-sm">
+                        <input
+                          type="checkbox"
+                          checked={assigned}
+                          onChange={(e) => {
+                            const current = config.chiefOfStaff?.modelProviders || ['anthropic', 'xai', 'openai', 'google'];
+                            const next = e.target.checked
+                              ? [...new Set([...current, id])]
+                              : current.filter((item) => item !== id);
+                            setConfig({
+                              ...config,
+                              chiefOfStaff: { ...(config.chiefOfStaff || {}), modelProviders: next } as Config['chiefOfStaff'],
+                            });
+                          }}
+                          className="rounded border-gray-600"
+                        />
+                        <span>{spec?.label || id}</span>
+                        <span className="text-xs text-gray-500">({spec?.configured ? 'key ready' : 'needs API key'})</span>
+                      </label>
+                      {assigned && (
+                        <select
+                          className="config-input"
+                          value={config.chiefOfStaff?.models?.[id] || spec?.defaultModel || ''}
+                          onChange={(e) =>
+                            setConfig({
+                              ...config,
+                              chiefOfStaff: {
+                                ...(config.chiefOfStaff || {}),
+                                models: { ...(config.chiefOfStaff?.models || {}), [id]: e.target.value },
+                              },
+                            })
+                          }
+                        >
+                          {(models.length ? models : [{ id: config.chiefOfStaff?.models?.[id] || spec?.defaultModel || id, label: config.chiefOfStaff?.models?.[id] || spec?.defaultModel || id }]).map((model) => (
+                            <option key={model.id} value={model.id}>{model.label}</option>
+                          ))}
+                        </select>
+                      )}
+                    </div>
+                  );
+                })}
+                <div className="flex items-center gap-3">
+                  <input
+                    type="checkbox"
+                    id="cosResearchAll"
+                    checked={config.chiefOfStaff?.researchAllProviders !== false}
+                    onChange={(e) =>
+                      setConfig({
+                        ...config,
+                        chiefOfStaff: { ...(config.chiefOfStaff || {}), researchAllProviders: e.target.checked } as Config['chiefOfStaff'],
+                      })
+                    }
+                    className="rounded border-gray-600"
+                  />
+                  <label htmlFor="cosResearchAll" className="text-sm">Research with every configured model maker and search agent before recommending</label>
+                </div>
+              </div>
               <div className="space-y-4">
                 <div className="flex items-center gap-3">
                   <input
@@ -4541,7 +4699,7 @@ export const ConfigDashboard: React.FC = () => {
                       }
                       className="rounded border-gray-600"
                     />
-                    <label htmlFor="cosImproveWeb" className="text-sm">Web research (Brave or cloud provider search)</label>
+                    <label htmlFor="cosImproveWeb" className="text-sm">Web research (all configured makers + Brave)</label>
                   </div>
                 </div>
                 <div className="grid md:grid-cols-3 gap-4">
@@ -4629,7 +4787,13 @@ export const ConfigDashboard: React.FC = () => {
                   {cosStatus.improvements.marketAgentCount ? ` · ${cosStatus.improvements.marketAgentCount} market` : ''}
                   {cosStatus.improvements.lastWebResearch
                     ? cosStatus.improvements.lastWebResearch.used
-                      ? ` · web ${cosStatus.improvements.lastWebResearch.hitCount || 0} hits${cosStatus.improvements.lastWebResearch.provider ? ` via ${cosStatus.improvements.lastWebResearch.provider}` : ''}`
+                      ? ` · web ${cosStatus.improvements.lastWebResearch.hitCount || 0} hits${
+                          (cosStatus.improvements.lastWebResearch.providers && cosStatus.improvements.lastWebResearch.providers.length
+                            ? ` via ${cosStatus.improvements.lastWebResearch.providers.join(', ')}`
+                            : cosStatus.improvements.lastWebResearch.provider
+                              ? ` via ${cosStatus.improvements.lastWebResearch.provider}`
+                              : '')
+                        }`
                       : cosStatus.improvements.lastWebResearch.attempted
                         ? ' · web unavailable'
                         : ' · web off'
@@ -4799,7 +4963,13 @@ export const ConfigDashboard: React.FC = () => {
                     Recommendations
                     {cosImproveResult?.usedWeb != null
                       ? cosImproveResult.usedWeb
-                        ? ` · web ${cosImproveResult.webHitCount || 0} hits${cosImproveResult.webProvider ? ` via ${cosImproveResult.webProvider}` : ''}`
+                        ? ` · web ${cosImproveResult.webHitCount || 0} hits${
+                            cosImproveResult.webProviders?.length
+                              ? ` via ${cosImproveResult.webProviders.join(', ')}`
+                              : cosImproveResult.webProvider
+                                ? ` via ${cosImproveResult.webProvider}`
+                                : ''
+                          }`
                         : cosImproveResult.webAttempted
                           ? ' · web unavailable'
                           : ' · web off'

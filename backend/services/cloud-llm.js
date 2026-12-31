@@ -1,8 +1,27 @@
 /**
  * Multi-provider cloud LLM routing for Lobster Console.
- * Keys stay on the backend: ANTHROPIC_API_KEY, XAI_API_KEY/GROK_API_KEY,
- * OPENAI_API_KEY, GEMINI_API_KEY/GOOGLE_API_KEY.
+ * Keys may be saved from Console into backend config, or set as env:
+ * ANTHROPIC_API_KEY, XAI_API_KEY/GROK_API_KEY, OPENAI_API_KEY,
+ * GEMINI_API_KEY/GOOGLE_API_KEY, BRAVE_SEARCH_API_KEY.
+ * Console-saved keys win over env. API responses never return raw keys.
  */
+
+export const LLM_SECRET_IDS = ['anthropic', 'xai', 'openai', 'google', 'brave'];
+const MASKED_SECRET = '••••••••';
+
+let configLoader = () => ({});
+
+export function bindCloudLlmConfig(loader) {
+  configLoader = typeof loader === 'function' ? loader : () => ({});
+}
+
+function currentConfig() {
+  try {
+    return configLoader() || {};
+  } catch {
+    return {};
+  }
+}
 
 export const CLOUD_PROVIDERS = {
   anthropic: {
@@ -80,9 +99,94 @@ export function inferProviderFromModel(model) {
   return null;
 }
 
+function configSecret(id) {
+  return String(currentConfig()?.llm?.keys?.[id] || '').trim();
+}
+
 export function getProviderApiKey(provider) {
+  const fromCfg = configSecret(provider);
+  if (fromCfg) return fromCfg;
   const spec = CLOUD_PROVIDERS[provider];
   return spec ? envKey(spec.keyNames) : '';
+}
+
+export function getBraveApiKey() {
+  const fromCfg = configSecret('brave');
+  if (fromCfg) return fromCfg;
+  return String(process.env.BRAVE_SEARCH_API_KEY || '').trim();
+}
+
+export function getLlmSecretStatus() {
+  const status = {};
+  for (const [id, spec] of Object.entries(CLOUD_PROVIDERS)) {
+    const fromConfig = Boolean(configSecret(id));
+    const fromEnv = Boolean(envKey(spec.keyNames));
+    status[id] = { configured: fromConfig || fromEnv, fromConfig, fromEnv };
+  }
+  const braveFromConfig = Boolean(configSecret('brave'));
+  const braveFromEnv = Boolean(String(process.env.BRAVE_SEARCH_API_KEY || '').trim());
+  status.brave = {
+    configured: braveFromConfig || braveFromEnv,
+    fromConfig: braveFromConfig,
+    fromEnv: braveFromEnv,
+  };
+  return status;
+}
+
+export function mergeLlmKeysOnSave(incomingLlm = {}, prevLlm = {}) {
+  const prevKeys = prevLlm?.keys && typeof prevLlm.keys === 'object' ? prevLlm.keys : {};
+  const incomingKeys = incomingLlm?.keys && typeof incomingLlm.keys === 'object' ? incomingLlm.keys : {};
+  const clear = incomingLlm?.clearKeys && typeof incomingLlm.clearKeys === 'object' ? incomingLlm.clearKeys : {};
+  const next = {};
+  for (const id of LLM_SECRET_IDS) {
+    if (clear[id] === true) {
+      next[id] = '';
+      continue;
+    }
+    const typed = String(incomingKeys[id] || '').trim();
+    if (!typed || typed === MASKED_SECRET) next[id] = String(prevKeys[id] || '').trim();
+    else next[id] = typed;
+  }
+  return next;
+}
+
+export function publicLlmKeyFields() {
+  const status = getLlmSecretStatus();
+  const keys = {};
+  const keysConfigured = {};
+  const keysFromEnv = {};
+  const keysFromConfig = {};
+  for (const id of LLM_SECRET_IDS) {
+    keys[id] = '';
+    keysConfigured[id] = !!status[id]?.configured;
+    keysFromConfig[id] = !!status[id]?.fromConfig;
+    keysFromEnv[id] = !!status[id]?.fromEnv && !status[id]?.fromConfig;
+  }
+  return { keys, keysConfigured, keysFromEnv, keysFromConfig };
+}
+
+export function resolveChiefOfStaffModels(cfg = {}) {
+  const assignedRaw = Array.isArray(cfg?.chiefOfStaff?.modelProviders)
+    ? cfg.chiefOfStaff.modelProviders
+    : Object.keys(CLOUD_PROVIDERS);
+  const assigned = [...new Set(assignedRaw.map((id) => String(id || '').trim().toLowerCase()).filter((id) => CLOUD_PROVIDERS[id]))];
+  const models = cfg?.chiefOfStaff?.models && typeof cfg.chiefOfStaff.models === 'object' ? cfg.chiefOfStaff.models : {};
+  const ready = [];
+  for (const id of assigned) {
+    if (!isProviderConfigured(id)) continue;
+    const spec = CLOUD_PROVIDERS[id];
+    let model = String(models[id] || '').trim() || spec.defaultModel;
+    if (id === 'anthropic' && RETIRED_CLAUDE_MODELS.has(model)) model = spec.defaultModel;
+    const inferred = inferProviderFromModel(model);
+    if (inferred && inferred !== id) model = spec.defaultModel;
+    ready.push({ provider: id, model, label: spec.label });
+  }
+  if (ready.length) return ready;
+  const active = resolveActiveCloudSelection(cfg);
+  if (isProviderConfigured(active.provider)) {
+    return [{ provider: active.provider, model: active.model, label: active.label }];
+  }
+  return [];
 }
 
 export function isProviderConfigured(provider) {
@@ -100,10 +204,13 @@ export function cloudLlmReady() {
 export function getCloudProviderStatus() {
   const providers = {};
   for (const [id, spec] of Object.entries(CLOUD_PROVIDERS)) {
+    const secrets = getLlmSecretStatus()[id] || {};
     providers[id] = {
       id,
       label: spec.label,
       configured: isProviderConfigured(id),
+      fromConfig: !!secrets.fromConfig,
+      fromEnv: !!secrets.fromEnv,
       defaultModel: spec.defaultModel,
       models: spec.models,
       keyNames: spec.keyNames,
@@ -263,7 +370,7 @@ export async function askCloudProvider({
   const userContent = context ? `Context:\n${context}\n\n---\n\nCEO Question: ${query}` : query;
   if (provider === 'anthropic') {
     if (typeof askClaude !== 'function') throw new Error('Claude AI not configured');
-    return askClaude(query, context, 0, systemPrompt, { maxTokens, timeoutMs });
+    return askClaude(query, context, 0, systemPrompt, { maxTokens, timeoutMs, model });
   }
   const apiKey = getProviderApiKey(provider);
   if (!apiKey) {
