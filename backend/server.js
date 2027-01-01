@@ -1,5 +1,5 @@
 /** Version marker - bump to verify new code is deployed */
-const BACKEND_VERSION = '2026-12-31-cos-multi-model-keys';
+const BACKEND_VERSION = '2026-12-31-briefing-coverage-wording';
 
 /** Effective cloud briefing Graph caps (safe to expose on /health — not secrets). */
 function getCloudBriefingCaps() {
@@ -142,6 +142,14 @@ import {
   resolveChiefOfStaffModels,
   resolveCloudSelection,
 } from './services/cloud-llm.js';
+import {
+  assessBriefingCoverage,
+  buildFetchCoverage,
+  companyIsEnabled,
+  coveragePromptBlock,
+  prependCoverageHtml,
+  prependCoverageText,
+} from './services/briefing-coverage.js';
 // Cloud: mount a persistent disk at DATA_DIR (default /data). Local: backend/.
 const DATA_DIR = process.env.DATA_DIR
   ? path.resolve(process.env.DATA_DIR)
@@ -888,7 +896,8 @@ notCopiedInScan=${notCopiedHighlights.length} (new=${notCopiedNew.length}, still
 teamsInScan=${teamsMsgs.length}. calendarInScan=${calendarEvents.length}${calendarUsersScanned ? ` (from ~${calendarUsersScanned} employee calendars)` : ''}.
 lastBriefingAt=${lastBriefingAt || 'none'}.
 DELTA RULE: (1) Lead with status=new. (2) Then include status=stillOpen — previously briefed concerns that are STILL present / unaddressed. (3) Skip status=repeat noise. Full company is still scanned; this only shapes what you write.
-IMPORTANT: mailboxesScanned is the real coverage. If employeeDigests has fewer rows, that is prompt packing — still use notCopiedHighlights (drawn from the FULL scan).`;
+IMPORTANT: mailboxesScanned is the real coverage. If employeeDigests has fewer rows, that is prompt packing — still use notCopiedHighlights (drawn from the FULL scan).
+Do NOT repeat mailbox totals, email totals, or a Scope line in the briefing. Coverage is added separately.`;
 
   let remaining = Math.max(12000, ctxLimit - rosterLine.length - 600);
 
@@ -1156,14 +1165,16 @@ async function generateLiveBriefingHtml(mode, opts = {}) {
       const totalTeams = packed.totalTeams;
       console.log(`Live briefing: source=${dataSource} for ${channelData.companies.length} company/companies (${contextStr.length} chars) — ${uniqueMailboxes.length} mailboxes, ${totalMessages} emails, ${totalTeams} Teams messages, ${packed.packedEmployeeMailboxes} employee mailboxes in prompt, ${packed.notCopiedTotal} not-copied (${packed.notCopiedNew || 0} new, ${packed.notCopiedStillOpen || 0} still-open)`);
       if (String(dataSource).startsWith('snapshot')) {
-        contextStr = `[DATA SOURCE: last-good full briefing snapshot (${dataSource}). Prefer stating approximate freshness if asked; still treat mailboxesScanned as real coverage.]\n\n` + contextStr;
+        contextStr = `[DATA SOURCE: last-good full briefing snapshot (${dataSource}). Prefer stating approximate freshness if asked.]\n\n` + contextStr;
       }
       if (totalMessages === 0 && totalTeams === 0) {
         contextStr = `[The following JSON is the live fetch result. It has ZERO emails and ZERO Teams messages. Tell the CEO: "Live data was fetched from your configured channels but no emails or Teams messages were returned. This may be due to permissions, date range, or the mailboxes being empty. Check Azure app permissions (Mail.Read, etc.) and admin consent."]\n\n` + contextStr;
       }
-      if (uniqueMailboxes.length < BRIEFING_MIN_MAILBOXES) {
-        contextStr = `[COVERAGE WARNING: only ${uniqueMailboxes.length} unique mailboxes in this dataset (target ≥ ${BRIEFING_MIN_MAILBOXES}). Tell the CEO company-wide visibility is degraded this run; do NOT invent missing mailboxes or threads. Lead with what is present and the coverage gap.]\n\n` + contextStr;
-      }
+      const liveCoverage = assessBriefingCoverage(channelData, {
+        companiesConfig: loadCompaniesConfig({ silent: true }),
+        minMailboxes: BRIEFING_MIN_MAILBOXES,
+      });
+      contextStr = `${coveragePromptBlock(liveCoverage)}\n\n` + contextStr;
     } else {
       generateLiveBriefingHtml._lastPackMeta = null;
       const reason = channelData?._fetchTimeout ? 'fetch timed out' : channelData?._error || channelData?._note || 'no channels configured / no full snapshot';
@@ -1180,7 +1191,8 @@ JSON fields:
 - employeeDigests[] / ceoMailboxes[] / teams[] / calendar[] = supporting detail
 Always include a short **Sentiment pulse** grounded in wording in the data (tone across teams/threads: calm / tense / urgent / mixed) with 1–3 evidence bullets.
 Do NOT rewrite the entire previous brief. Skip status=repeat noise.
-State scope as mailboxesScanned. Messages include BOTH read and unread.
+Do NOT report mailbox totals, email totals, Teams totals, or a Scope line. Coverage is added separately.
+Messages include BOTH read and unread.
 If notCopiedHighlights is empty AND employeeDigests is empty, say company-wide visibility failed; do not invent threads.
 Never invent Jersey Technology Partners / OthainSoft employee lists that are not in employeeDigests.`;
     const noHallucination = `STRICT: Only mention people, email addresses, subjects, and message content that appear EXACTLY in the JSON data below. Field shortcuts: s=subject, f=from, p=preview, mb=mailbox, nc=notCopiedCount, status=new|stillOpen|repeat. Do NOT invent names/emails/threads. Sentiment must be grounded in wording in the data.`;
@@ -1230,7 +1242,11 @@ Output valid HTML only (no markdown): <h3>, <ul>, <li>, <p>, <strong>. Scannable
         lastBriefingAt: new Date().toISOString(),
       });
     }
-    const htmlBlock = `<div class="live-briefing">${html}</div>`;
+    const coverage = assessBriefingCoverage(channelData, {
+      companiesConfig: loadCompaniesConfig({ silent: true }),
+      minMailboxes: BRIEFING_MIN_MAILBOXES,
+    });
+    const htmlBlock = `<div class="live-briefing">${prependCoverageHtml(html, coverage)}</div>`;
 
     let voiceSummary = null;
     if (opts.includeVoiceSummary && htmlBlock && channelData?.companies?.length) {
@@ -2114,7 +2130,7 @@ async function fetchAllChannelDataForContext(employeeNameOrNames = null, options
       const configById = new Map(companies.map((c) => [c.id, c]));
       const toFetch = defaultCompanies
         .map((d) => configById.get(d.id) || { ...d, channels: {} })
-        .filter((c) => c.channels && Object.keys(c.channels).length > 0);
+        .filter((c) => c.active !== false && c.channels && Object.keys(c.channels).length > 0);
       if (toFetch.length === 0) {
         const withChannels = defaultCompanies.map((d) => {
           const c = configById.get(d.id) || { ...d, channels: {} };
@@ -2176,6 +2192,7 @@ async function fetchAllChannelDataForContext(employeeNameOrNames = null, options
             const outlookCompanies = toFetch.filter((c) => isOutlookEmail(c) && (c.channels?.teams?.azureAppId || c.channels?.calendar?.azureAppId));
             const seenTenants = new Set();
             const allByUser = [];
+            const tenantCoverage = { failedReads: 0, scanIncomplete: false, tenantErrors: 0 };
             for (const company of outlookCompanies) {
               const cCreds = company.channels?.teams || company.channels?.calendar;
               if (!cCreds?.azureAppId) continue;
@@ -2193,6 +2210,13 @@ async function fetchAllChannelDataForContext(employeeNameOrNames = null, options
               ]);
               let result = allUsersResult?.byUser ? { ...allUsersResult } : { byUser: [] };
               if (!result.byUser) result.byUser = [];
+              tenantCoverage.failedReads += Number(result.failedReads) || 0;
+              if (result.error || result.scanIncomplete) tenantCoverage.scanIncomplete = true;
+              if (result.error) tenantCoverage.tenantErrors += 1;
+              if (ceoResult?.error) {
+                tenantCoverage.failedReads += 1;
+                tenantCoverage.scanIncomplete = true;
+              }
               if (ceoResult?.byUser?.length && result.byUser) {
                 const ceoKey = (cCeo || '').toLowerCase();
                 const existingIdx = result.byUser.findIndex((u) => (u.userPrincipalName || u.userEmail || '').toLowerCase() === ceoKey);
@@ -2220,7 +2244,13 @@ async function fetchAllChannelDataForContext(employeeNameOrNames = null, options
                 byKey.set(key, { ...u });
               }
             }
-            const merged = { byUser: [...byKey.values()], error: null };
+            const merged = {
+              byUser: [...byKey.values()],
+              error: null,
+              failedReads: tenantCoverage.failedReads,
+              scanIncomplete: tenantCoverage.scanIncomplete,
+              tenantErrors: tenantCoverage.tenantErrors,
+            };
             if (outlookCompanies.length > 1) console.log(`📌 Multi-tenant merge: ${merged.byUser.length} mailboxes from ${outlookCompanies.length} companies`);
             return merged;
           })()
@@ -2276,13 +2306,21 @@ async function fetchAllChannelDataForContext(employeeNameOrNames = null, options
               email.byUser = [];
             }
           }
+          let additionalUnread = 0;
           for (const mb of addMailboxes) {
             if (!mb.adminEmail || (!mb.appPassword && !mb.oauthRefreshToken)) continue;
             try {
               const imapLimit = cloudCaps?.imapPerFolder || 80;
               const result = await fetchMailViaImap(mb, { messagesPerFolder: imapLimit, receivedSince });
-              if (result.byUser?.length) email.byUser.push(...result.byUser);
-            } catch (_) { /* skip failed mailbox */ }
+              if (result.error) additionalUnread += 1;
+              else if (result.byUser?.length) email.byUser.push(...result.byUser);
+            } catch (_) {
+              additionalUnread += 1;
+            }
+          }
+          if (additionalUnread) {
+            email.additionalUnread = additionalUnread;
+            email.scanIncomplete = true;
           }
         }
         const channels = { email };
@@ -2484,7 +2522,63 @@ async function fetchAllChannelDataForContext(employeeNameOrNames = null, options
       });
 
       const results = await Promise.all(companyPromises);
-      return { companies: results, timestamp: new Date().toISOString() };
+      const enabledExpected = toFetch.filter(companyIsEnabled);
+      const companiesExpected = enabledExpected.map((c) => c.name).filter(Boolean);
+      const companiesMissing = [];
+      let mailboxesUnread = 0;
+      let mailboxScanIncomplete = false;
+      for (const cfg of enabledExpected) {
+        const row = results.find((r) => String(r.companyId) === String(cfg.id) || r.company === cfg.name);
+        if (!row) {
+          companiesMissing.push(cfg.name);
+          mailboxScanIncomplete = true;
+          continue;
+        }
+        const wantsMail = cfg.channels?.email?.enabled || (cfg.channels?.additionalEmails?.mailboxes || []).length;
+        if (!wantsMail) continue;
+        const email = row.channels?.email;
+        if (email?.sharedMonitorAll) {
+          mailboxesUnread += Number(email.additionalUnread) || 0;
+          if (email.additionalUnread) mailboxScanIncomplete = true;
+          continue;
+        }
+        if (!email || (email.error && !(email.byUser || []).length && !email.messages)) {
+          companiesMissing.push(cfg.name);
+          mailboxScanIncomplete = true;
+          mailboxesUnread += Math.max(1, Number(email?.failedReads) || 0) + (Number(email?.additionalUnread) || 0);
+          continue;
+        }
+        mailboxesUnread += Number(email.failedReads) || 0;
+        mailboxesUnread += Number(email.additionalUnread) || 0;
+        if (email.scanIncomplete || email.failedReads || email.additionalUnread) mailboxScanIncomplete = true;
+        if (cfg.channels?.email?.enabled && !(email.byUser || []).length && !email.messages && !email.sharedMonitorAll) {
+          // Single-mailbox Outlook returns { messages } rather than byUser; empty byUser is only a miss for monitor-all / IMAP.
+          const provider = (cfg.channels?.email?.provider || 'outlook').toLowerCase();
+          if (provider === 'gmail' || provider === 'imap' || cfg.channels?.email?.monitorAllUserMailboxes) {
+            companiesMissing.push(cfg.name);
+            mailboxScanIncomplete = true;
+          }
+        }
+      }
+      // Shared monitor-all failures live on the primary company email payload.
+      if (hasOutlookMonitorAll) {
+        const primary = results[firstMonitorAllIdx];
+        const primaryEmail = primary?.channels?.email;
+        if (primaryEmail?.error || primaryEmail?.scanIncomplete) mailboxScanIncomplete = true;
+        if (primaryEmail?.tenantErrors) {
+          mailboxScanIncomplete = true;
+        }
+      }
+      return {
+        companies: results,
+        timestamp: new Date().toISOString(),
+        _coverage: buildFetchCoverage({
+          companiesExpected,
+          companiesMissing,
+          mailboxesUnread,
+          mailboxScanIncomplete,
+        }),
+      };
     } catch (err) {
       console.warn('Channel data fetch failed:', err.message);
       return { companies: [], _error: err.message };
@@ -4594,7 +4688,7 @@ const WEEKLY_REVIEW_SYSTEM_PROMPT = `You are Chanakya, CEO strategic assistant. 
 
 Produce a concise **Weekly Review** in markdown with exactly these four sections:
 
-1. **Week in summary** – 3–6 short paragraphs covering the FULL week across companies/mailboxes (not one inbox). Include key meetings, decisions, cross-company threads, and notable Teams activity. Only use facts from the data; do not invent. If coverage is thin, say so honestly with the mailbox count given — never pretend you only have one mailbox when mailboxesScanned is large.
+1. **Week in summary** – 3–6 short paragraphs covering the FULL week across companies/mailboxes (not one inbox). Include key meetings, decisions, cross-company threads, and notable Teams activity. Only use facts from the data; do not invent. If coverage is incomplete, say some enabled mailboxes could not be read; use an unread mailbox count only when one is given. Never report the total number of mailboxes checked.
 
 2. **Incomplete / follow-ups** – Bullet list of unfinished commitments, open threads, unanswered asks, and action items that still need the CEO (or a named owner). Prefer notCopied / still-open items and explicit asks in the data. If none are clear: "None clearly identified from this week's data."
 
@@ -4602,7 +4696,7 @@ Produce a concise **Weekly Review** in markdown with exactly these four sections
 
 4. **Priorities for next week** – 4–7 concrete priorities drafted from the summary, follow-ups, and calendar. One short actionable line each.
 
-Start with a one-line **Scope** note: mailboxes scanned, companies present, and date range implied by the data. Use clear headings. Output markdown only.`;
+Do not start with a Scope line or mailbox/email/Teams totals. Coverage is added separately. Use clear headings. Output markdown only.`;
 
 /**
  * Trim mail + Teams to the past N days after a FULL tenant pull.
@@ -4802,16 +4896,16 @@ async function runWeeklyReview(opts = {}) {
     );
     contextStr =
       `[WEEKLY REVIEW MODE — company-wide past ~${daysBack} days + next-week calendar. ` +
-      `DATA SOURCE: ${dataSource}. mailboxesScanned≈${packMeta.mailboxes}. ` +
+      `DATA SOURCE: ${dataSource}. ` +
       `Do NOT summarize a single CEO mailbox only. Cover all companies/mailboxes present. ` +
-      `Emphasize incomplete follow-ups and what to prepare for next week.]\n\n` +
+      `Emphasize incomplete follow-ups and what to prepare for next week. ` +
+      `Do NOT report mailbox totals or a Scope line.]\n\n` +
       contextStr;
-    if (packMeta.mailboxes < BRIEFING_MIN_MAILBOXES) {
-      contextStr =
-        `[COVERAGE WARNING: only ${packMeta.mailboxes} unique mailboxes (target ≥ ${BRIEFING_MIN_MAILBOXES}). ` +
-        `State the gap; do not invent threads.]\n\n` +
-        contextStr;
-    }
+    const weeklyCoverage = assessBriefingCoverage(channelData, {
+      companiesConfig: loadCompaniesConfig({ silent: true }),
+      minMailboxes: BRIEFING_MIN_MAILBOXES,
+    });
+    contextStr = `${coveragePromptBlock(weeklyCoverage)}\n\n` + contextStr;
   } else {
     const reason = channelData?._fetchTimeout
       ? 'fetch timed out'
@@ -4835,11 +4929,11 @@ async function runWeeklyReview(opts = {}) {
   });
   if (!markdown || typeof markdown !== 'string') markdown = 'Weekly review could not be generated (AI or data unavailable).';
 
-  const scopeLine =
-    packMeta != null
-      ? `Scope: ~${packMeta.mailboxes} mailboxes · ${packMeta.messages || 0} emails in pack · ${packMeta.teams || 0} Teams msgs · source=${packMeta.source}\n\n`
-      : '';
-  const plain = `Chanakya – Weekly review (week ending ${weekKey})\n\n${scopeLine}${markdown.trim()}`;
+  const weeklyCoverageNote = assessBriefingCoverage(channelData, {
+    companiesConfig: loadCompaniesConfig({ silent: true }),
+    minMailboxes: BRIEFING_MIN_MAILBOXES,
+  });
+  const plain = `Chanakya – Weekly review (week ending ${weekKey})\n\n${prependCoverageText(markdown.trim(), weeklyCoverageNote)}`;
   const subject = `Chanakya – Weekly review (week ending ${weekKey})`;
   const toEmail = getAdminEmail();
   const toWhatsApp = getAdminWhatsAppNumber();
@@ -4901,7 +4995,7 @@ Produce a concise **Week Ahead** briefing in markdown with exactly these section
 
 5. **Top 5 priorities for the week** – Five concrete actionable lines.
 
-Start with a one-line **Scope** note (mailboxes scanned, companies, date range). Markdown only.`;
+Do not start with a Scope line or mailbox/email/Teams totals. Coverage is added separately. Markdown only.`;
 
 async function runWeekAheadBriefing(opts = {}) {
   const force = opts.force === true;
@@ -4974,8 +5068,13 @@ async function runWeekAheadBriefing(opts = {}) {
     contextStr =
       `[WEEK AHEAD MODE — Monday ${mondayKey} ${BRIEFING_TZ}. ` +
       `Focus on THIS WEEK: open items to address, employee/delivery pulse, calendar prep. ` +
-      `DATA SOURCE: ${dataSource}. mailboxesScanned≈${packMeta.mailboxes}.]\n\n` +
+      `DATA SOURCE: ${dataSource}. Do NOT report mailbox totals or a Scope line.]\n\n` +
       contextStr;
+    const weekAheadCoverage = assessBriefingCoverage(channelData, {
+      companiesConfig: loadCompaniesConfig({ silent: true }),
+      minMailboxes: BRIEFING_MIN_MAILBOXES,
+    });
+    contextStr = `${coveragePromptBlock(weekAheadCoverage)}\n\n` + contextStr;
   } else {
     contextStr =
       `[No company-wide channel data for week-ahead (${channelData?._error || 'empty'}). ` +
@@ -4996,11 +5095,11 @@ async function runWeekAheadBriefing(opts = {}) {
     markdown = 'Week-ahead briefing could not be generated (AI or data unavailable).';
   }
 
-  const scopeLine =
-    packMeta != null
-      ? `Scope: ~${packMeta.mailboxes} mailboxes · ${packMeta.messages || 0} emails · ${packMeta.teams || 0} Teams · source=${packMeta.source}\n\n`
-      : '';
-  const plain = `Chanakya – Week ahead (week of ${mondayKey})\n\n${scopeLine}${markdown.trim()}`;
+  const weekAheadCoverageNote = assessBriefingCoverage(channelData, {
+    companiesConfig: loadCompaniesConfig({ silent: true }),
+    minMailboxes: BRIEFING_MIN_MAILBOXES,
+  });
+  const plain = `Chanakya – Week ahead (week of ${mondayKey})\n\n${prependCoverageText(markdown.trim(), weekAheadCoverageNote)}`;
   const subject = `Chanakya – Week ahead (week of ${mondayKey})`;
   const toEmail = getAdminEmail();
   const toWhatsApp = getAdminWhatsAppNumber();

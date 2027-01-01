@@ -26,6 +26,7 @@ function toGraphDateTimeFilter(field, isoOrDate) {
 }
 import { Client } from '@microsoft/microsoft-graph-client';
 import 'isomorphic-fetch';
+import { isNoMailboxGraphError } from './briefing-coverage.js';
 
 const IS_CLOUD_GRAPH =
   Boolean(process.env.RENDER || process.env.FLY_APP_NAME || process.env.RAILWAY_ENVIRONMENT) ||
@@ -426,7 +427,17 @@ async function fetchLeanMailboxForUser(client, user, messagesPerUser, receivedSi
  * options.restrictToUserEmails: when set, ONLY fetch these mailboxes (stable briefing roster) — both read + unread
  */
 export async function fetchMailFromAllUsers(tenantId, clientId, clientSecret, maxUsers = 15, messagesPerUser = 5, prioritizeUserEmails = [], receivedSince = null, options = {}) {
-  const result = { byUser: [], error: null, rosterMode: false };
+  const result = {
+    byUser: [],
+    error: null,
+    rosterMode: false,
+    failedReads: 0,
+    skippedNoMailbox: 0,
+    directoryUsers: 0,
+    attempted: 0,
+    hitUserCap: false,
+    scanIncomplete: false,
+  };
   try {
     const token = await getAccessToken(tenantId, clientId, clientSecret);
     if (!token) throw new Error('Failed to get access token');
@@ -443,6 +454,7 @@ export async function fetchMailFromAllUsers(tenantId, clientId, clientSecret, ma
       result.rosterMode = true;
       const targetLimit = Math.min(maxUsers, restrictTo.length);
       let attempted = 0;
+      result.directoryUsers = restrictTo.length;
       for (const upn of restrictTo) {
         if (result.byUser.length >= targetLimit) break;
         attempted++;
@@ -453,12 +465,16 @@ export async function fetchMailFromAllUsers(tenantId, clientId, clientSecret, ma
           if (!user?.id) continue;
           const entry = await fetchLeanMailboxForUser(client, user, messagesPerUser, receivedSince);
           result.byUser.push(entry);
-        } catch (_) {
-          // Mailbox gone / no license — skip; roster can be refreshed later
+        } catch (err) {
+          if (isNoMailboxGraphError(err)) result.skippedNoMailbox += 1;
+          else result.failedReads += 1;
         }
       }
+      result.attempted = attempted;
+      result.hitUserCap = result.byUser.length >= maxUsers && attempted < restrictTo.length;
+      result.scanIncomplete = result.failedReads > 0 || result.hitUserCap;
       if (IS_CLOUD_GRAPH) {
-        console.log(`☁️ Graph roster mailboxes: ${result.byUser.length}/${targetLimit} succeeded (attempted ${attempted}, read+unread, since=${receivedSince || 'none'})`);
+        console.log(`☁️ Graph roster mailboxes: ${result.byUser.length}/${targetLimit} succeeded (attempted ${attempted}, unread failures ${result.failedReads}, read+unread, since=${receivedSince || 'none'})`);
       }
       return result;
     }
@@ -481,6 +497,8 @@ export async function fetchMailFromAllUsers(tenantId, clientId, clientSecret, ma
       if (users.length >= userCap) break;
     }
     if (users.length > userCap) users = users.slice(0, userCap);
+    result.directoryUsers = users.length;
+    const directoryTruncated = users.length >= userCap;
 
     // Prioritize CEO and requested employee so they're fetched first (critical for employee insights)
     const prioSet = new Set(prioritizeUserEmails.map((e) => (e || '').toLowerCase()).filter(Boolean));
@@ -518,12 +536,18 @@ export async function fetchMailFromAllUsers(tenantId, clientId, clientSecret, ma
       try {
         const entry = await fetchLeanMailboxForUser(client, user, messagesPerUser, receivedSince);
         result.byUser.push(entry);
-      } catch (_) {
-        // User may not have mailbox or access denied
+      } catch (err) {
+        // No Exchange mailbox is expected for some directory users; real read failures count as unread.
+        if (isNoMailboxGraphError(err)) result.skippedNoMailbox += 1;
+        else result.failedReads += 1;
       }
     }
+    result.attempted = attempted;
+    const untried = Math.max(0, users.length - attempted);
+    result.hitUserCap = directoryTruncated || (untried > 0 && (result.byUser.length >= maxUsers || attempted >= candidateLimit));
+    result.scanIncomplete = !!result.error || result.failedReads > 0 || result.hitUserCap;
     if (IS_CLOUD_GRAPH) {
-      console.log(`☁️ Graph mailboxes: ${result.byUser.length}/${maxUsers} succeeded after trying ${attempted} directory users (read+unread)`);
+      console.log(`☁️ Graph mailboxes: ${result.byUser.length}/${maxUsers} succeeded after trying ${attempted} directory users (unread failures ${result.failedReads}, read+unread)`);
     }
 
     return result;
@@ -531,6 +555,7 @@ export async function fetchMailFromAllUsers(tenantId, clientId, clientSecret, ma
     const normalized = normalizeAzureError(err);
     result.error = normalized.error;
     if (normalized.errorHint) result.errorHint = normalized.errorHint;
+    result.scanIncomplete = true;
     return result;
   }
 }
